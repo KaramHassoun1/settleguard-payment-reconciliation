@@ -7,13 +7,14 @@ from botocore.exceptions import BotoCoreError
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.client import create_table, make_client
+from settleguard.adapters.dynamodb.facts import DynamoFactStore
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.ports import Ledger
+from settleguard.application.ports import FactStore, Ledger
 from settleguard.domain.events import PaymentCaptured, SettlementRow
 from settleguard.domain.journal import Entry, capture_entry, settlement_entry
 from settleguard.domain.matching import Match
 from settleguard.domain.refs import make_ref
-from tests.fakes import InMemoryLedger
+from tests.fakes import InMemoryFactStore, InMemoryLedger
 
 
 @pytest.fixture(scope="session")
@@ -41,6 +42,13 @@ def ledger(request: pytest.FixtureRequest) -> Ledger:
         return InMemoryLedger()
     # Looked up here so that the in-memory runs do not need Docker.
     return DynamoLedger(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
+
+
+@pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
+def facts(request: pytest.FixtureRequest) -> FactStore:
+    if request.param == "memory":
+        return InMemoryFactStore()
+    return DynamoFactStore(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
 
 
 @pytest.fixture
