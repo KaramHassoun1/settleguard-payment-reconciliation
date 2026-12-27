@@ -1,6 +1,5 @@
 """Failures that only the DynamoDB ledger can meet, injected around the real client."""
 
-from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any, cast
 
@@ -16,47 +15,12 @@ from settleguard.domain.errors import PostingConflict
 from settleguard.domain.journal import Entry
 from settleguard.domain.refs import make_ref
 from tests.fakes import digest_of
+from tests.faults import FaultyClient, cancelled, client_error
 
 pytestmark = pytest.mark.db
 
 LOST_RESPONSE = ReadTimeoutError(endpoint_url="http://127.0.0.1:18000")
 WRITES = {"PutItem", "TransactWriteItems"}
-
-
-def client_error(code: str, reasons: Iterable[str] = ()) -> ClientError:
-    response: Any = {
-        "Error": {"Code": code, "Message": "injected"},
-        "CancellationReasons": [{"Code": reason} for reason in reasons],
-    }
-    return ClientError(response, "TransactWriteItems")
-
-
-def cancelled(entry_reason: str, payment_reason: str) -> ClientError:
-    return client_error("TransactionCanceledException", (entry_reason, payment_reason))
-
-
-class FaultyClient:
-    """The real client, except that the first calls to transact_write_items fail."""
-
-    def __init__(
-        self, client: DynamoDBClient, faults: Iterable[Exception], after_write: bool = False
-    ) -> None:
-        self._client = client
-        self._faults = iter(faults)
-        self._after_write = after_write
-        self.calls = 0
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
-
-    def transact_write_items(self, **request: Any) -> Any:
-        self.calls += 1
-        fault = next(self._faults, None)
-        if fault is None or self._after_write:
-            response = self._client.transact_write_items(**request)
-        if fault is not None:
-            raise fault
-        return response
 
 
 def ledger_on(faulty: FaultyClient, table: str, sleeps: list[float]) -> DynamoLedger:
@@ -133,6 +97,9 @@ def test_contention_that_never_ends_is_raised_after_eight_attempts(
     "fault",
     [
         pytest.param(cancelled("ValidationError", "None"), id="other reason"),
+        pytest.param(
+            cancelled("ThrottlingError", "ConditionalCheckFailed"), id="entry state unknown"
+        ),
         pytest.param(client_error("ResourceNotFoundException"), id="other error"),
     ],
 )

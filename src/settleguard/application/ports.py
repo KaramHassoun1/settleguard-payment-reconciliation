@@ -15,6 +15,12 @@ class PostResult(StrEnum):
     ALREADY_POSTED = auto()
 
 
+class AddResult(StrEnum):
+    ADDED = auto()
+    EXISTS = auto()
+    WINDOW_CLOSED = auto()
+
+
 class Ledger(Protocol):
     def post(self, entry: Entry) -> PostResult:
         """Write the entry and move its payment to the next status, both or neither.
@@ -42,24 +48,18 @@ class Ledger(Protocol):
 
 
 class FactStore(Protocol):
-    """Storage only. What a late or an extra fact means is decided by the use cases.
+    """Facts by window. What a late or an extra fact means is decided by the use cases.
 
-    An event ID is unique within its window, across captures and rows.
+    An event ID is unique within its window, across captures and rows. A stored fact is never
+    removed, and closing a window freezes its facts.
     """
 
-    def add(self, fact: Fact) -> bool:
-        """Store the fact. False if it was already there.
+    def add(self, fact: Fact) -> AddResult:
+        """Store the fact if its window is open, as one atomic step.
 
+        A fact that is already there gives EXISTS, whether or not the window has closed.
         Raises FactConflict if its ID holds other content.
         """
-        ...
-
-    def contains(self, fact: Fact) -> bool:
-        """Whether the fact is stored. Raises FactConflict if its ID holds other content."""
-        ...
-
-    def remove(self, fact: Fact) -> None:
-        """Delete the fact. Deleting it again changes nothing."""
         ...
 
     def counts(self, window_id: str) -> tuple[int, int]:
@@ -75,7 +75,7 @@ class FactStore(Protocol):
         ...
 
     def mark_closed(self, event: WindowClosed) -> None:
-        """Close the window. Closing it again changes nothing.
+        """Close the window, so that no fact can be added. Closing it again changes nothing.
 
         Raises FactConflict if it was closed with other expected counts.
         """

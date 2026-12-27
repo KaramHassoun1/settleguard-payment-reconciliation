@@ -1,22 +1,28 @@
 """The window use cases on DynamoDB, and what only its fact store can get wrong."""
 
+import random
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from typing import Any
+from threading import Barrier
+from typing import Any, cast
 
 import pytest
+from botocore.exceptions import ClientError
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.client import make_client
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.ports import FactStore, Ledger
+from settleguard.application.ports import AddResult, Fact, FactStore, Ledger
 from settleguard.application.windows import close_window, record_fact
-from settleguard.domain.errors import PostingConflict
+from settleguard.domain.errors import LateFact, PostingConflict, WindowOverflow
 from settleguard.domain.events import PaymentCaptured, WindowClosed
 from settleguard.domain.refs import make_ref
 from settleguard.synthetic.generator import Dataset, generate
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of, facts_of
+from tests.faults import FaultyClient, cancelled
 
 pytestmark = pytest.mark.db
 
@@ -58,7 +64,7 @@ def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None
     reads: list[tuple[str, bool]] = []
 
     def one_item_per_page(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
-        if model.name == "PutItem":
+        if model.name == "TransactWriteItems":
             return
         # DynamoDB Local always returns the latest data, so the requests are checked instead.
         reads.append((model.name, params.get("ConsistentRead", False)))
@@ -70,9 +76,10 @@ def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None
     data = generate(1, 30)
     for fact in facts_of(data):
         facts.add(fact)
-    facts.contains(data.rows[0])
     facts.closed_window("w1")
-    assert reads == [("GetItem", True)] * 2
+    assert reads == [("GetItem", True)]
+    # So that the gates are there to be ignored.
+    facts.mark_closed(data.close)
     reads.clear()
 
     assert facts.counts("w1") == (len(data.captures), len(data.rows))
@@ -82,3 +89,112 @@ def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None
     # Two reads of every fact, one fact at a time.
     assert len(reads) >= 2 * (len(data.captures) + len(data.rows))
     assert set(reads) == {("Query", True)}
+
+
+FACT = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+CLOSE = WindowClosed("close", "w1", 1, 0)
+
+
+def store_on(faulty: FaultyClient, table: str) -> DynamoFactStore:
+    return DynamoFactStore(cast(DynamoDBClient, faulty), table, sleep=lambda _: None)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_conflict_that_hides_the_state_of_a_fact_is_retried(
+    client: DynamoDBClient, table_name: str, stored: bool
+) -> None:
+    facts = DynamoFactStore(client, table_name)
+    if stored:
+        facts.add(FACT)
+    facts.mark_closed(CLOSE)
+    faulty = FaultyClient(client, [cancelled("TransactionConflict", "ConditionalCheckFailed")])
+    expected = AddResult.EXISTS if stored else AddResult.WINDOW_CLOSED
+    assert store_on(faulty, table_name).add(FACT) is expected
+    assert faulty.calls == 2
+    assert facts.counts("w1") == (int(stored), 0)
+
+
+def test_a_fact_in_an_unknown_state_is_not_called_late(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    fault = cancelled("ThrottlingError", "ConditionalCheckFailed")
+    with pytest.raises(ClientError) as raised:
+        store_on(FaultyClient(client, [fault]), table_name).add(FACT)
+    assert raised.value is fault
+
+
+def test_a_close_that_competes_with_a_fact_is_retried(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    faulty = FaultyClient(client, [cancelled("None", "TransactionConflict")])
+    facts = store_on(faulty, table_name)
+    facts.mark_closed(CLOSE)
+    assert faulty.calls == 2
+    assert facts.closed_window("w1") == CLOSE
+    assert facts.add(FACT) is AddResult.WINDOW_CLOSED
+
+
+class ClosesFirst(FaultyClient):
+    """Another worker closes the window just before each write is sent."""
+
+    def __init__(self, client: DynamoDBClient, other: DynamoFactStore) -> None:
+        super().__init__(client, [])
+        self._other = other
+
+    def transact_write_items(self, **request: Any) -> Any:
+        self._other.mark_closed(CLOSE)
+        return super().transact_write_items(**request)
+
+
+def test_the_gate_is_checked_by_the_write_itself(client: DynamoDBClient, table_name: str) -> None:
+    facts = DynamoFactStore(client, table_name)
+    assert store_on(ClosesFirst(client, facts), table_name).add(FACT) is AddResult.WINDOW_CLOSED
+    assert facts.counts("w1") == (0, 0)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_facts_racing_a_close_are_all_kept_or_refused(
+    client: DynamoDBClient, table_name: str, seed: int
+) -> None:
+    """One fact too many races the close: a window either refuses one fact or overflows."""
+    facts, ledger = DynamoFactStore(client, table_name), InMemoryLedger()
+    captures: list[Fact] = [
+        replace(FACT, event_id=f"c{n}", payment_ref=make_ref(n)) for n in range(8)
+    ]
+    close = replace(CLOSE, expected_captures=len(captures) - 1)
+    rng = random.Random(seed)
+    # The last fact is the extra one. It arrives at about the time that the close succeeds.
+    delays = [*(rng.uniform(0, 0.005) for _ in captures[1:]), rng.uniform(0.005, 0.08)]
+    start = Barrier(len(captures) + 1)
+
+    def record(fact: Fact, delay: float) -> bool:
+        start.wait()
+        time.sleep(delay)
+        try:
+            return record_fact(facts, fact)
+        except LateFact:
+            return False
+
+    def keep_closing() -> bool:
+        start.wait()
+        try:
+            while not close_window(facts, ledger, close, workers=1):
+                pass
+            return True
+        except WindowOverflow:
+            return False
+
+    with ThreadPoolExecutor(len(captures) + 1) as pool:
+        closing = pool.submit(keep_closing)
+        recorded = list(pool.map(record, captures, delays))
+        completed = closing.result(timeout=15)
+
+    accepted = {fact for fact, new in zip(captures, recorded, strict=True) if new}
+    assert set(facts.load("w1")[0]) == accepted
+    posted = {entry.payment_ref for entry in ledger.entries()}
+    if completed:
+        assert len(accepted) == close.expected_captures
+        assert posted == {fact.payment_ref for fact in accepted}
+    else:
+        assert accepted == set(captures)
+        assert posted == set()

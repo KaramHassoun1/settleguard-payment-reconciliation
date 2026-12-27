@@ -170,7 +170,7 @@ def test_a_new_fact_after_close_is_rejected() -> None:
     with pytest.raises(LateFact):
         record_fact(facts, LATE)
     assert facts.counts("w1") == before
-    assert not facts.contains(LATE)
+    assert LATE not in facts.load("w1")[0]
 
 
 def test_a_redelivery_is_not_new_before_or_after_close() -> None:
@@ -178,7 +178,6 @@ def test_a_redelivery_is_not_new_before_or_after_close() -> None:
     assert record_fact(facts, DATA.rows[0]) is False
     close_window(facts, InMemoryLedger(), DATA.close)
     assert record_fact(facts, DATA.rows[0]) is False
-    assert facts.contains(DATA.rows[0])
 
 
 def test_a_reused_id_is_a_conflict_before_and_after_close() -> None:
@@ -191,53 +190,23 @@ def test_a_reused_id_is_a_conflict_before_and_after_close() -> None:
         record_fact(facts, reused)
 
 
-class ClosesBeforeAdd(InMemoryFactStore):
-    """Another worker closes the window between the check and the write."""
-
-    closing: WindowClosed | None = None
-
-    def add(self, fact: Fact) -> bool:
-        if self.closing is not None:
-            self.mark_closed(self.closing)
-        return super().add(fact)
-
-
-def test_a_fact_that_loses_the_race_with_close_is_removed() -> None:
-    facts = ClosesBeforeAdd()
-    for fact in facts_of(DATA):
-        facts.add(fact)
-    facts.closing = DATA.close
-    with pytest.raises(LateFact):
-        record_fact(facts, LATE)
-    assert not facts.contains(LATE)
-    assert close_window(facts, InMemoryLedger(), DATA.close) is True
-
-
-def test_a_fact_that_close_had_counted_is_kept() -> None:
-    facts = ClosesBeforeAdd()
-    *others, last = facts_of(DATA)
-    for fact in others:
-        facts.add(fact)
-    facts.closing = DATA.close
-    assert record_fact(facts, last) is True
-    assert facts.contains(last)
-
-
-class AddsWhileClosing(InMemoryFactStore):
-    """Another worker, past its own check, writes a fact while the window is closing."""
+class AddsBeforeClosing(InMemoryFactStore):
+    """Another worker records one more fact between the count and the close."""
 
     def mark_closed(self, event: WindowClosed) -> None:
-        super().mark_closed(event)
         self.add(LATE)
+        super().mark_closed(event)
 
 
-def test_a_fact_written_while_closing_is_never_posted() -> None:
-    facts, ledger = AddsWhileClosing(), InMemoryLedger()
+def test_an_extra_fact_accepted_just_before_the_close_is_an_overflow() -> None:
+    facts, ledger = AddsBeforeClosing(), InMemoryLedger()
     for fact in facts_of(DATA):
-        facts.add(fact)
-    with pytest.raises(WindowOverflow):
-        close_window(facts, ledger, DATA.close)
-    assert is_empty(ledger)
+        record_fact(facts, fact)
+    for _ in range(2):
+        with pytest.raises(WindowOverflow):
+            close_window(facts, ledger, DATA.close)
+        assert is_empty(ledger)
+    assert LATE in facts.load("w1")[0]
 
 
 # Threads

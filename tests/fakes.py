@@ -3,7 +3,7 @@
 from collections import defaultdict
 from threading import Lock
 
-from settleguard.application.ports import Fact, Ledger, PostResult
+from settleguard.application.ports import AddResult, Fact, Ledger, PostResult
 from settleguard.domain.digest import ledger_digest
 from settleguard.domain.errors import FactConflict, PostingConflict
 from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
@@ -56,20 +56,17 @@ class InMemoryFactStore:
         self._facts: defaultdict[str, dict[str, Fact]] = defaultdict(dict)
         self._closed: dict[str, WindowClosed] = {}
 
-    def add(self, fact: Fact) -> bool:
+    def add(self, fact: Fact) -> AddResult:
         with self._lock:
-            if self._holds(fact):
-                return False
+            stored = self._facts[fact.window_id].get(fact.event_id)
+            if stored == fact:
+                return AddResult.EXISTS
+            if stored is not None:
+                raise FactConflict(f"{fact.event_id} is already recorded with other content")
+            if fact.window_id in self._closed:
+                return AddResult.WINDOW_CLOSED
             self._facts[fact.window_id][fact.event_id] = fact
-            return True
-
-    def contains(self, fact: Fact) -> bool:
-        with self._lock:
-            return self._holds(fact)
-
-    def remove(self, fact: Fact) -> None:
-        with self._lock:
-            self._facts[fact.window_id].pop(fact.event_id, None)
+            return AddResult.ADDED
 
     def counts(self, window_id: str) -> tuple[int, int]:
         captures, rows = self.load(window_id)
@@ -94,12 +91,6 @@ class InMemoryFactStore:
             event.expected_rows,
         ):
             raise FactConflict(f"window {event.window_id} is already closed with other counts")
-
-    def _holds(self, fact: Fact) -> bool:
-        stored = self._facts[fact.window_id].get(fact.event_id)
-        if stored is not None and stored != fact:
-            raise FactConflict(f"{fact.event_id} is already recorded with other content")
-        return stored is not None
 
 
 def facts_of(data: Dataset) -> list[Fact]:

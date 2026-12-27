@@ -1,23 +1,17 @@
 """The ledger in DynamoDB. Conditions inside one transaction are what prevent double-posting."""
 
-import random
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
-from botocore.exceptions import ClientError
 from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
 
+from settleguard.adapters.dynamodb.transactions import Item, transact
 from settleguard.application.ports import PostResult
 from settleguard.domain.errors import PostingConflict
 from settleguard.domain.journal import STATUS_CHANGES, Entry, Line
 from settleguard.domain.matching import ReasonCode, ReconException
-
-MAX_ATTEMPTS = 8
-FIRST_DELAY_SECONDS = 0.02
-
-type _Item = Mapping[str, Any]
 
 
 def _no_hook(point: str) -> None:
@@ -65,27 +59,20 @@ class DynamoLedger:
         return [_to_exception(item) for item in self._scan("EXC")]
 
     def _write(self, entry: Entry) -> PostResult:
-        actions = self._actions(entry)
-        attempt = 1
-        while True:
-            try:
-                self._client.transact_write_items(TransactItems=actions)
-                return PostResult.POSTED
-            except ClientError as error:
-                if _is_already_posted(error, entry):
-                    return PostResult.ALREADY_POSTED
-                # Checked before the payment, because a conflict can hide an entry that is posted.
-                if not _is_contention(error):
-                    _raise_if_payment_refused(error, entry)
-                    raise
-                if attempt == MAX_ATTEMPTS:
-                    raise
-            # The jitter keeps competing writers from meeting again.
-            self._sleep(FIRST_DELAY_SECONDS * 2 ** (attempt - 1) * random.uniform(1, 2))
-            attempt += 1
+        refusal = transact(self._client, self._actions(entry), self._sleep)
+        if refusal is None:
+            return PostResult.POSTED
+        if refusal.action == 0:
+            if _to_entry(refusal.stored) != entry:
+                raise PostingConflict(f"{entry.entry_id} is already posted with other content")
+            return PostResult.ALREADY_POSTED
+        before, _ = STATUS_CHANGES[entry.kind]
+        raise PostingConflict(
+            f"{entry.entry_id} needs payment {entry.payment_ref} to be {before or 'new'}"
+        )
 
     def _actions(self, entry: Entry) -> Sequence[TransactWriteItemTypeDef]:
-        """The entry and then the payment, the order that the cancellation reasons follow."""
+        """The entry first, as it is what tells a repeated post from a new one."""
         before, after = STATUS_CHANGES[entry.kind]
         values = {":after": {"S": after}, ":ref": {"S": entry.payment_ref}}
         if before is None:
@@ -114,7 +101,7 @@ class DynamoLedger:
             },
         ]
 
-    def _scan(self, sort_key: str) -> Iterator[_Item]:
+    def _scan(self, sort_key: str) -> Iterator[Item]:
         pages = self._client.get_paginator("scan").paginate(
             TableName=self._table,
             FilterExpression="sk = :sk",
@@ -125,41 +112,11 @@ class DynamoLedger:
             yield from page["Items"]
 
 
-def _is_already_posted(error: ClientError, entry: Entry) -> bool:
-    """Whether this entry is stored. Raises PostingConflict if its ID holds other content."""
-    reasons = error.response.get("CancellationReasons")
-    if not reasons or reasons[0]["Code"] != "ConditionalCheckFailed":
-        return False
-    posted: Any = reasons[0]["Item"]
-    if _to_entry(posted) != entry:
-        raise PostingConflict(f"{entry.entry_id} is already posted with other content")
-    return True
-
-
-def _is_contention(error: ClientError) -> bool:
-    if error.response["Error"]["Code"] == "TransactionInProgressException":
-        return True
-    return "TransactionConflict" in _reason_codes(error)
-
-
-def _raise_if_payment_refused(error: ClientError, entry: Entry) -> None:
-    # The entry's own condition is ruled out by now, so a failed one is the payment's.
-    if "ConditionalCheckFailed" in _reason_codes(error):
-        before, _ = STATUS_CHANGES[entry.kind]
-        raise PostingConflict(
-            f"{entry.entry_id} needs payment {entry.payment_ref} to be {before or 'new'}"
-        )
-
-
-def _reason_codes(error: ClientError) -> list[str]:
-    return [reason["Code"] for reason in error.response.get("CancellationReasons", [])]
-
-
 def _key(pk: str, sk: str) -> dict[str, Any]:
     return {"pk": {"S": pk}, "sk": {"S": sk}}
 
 
-def _from_entry(entry: Entry) -> _Item:
+def _from_entry(entry: Entry) -> Item:
     return {
         **_key(f"ENTRY#{entry.entry_id}", "ENTRY"),
         "entry_id": {"S": entry.entry_id},
@@ -170,7 +127,7 @@ def _from_entry(entry: Entry) -> _Item:
     }
 
 
-def _to_entry(item: _Item) -> Entry:
+def _to_entry(item: Item) -> Entry:
     return Entry(
         entry_id=item["entry_id"]["S"],
         payment_ref=item["payment_ref"]["S"],
@@ -180,7 +137,7 @@ def _to_entry(item: _Item) -> Entry:
     )
 
 
-def _from_line(line: Line) -> _Item:
+def _from_line(line: Line) -> Item:
     return {
         "account": {"S": line.account},
         "side": {"S": line.side},
@@ -189,7 +146,7 @@ def _from_line(line: Line) -> _Item:
     }
 
 
-def _to_line(item: _Item) -> Line:
+def _to_line(item: Item) -> Line:
     return Line(
         account=item["account"]["S"],
         side=item["side"]["S"],
@@ -198,7 +155,7 @@ def _to_line(item: _Item) -> Line:
     )
 
 
-def _from_exception(e: ReconException) -> _Item:
+def _from_exception(e: ReconException) -> Item:
     return {
         **_key(f"EXC#{e.exception_id}", "EXC"),
         "window_id": {"S": e.window_id},
@@ -207,7 +164,7 @@ def _from_exception(e: ReconException) -> _Item:
     }
 
 
-def _to_exception(item: _Item) -> ReconException:
+def _to_exception(item: Item) -> ReconException:
     return ReconException(
         window_id=item["window_id"]["S"],
         reason=ReasonCode(item["reason"]["S"]),
@@ -215,9 +172,9 @@ def _to_exception(item: _Item) -> ReconException:
     )
 
 
-def _from_ids(ids: Sequence[str]) -> _Item:
+def _from_ids(ids: Sequence[str]) -> Item:
     return {"L": [{"S": value} for value in ids]}
 
 
-def _to_ids(attribute: _Item) -> tuple[str, ...]:
+def _to_ids(attribute: Item) -> tuple[str, ...]:
     return tuple(value["S"] for value in attribute["L"])

@@ -4,11 +4,11 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
 
-from settleguard.application.ports import Fact, FactStore, Ledger
+from settleguard.application.ports import AddResult, Fact, FactStore, Ledger
 from settleguard.domain.errors import LateFact, WindowOverflow
 from settleguard.domain.events import WindowClosed
 from settleguard.domain.journal import capture_entry, settlement_entry
-from settleguard.domain.matching import match
+from settleguard.domain.matching import match as match_window
 
 # Bounds the work that is queued for the threads, and so what is left to cancel after a failure.
 _BATCH_SIZE = 1000
@@ -19,20 +19,13 @@ def record_fact(facts: FactStore, fact: Fact) -> bool:
 
     Raises LateFact, leaving nothing stored, for a new fact whose window has closed.
     """
-    if facts.closed_window(fact.window_id) is not None:
-        if facts.contains(fact):
+    match facts.add(fact):
+        case AddResult.ADDED:
+            return True
+        case AddResult.EXISTS:
             return False
-        raise _late(fact)
-    if not facts.add(fact):
-        return False
-
-    # The window may have closed since the first check. Then the fact was either counted by the
-    # close, or it is one too many. Left in place, it would stop a rerun of the close.
-    closed = facts.closed_window(fact.window_id)
-    if closed is not None and _exceeds(facts.counts(fact.window_id), closed):
-        facts.remove(fact)
-        raise _late(fact)
-    return True
+        case AddResult.WINDOW_CLOSED:
+            raise LateFact(f"{fact.event_id} arrived after window {fact.window_id} closed")
 
 
 def close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers: int = 8) -> bool:
@@ -45,12 +38,12 @@ def close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers:
         return False
     facts.mark_closed(event)
 
-    # Checked again on the facts that will be used, as one may have arrived during the close.
+    # The facts are frozen now, but one more may have been accepted between the count and the close.
     captures, rows = facts.load(event.window_id)
     if not _is_complete((len(captures), len(rows)), event):
         return False
 
-    result = match(captures, rows)
+    result = match_window(captures, rows)
     # Each call finishes before the next starts: a settlement needs its capture to be posted.
     _for_each(ledger.post, map(capture_entry, result.postable_captures), workers)
     _for_each(ledger.post, map(settlement_entry, result.matches), workers)
@@ -59,21 +52,13 @@ def close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers:
 
 
 def _is_complete(counts: tuple[int, int], event: WindowClosed) -> bool:
-    if _exceeds(counts, event):
+    captures, rows = counts
+    if captures > event.expected_captures or rows > event.expected_rows:
         raise WindowOverflow(
             f"window {event.window_id} holds {counts} captures and rows, "
             f"but expects {(event.expected_captures, event.expected_rows)}"
         )
     return counts == (event.expected_captures, event.expected_rows)
-
-
-def _exceeds(counts: tuple[int, int], event: WindowClosed) -> bool:
-    captures, rows = counts
-    return captures > event.expected_captures or rows > event.expected_rows
-
-
-def _late(fact: Fact) -> LateFact:
-    return LateFact(f"{fact.event_id} arrived after window {fact.window_id} closed")
 
 
 def _for_each[T](action: Callable[[T], object], items: Iterable[T], workers: int) -> None:
