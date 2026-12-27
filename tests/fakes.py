@@ -1,9 +1,11 @@
 """In-memory ports with the same rules as the real adapters, and helpers for any port."""
 
-from collections import defaultdict
+from collections import defaultdict, deque
+from collections.abc import Iterable
+from dataclasses import replace
 from threading import Lock
 
-from settleguard.application.ports import AddResult, Fact, Ledger, PostResult
+from settleguard.application.ports import AddResult, Fact, Ledger, Message, PostResult
 from settleguard.domain.digest import ledger_digest
 from settleguard.domain.errors import FactConflict, PostingConflict
 from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
@@ -88,6 +90,46 @@ class InMemoryFactStore:
             closed = self._closed.setdefault(event.window_id, event)
         if closed.expected_counts != event.expected_counts:
             raise FactConflict(f"window {event.window_id} is already closed with other counts")
+
+
+class InMemoryQueue:
+    def __init__(self) -> None:
+        self._messages: dict[str, Message] = {}
+        self._ready: deque[str] = deque()
+        self._dead: list[tuple[str, str]] = []
+        self._sent = 0
+
+    def send(self, bodies: Iterable[str]) -> None:
+        for body in list(bodies):
+            self._sent += 1
+            self._messages[str(self._sent)] = Message(str(self._sent), body, 0)
+            self._ready.append(str(self._sent))
+
+    def receive(self) -> Message | None:
+        if not self._ready:
+            return None
+        message = self._messages[self._ready.popleft()]
+        message = replace(message, receives=message.receives + 1)
+        self._messages[message.id] = message
+        return message
+
+    def ack(self, id: str) -> None:
+        self._messages.pop(id, None)
+
+    def requeue(self, id: str) -> None:
+        if id in self._messages:
+            self._ready.append(id)
+
+    def dead_letter(self, id: str, error: str) -> None:
+        message = self._messages.pop(id, None)
+        if message is not None:
+            self._dead.append((message.body, error))
+
+    def pending(self) -> int:
+        return len(self._messages)
+
+    def dead_letters(self) -> list[tuple[str, str]]:
+        return list(self._dead)
 
 
 def facts_of(data: Dataset) -> list[Fact]:

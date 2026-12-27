@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from uuid import uuid4
 
 import pytest
@@ -28,12 +28,20 @@ def client() -> DynamoDBClient:
     )
 
 
-@pytest.fixture
-def table_name(client: DynamoDBClient) -> Iterator[str]:
+@contextmanager
+def temporary_table(client: DynamoDBClient) -> Iterator[str]:
     name = f"test-{uuid4().hex}"
     create_table(client, name)
-    yield name
-    client.delete_table(TableName=name)
+    try:
+        yield name
+    finally:
+        client.delete_table(TableName=name)
+
+
+@pytest.fixture
+def table_name(client: DynamoDBClient) -> Iterator[str]:
+    with temporary_table(client) as name:
+        yield name
 
 
 @pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])

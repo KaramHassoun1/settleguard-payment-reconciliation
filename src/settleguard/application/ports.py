@@ -1,5 +1,7 @@
 """What the use cases need from the outside world."""
 
+from collections.abc import Iterable
+from dataclasses import dataclass
 from enum import StrEnum, auto
 from typing import Protocol
 
@@ -79,4 +81,44 @@ class FactStore(Protocol):
 
         Raises FactConflict if it was closed with other expected counts.
         """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    id: str
+    body: str
+    # How many times it has been received, counting this one.
+    receives: int
+
+
+class MessageQueue(Protocol):
+    """At-least-once delivery. A received message is in flight until it is released.
+
+    ack, requeue and dead_letter release it. A message that is never released, because the
+    consumer stopped, is delivered again.
+    """
+
+    def send(self, bodies: Iterable[str]) -> None:
+        """Add the messages to the back, all or none."""
+        ...
+
+    def receive(self) -> Message | None:
+        """The front message that is not in flight, or None if there is none."""
+        ...
+
+    def ack(self, id: str) -> None:
+        """Remove the message for good."""
+        ...
+
+    def requeue(self, id: str) -> None:
+        """Move the message to the back, to be received again."""
+        ...
+
+    def dead_letter(self, id: str, error: str) -> None:
+        """Set the message aside with the reason, never to be delivered again."""
+        ...
+
+    def pending(self) -> int:
+        """How many messages are waiting or in flight."""
         ...
