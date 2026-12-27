@@ -3,7 +3,14 @@ from typing import Any
 
 import pytest
 
-from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from settleguard.domain.events import (
+    MAX_AMOUNT_MINOR,
+    MAX_ID_BYTES,
+    MAX_REF_BYTES,
+    PaymentCaptured,
+    SettlementRow,
+    WindowClosed,
+)
 from settleguard.domain.refs import make_ref
 
 REF = make_ref(1)
@@ -138,6 +145,57 @@ def test_row_currency_must_be_three_uppercase_letters(currency: str) -> None:
 def test_close_counts_must_not_be_negative(field: str) -> None:
     with pytest.raises(ValueError):
         close(**{field: -1})
+
+
+def test_the_limits_are_the_documented_ones() -> None:
+    assert (MAX_AMOUNT_MINOR, MAX_ID_BYTES, MAX_REF_BYTES) == (10**15, 128, 256)
+
+
+def test_capture_amounts_are_limited() -> None:
+    limit = MAX_AMOUNT_MINOR
+    assert capture(amount_minor=limit, expected_fee_minor=limit).expected_fee_minor == limit
+    with pytest.raises(ValueError, match="amount_minor"):
+        capture(amount_minor=limit + 1)
+    with pytest.raises(ValueError, match="expected_fee_minor"):
+        capture(amount_minor=limit, expected_fee_minor=limit + 1)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("field", ["gross_minor", "fee_minor", "net_minor"])
+def test_row_amounts_are_limited_in_both_directions(field: str, sign: int) -> None:
+    assert getattr(row(**{field: sign * MAX_AMOUNT_MINOR}), field) == sign * MAX_AMOUNT_MINOR
+    with pytest.raises(ValueError, match=field):
+        row(**{field: sign * (MAX_AMOUNT_MINOR + 1)})
+
+
+@pytest.mark.parametrize(
+    ("build", "field", "limit"),
+    [
+        *((build, "event_id", MAX_ID_BYTES) for build in (capture, row, close)),
+        *((build, "window_id", MAX_ID_BYTES) for build in (capture, row, close)),
+        (row, "payment_ref", MAX_REF_BYTES),
+    ],
+)
+def test_text_is_limited_in_utf8_bytes(build: Any, field: str, limit: int) -> None:
+    # Two bytes per character, so counting characters would let twice as much through.
+    longest = "\u00e9" * (limit // 2)
+    assert getattr(build(**{field: longest}), field) == longest
+    with pytest.raises(ValueError, match=field):
+        build(**{field: longest + "x"})
+
+
+@pytest.mark.parametrize(
+    ("build", "field"),
+    [
+        *((build, "event_id") for build in (capture, row, close)),
+        *((build, "window_id") for build in (capture, row, close)),
+        *((build, "payment_ref") for build in (capture, row)),
+        *((build, "currency") for build in (capture, row)),
+    ],
+)
+def test_text_must_be_valid_utf8(build: Any, field: str) -> None:
+    with pytest.raises(ValueError, match=f"{field} is not valid UTF-8"):
+        build(**{field: "x\ud800"})
 
 
 def test_empty_window_can_be_closed() -> None:

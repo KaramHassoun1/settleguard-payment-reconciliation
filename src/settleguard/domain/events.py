@@ -7,6 +7,12 @@ from settleguard.domain.refs import is_valid_ref
 
 CURRENCIES = frozenset({"USD", "EUR", "JPY"})
 
+# Well inside DynamoDB's limits, 38 digits for a number and 1,024 bytes for a sort key, so that
+# every event accepted here can be stored.
+MAX_AMOUNT_MINOR = 10**15
+MAX_ID_BYTES = 128
+MAX_REF_BYTES = 256
+
 _CURRENCY_CODE = re.compile(r"[A-Z]{3}")
 
 
@@ -14,12 +20,24 @@ def _require_text(**fields: object) -> None:
     for name, value in fields.items():
         if not isinstance(value, str):
             raise TypeError(f"{name} must be a str, not {type(value).__name__}")
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            # JSON can hold half of a surrogate pair, which has no UTF-8 form.
+            raise ValueError(f"{name} is not valid UTF-8: {value!r}") from None
 
 
-def _require_ids(event_id: object, window_id: object) -> None:
+def _require_size(limit: int, **fields: str) -> None:
+    for name, value in fields.items():
+        if len(value.encode()) > limit:
+            raise ValueError(f"{name} is longer than {limit} bytes")
+
+
+def _require_ids(event_id: str, window_id: str) -> None:
     _require_text(event_id=event_id, window_id=window_id)
     if not event_id or not window_id:
         raise ValueError("event_id and window_id must not be empty")
+    _require_size(MAX_ID_BYTES, event_id=event_id, window_id=window_id)
 
 
 def _require_ints(**fields: object) -> None:
@@ -27,6 +45,13 @@ def _require_ints(**fields: object) -> None:
         # bool is a subclass of int, but True is not an amount.
         if not isinstance(value, int) or isinstance(value, bool):
             raise TypeError(f"{name} must be an int, not {type(value).__name__}")
+
+
+def _require_amounts(**fields: int) -> None:
+    _require_ints(**fields)
+    for name, value in fields.items():
+        if abs(value) > MAX_AMOUNT_MINOR:
+            raise ValueError(f"{name} is beyond {MAX_AMOUNT_MINOR} minor units")
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +68,7 @@ class PaymentCaptured:
     def __post_init__(self) -> None:
         _require_ids(self.event_id, self.window_id)
         _require_text(payment_ref=self.payment_ref, currency=self.currency)
-        _require_ints(amount_minor=self.amount_minor, expected_fee_minor=self.expected_fee_minor)
+        _require_amounts(amount_minor=self.amount_minor, expected_fee_minor=self.expected_fee_minor)
         if not is_valid_ref(self.payment_ref):
             raise ValueError(f"invalid payment reference: {self.payment_ref!r}")
         if self.amount_minor <= 0:
@@ -69,9 +94,10 @@ class SettlementRow:
     def __post_init__(self) -> None:
         _require_ids(self.event_id, self.window_id)
         _require_text(payment_ref=self.payment_ref, currency=self.currency)
-        _require_ints(
+        _require_amounts(
             gross_minor=self.gross_minor, fee_minor=self.fee_minor, net_minor=self.net_minor
         )
+        _require_size(MAX_REF_BYTES, payment_ref=self.payment_ref)
         if not _CURRENCY_CODE.fullmatch(self.currency):
             raise ValueError(f"currency must be three uppercase letters: {self.currency!r}")
 

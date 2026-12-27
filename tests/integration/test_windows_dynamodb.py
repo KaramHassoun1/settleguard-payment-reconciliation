@@ -15,13 +15,25 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from settleguard.adapters.dynamodb.client import make_client
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.application.codec import to_json
 from settleguard.application.ports import AddResult, Fact, FactStore, Ledger
 from settleguard.application.windows import close_window, record_fact
+from settleguard.application.worker import DrainReport, drain
 from settleguard.domain.errors import LateFact, PostingConflict, WindowOverflow
-from settleguard.domain.events import PaymentCaptured, WindowClosed
+from settleguard.domain.events import (
+    MAX_AMOUNT_MINOR,
+    MAX_ID_BYTES,
+    MAX_REF_BYTES,
+    Event,
+    PaymentCaptured,
+    SettlementRow,
+    WindowClosed,
+)
+from settleguard.domain.journal import capture_entry, settlement_entry
+from settleguard.domain.matching import Match, ReasonCode, ReconException
 from settleguard.domain.refs import make_ref
 from settleguard.synthetic.generator import Dataset, generate
-from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of, facts_of
+from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of, facts_of
 from tests.faults import FaultyClient, cancelled
 
 pytestmark = pytest.mark.db
@@ -43,6 +55,35 @@ def test_dynamodb_and_memory_give_the_same_ledger(client: DynamoDBClient, table_
 
     assert close_window(facts, ledger, data.close)
     assert digest_of(ledger) == digest
+
+
+def test_messages_at_every_limit_are_stored_posted_and_read_back(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    def longest_id(first: str) -> str:
+        return first.ljust(MAX_ID_BYTES, "x")
+
+    window, most = longest_id("w"), MAX_AMOUNT_MINOR
+    capture = PaymentCaptured(longest_id("c"), window, make_ref(1), most, "JPY", 1)
+    row = SettlementRow(longest_id("r"), window, make_ref(1), most, 1, most - 1, "JPY")
+    unknown = SettlementRow(
+        longest_id("u"), window, "?" * MAX_REF_BYTES, -most, -most, -most, "JPY"
+    )
+    close = WindowClosed(longest_id("x"), window, 1, 2)
+    facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
+    queue = InMemoryQueue()
+    events: list[Event] = [capture, row, unknown, close]
+    queue.send(map(to_json, events))
+
+    assert drain(queue, facts, ledger) == DrainReport(processed=4, dead_lettered=0, waiting=0)
+
+    captures, rows = facts.load(window)
+    assert (captures, set(rows)) == ([capture], {row, unknown})
+    assert facts.closed_window(window) == close
+    entries = sorted(ledger.entries(), key=lambda entry: entry.kind)
+    assert entries == [capture_entry(capture), settlement_entry(Match(capture, row))]
+    garbled = ReconException(window, ReasonCode.GARBLED_REFERENCE, (unknown.event_id,))
+    assert ledger.exceptions() == [garbled]
 
 
 def test_a_payment_captured_in_two_windows_stops_the_second(
