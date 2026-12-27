@@ -16,7 +16,7 @@
 - Money is `int` minor units. `float` and `bool` are rejected with `TypeError`, including when parsed from JSON.
 - Currencies: `USD`, `EUR`, `JPY`.
 - DynamoDB Local image `amazon/dynamodb-local:3.3.2`, in memory, on `127.0.0.1:18000`. No real AWS endpoint or credentials anywhere.
-- Dependencies point inwards only: `entrypoints` -> `adapters`, `synthetic` -> `application` -> `domain`. `adapters` and `synthetic` do not import each other.
+- Dependencies point inwards only: `entrypoints` -> `adapters` -> `application` -> `domain`. `synthetic` imports `domain` only, and `adapters` never import it.
 - `domain` and `application` never import `boto3`, `botocore` or `sqlite3`, and perform no I/O of their own. Only `entrypoints` and tests choose concrete adapters.
 - `uv run lint-imports` enforces both rules and is part of every "run all checks" step.
 - No wall-clock time or randomness in stored ledger data.
@@ -119,7 +119,7 @@ Also test: `from_json(to_json(e)) == e` for each event type; `PaymentCaptured` r
 
 - [ ] **Step 3: Run them.** `uv run pytest -q`. Expected: import errors.
 
-- [ ] **Step 4: Implement `refs.py`, `events.py` and `codec.py`.** The check is `98 - (number * 100) % 97`, zero-padded to two digits; a reference is valid when `(number * 100 + check) % 97 == 1`. Require the exact pattern `PAY-\d{10}-\d{2}` in ASCII digits. JSON has a `type` field and sorted keys.
+- [ ] **Step 4: Implement `refs.py`, `events.py` and `codec.py`.** The check is `98 - (number * 100) % 97`, zero-padded to two digits; a reference is valid only when its check digits equal the ones `make_ref` produces, so the aliases `00`, `01` and `99` are rejected. Require the exact pattern `PAY-\d{10}-\d{2}` in ASCII digits. JSON has a `type` field and sorted keys.
 
 - [ ] **Step 5: Run all checks.** Expected: pass.
 
