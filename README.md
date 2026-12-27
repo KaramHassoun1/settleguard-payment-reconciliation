@@ -137,8 +137,15 @@ Matching agreed with the answer key, the trial balance was zero in every currenc
 every entry the matcher's result calls for (38,590 of 38,590), and closing a 1,000-row window a
 second time wrote 0 entries and added 0.
 
-Matching is in memory. Recording and posting use a separate 20,000-row sample; a run that posts all
-200,000 rows has not been done yet. Details and method:
+Matching is in memory. Recording and posting use a separate 20,000-row sample by default. A
+separate run recorded and posted all 200,000 rows, and every check passed:
+
+| Stage | Rows | Handled | Seconds | Rate |
+|---|---|---|---|---|
+| Record facts | 200,000 | 397,966 facts | 217.07 | 1,833 facts/s |
+| Close and post | 200,000 | 385,944 entries | 267.54 | 1,443 entries/s |
+
+Details and method:
 [docs/benchmarks/milestone-1.md](docs/benchmarks/milestone-1.md).
 
 ### What DynamoDB Local cannot show

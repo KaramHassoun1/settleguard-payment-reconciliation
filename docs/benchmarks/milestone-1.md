@@ -68,24 +68,29 @@ between runs.
 
 ## Sign-off run: 200,000 rows recorded and posted
 
-Not run yet. Matching has run on 200,000 rows. Recording and posting have run on 20,000.
+Seed 1. Run on 2026-12-27, on a freshly started database.
 
 ```sh
 uv run python -m settleguard.entrypoints.bench --post-rows 200000 --json sign-off.json
 ```
 
-<!-- SIGN-OFF RESULTS: replace this table's blanks and the "Not run yet" line above, and update README.md. -->
-
 | Stage | Rows | Handled | Seconds | Rate |
 |---|---|---|---|---|
-| generate | | | | |
-| match | | | | |
-| record | | | | |
-| post | | | | |
+| generate | 200,000 | 200,000 rows | 1.23 | 162,547 rows/s |
+| match | 200,000 | 200,000 rows | 1.48 | 135,577 rows/s |
+| record | 200,000 | 397,966 facts | 217.07 | 1,833 facts/s |
+| post | 200,000 | 385,944 entries | 267.54 | 1,443 entries/s |
 
 | Check | Result |
 |---|---|
-| Answer key | |
-| Trial balance | |
-| Entries posted | |
-| Double posts | |
+| Answer key | ok |
+| Trial balance | ok |
+| Entries posted | ok, 385,944 of 385,944 expected |
+| Double posts | 0, from closing the 1,000-row window twice |
+
+The whole command took 728 seconds. Nearly four minutes of that is the final check, which reads
+the whole table back in pages. Posting was about 10% slower per entry than in the default run.
+
+An earlier attempt posted every entry but failed in that final check: without a page limit,
+DynamoDB Local loads the rest of the table into memory for each page and ran out. The ledger's
+scans now set one.
