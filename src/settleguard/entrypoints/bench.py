@@ -1,0 +1,330 @@
+"""Benchmark the local core and check what it wrote.
+
+    python -m settleguard.entrypoints.bench [--rows N] [--post-rows N] [--seed N] [--json PATH]
+
+Matching runs on every row. Recording facts and closing the window run against DynamoDB Local on
+`--post-rows` rows. The exit status is 1 if any check fails.
+"""
+
+import argparse
+import json
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from functools import partial
+from itertools import batched, chain
+from pathlib import Path
+from uuid import uuid4
+
+from mypy_boto3_dynamodb import DynamoDBClient
+
+from settleguard.adapters.dynamodb.client import create_table, make_client
+from settleguard.adapters.dynamodb.facts import DynamoFactStore
+from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.application.ports import FactStore
+from settleguard.application.windows import close_window, record_fact
+from settleguard.domain.events import WindowClosed
+from settleguard.domain.journal import trial_balance
+from settleguard.domain.matching import ReconException, match
+from settleguard.synthetic.generator import MIN_ROWS, generate
+
+DEFAULT_ROWS = 200_000
+DEFAULT_POST_ROWS = 20_000
+# Rows of the window that is closed twice.
+REPEAT_ROWS = 1_000
+# Threads that write facts, and threads that post. Each of those writes is a transaction.
+WORKERS = 8
+MATCH_RUNS = 3
+PROGRESS_SECONDS = 10
+ENDPOINT_PORT = 18000
+DISCLAIMER = "Local results. Not a measure of AWS throughput."
+
+
+@dataclass(frozen=True)
+class StageResult:
+    # Settlement rows in the data set the stage ran on.
+    rows: int
+    # What the stage handled, in `unit`. The rate is this per second.
+    count: int
+    unit: str
+    seconds: float
+    rate: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "rate", self.count / self.seconds)
+
+
+@dataclass(frozen=True)
+class Environment:
+    python: str
+    machine: str
+    cpu_count: int | None
+    dynamodb_local: str
+
+
+@dataclass(frozen=True)
+class BenchReport:
+    rows: int
+    post_rows: int
+    seed: int
+    workers: int
+    stages: dict[str, StageResult]
+    answer_key_ok: bool
+    trial_balance_ok: bool
+    double_posts: int
+    environment: Environment
+
+    @property
+    def passed(self) -> bool:
+        return self.answer_key_ok and self.trial_balance_ok and self.double_posts == 0
+
+
+class _Tally:
+    """A count that many threads add to."""
+
+    def __init__(self) -> None:
+        self.value = 0
+        self._lock = threading.Lock()
+
+    def add(self) -> None:
+        with self._lock:
+            self.value += 1
+
+
+class _Timer:
+    seconds = 0.0
+
+
+@contextmanager
+def _stage(name: str, tally: _Tally | None = None, total: int | None = None) -> Iterator[_Timer]:
+    """Time the block, and say on stderr how far it has got while it runs."""
+    timer, finished = _Timer(), threading.Event()
+    start = time.perf_counter()
+
+    def progress() -> str:
+        if tally is None:
+            return ""
+        return f" {tally.value:,}" if total is None else f" {tally.value:,} of {total:,}"
+
+    def report() -> None:
+        while not finished.wait(PROGRESS_SECONDS):
+            elapsed = time.perf_counter() - start
+            print(f"{name}:{progress()} after {elapsed:.0f}s", file=sys.stderr, flush=True)
+
+    print(f"{name}: started", file=sys.stderr, flush=True)
+    reporter = threading.Thread(target=report, daemon=True)
+    reporter.start()
+    try:
+        yield timer
+        timer.seconds = time.perf_counter() - start
+    finally:
+        finished.set()
+        reporter.join()
+
+
+@contextmanager
+def _temporary_table(client: DynamoDBClient) -> Iterator[str]:
+    name = f"bench-{uuid4().hex}"
+    create_table(client, name)
+    try:
+        yield name
+    finally:
+        client.delete_table(TableName=name)
+
+
+def run(rows: int, post_rows: int, seed: int) -> BenchReport:
+    """Generate and match `rows` rows, then record and post a data set of `post_rows` rows."""
+    _check_sizes(rows, post_rows)
+    client = make_client()
+    with _temporary_table(client) as table:
+        matching_ok, matching = _match_all(rows, seed)
+        facts = DynamoFactStore(client, table)
+        posted = _Tally()
+        # The hook runs once for each entry that is newly written.
+        ledger = DynamoLedger(client, table, partial(_count_posted, posted))
+
+        # Closed twice first, while the table is small, so that counting the entries is quick.
+        # A window uses at most 2 * rows references, so starting above the sample's shares none.
+        repeat_close, repeat_expected, _ = _record_window(
+            facts, seed, min(REPEAT_ROWS, post_rows), "repeat", first_ref=1 + 2 * post_rows
+        )
+        with _stage("close the repeat window twice"):
+            _close(facts, ledger, repeat_close)
+            before = len(ledger.entries())
+            _close(facts, ledger, repeat_close)
+            double_posts = len(ledger.entries()) - before
+
+        close, expected, record = _record_window(facts, seed, post_rows, "sample", first_ref=1)
+        posted.value = 0
+        with _stage("post", posted) as timer:
+            _close(facts, ledger, close)
+        post = StageResult(post_rows, posted.value, "entries", timer.seconds)
+
+        with _stage("check the ledger"):
+            stored_ok = set(ledger.exceptions()) == expected | repeat_expected
+            entries = ledger.entries()
+            balanced = _balances_to_zero(trial_balance(entries))
+
+    return BenchReport(
+        rows=rows,
+        post_rows=post_rows,
+        seed=seed,
+        workers=WORKERS,
+        stages={**matching, "record": record, "post": post},
+        answer_key_ok=matching_ok and stored_ok,
+        trial_balance_ok=balanced,
+        double_posts=double_posts,
+        environment=_environment(),
+    )
+
+
+def _check_sizes(rows: int, post_rows: int) -> None:
+    if not MIN_ROWS <= post_rows <= rows:
+        raise ValueError(f"post_rows must be between {MIN_ROWS} and rows ({rows}): {post_rows}")
+
+
+def _match_all(rows: int, seed: int) -> tuple[bool, dict[str, StageResult]]:
+    """Whether matching agrees with the answer key, and the timings of both stages.
+
+    A function of its own so that the data set is released before the next one is built.
+    """
+    with _stage("generate") as generating:
+        data = generate(seed, rows)
+
+    seconds = []
+    agrees = True
+    with _stage("match"):
+        for _ in range(MATCH_RUNS):
+            start = time.perf_counter()
+            result = match(data.captures, data.rows)
+            seconds.append(time.perf_counter() - start)
+            agrees = agrees and set(result.exceptions) == data.answer_key
+
+    return agrees, {
+        "generate": StageResult(rows, rows, "rows", generating.seconds),
+        "match": StageResult(rows, rows, "rows", statistics.median(seconds)),
+    }
+
+
+def _record_window(
+    facts: FactStore, seed: int, rows: int, window_id: str, first_ref: int
+) -> tuple[WindowClosed, frozenset[ReconException], StageResult]:
+    """Record the facts of a new window.
+
+    Returns its close event and answer key, which are all that is needed once the facts are stored.
+    """
+    data = generate(seed, rows, window_id, first_ref)
+    total = len(data.captures) + len(data.rows)
+    recorded = _Tally()
+    add = partial(record_fact, facts)
+    with (
+        _stage(f"record {window_id}", recorded, total) as timer,
+        ThreadPoolExecutor(WORKERS) as pool,
+    ):
+        # In batches, so that little is left to cancel after a failure or Ctrl-C.
+        for batch in batched(chain(data.captures, data.rows), 1000, strict=False):
+            for _ in pool.map(add, batch):
+                recorded.add()
+    return data.close, data.answer_key, StageResult(rows, total, "facts", timer.seconds)
+
+
+def _count_posted(posted: _Tally, point: str) -> None:
+    if point == "after_post":
+        posted.add()
+
+
+def _close(facts: FactStore, ledger: DynamoLedger, event: WindowClosed) -> None:
+    if not close_window(facts, ledger, event, WORKERS):
+        raise RuntimeError(f"window {event.window_id} is missing facts that were recorded")
+
+
+def _balances_to_zero(balances: dict[tuple[str, str], int]) -> bool:
+    totals: defaultdict[str, int] = defaultdict(int)
+    for (_, currency), balance in balances.items():
+        totals[currency] += balance
+    return not any(totals.values())
+
+
+def _environment() -> Environment:
+    cpu = _output("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor()
+    # The server does not report its version, so ask Docker which image holds the port.
+    image = _output("docker", "ps", "--filter", f"publish={ENDPOINT_PORT}", "--format={{.Image}}")
+    return Environment(
+        python=platform.python_version(),
+        machine=f"{cpu}, {platform.system()} {platform.release()} {platform.machine()}",
+        cpu_count=os.cpu_count(),
+        dynamodb_local=image.rpartition(":")[2] or "unknown",
+    )
+
+
+def _output(*command: str) -> str:
+    """What the command prints, or nothing if it cannot be run."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip()
+
+
+def _render(report: BenchReport) -> str:
+    env = report.environment
+    stages = [
+        f"{name:<9}{stage.rows:>9,}{stage.count:>10,} {stage.unit:<8}"
+        f"{stage.seconds:>9.2f}{stage.rate:>12,.0f}/s"
+        for name, stage in report.stages.items()
+    ]
+    return "\n".join(
+        [
+            f"Matching ran on {report.rows:,} rows. Recording and posting ran on "
+            f"{report.post_rows:,} rows with {report.workers} threads. Seed {report.seed}.",
+            "",
+            f"{'stage':<9}{'rows':>9}{'handled':>10} {'':<8}{'seconds':>9}{'rate':>14}",
+            *stages,
+            "",
+            f"answer key      {_verdict(report.answer_key_ok)}",
+            f"trial balance   {_verdict(report.trial_balance_ok)}",
+            f"double posts    {report.double_posts}",
+            "",
+            f"Machine: {env.machine}, {env.cpu_count} CPUs",
+            f"Python {env.python}, DynamoDB Local {env.dynamodb_local}",
+            DISCLAIMER,
+        ]
+    )
+
+
+def _verdict(ok: bool) -> str:
+    return "ok" if ok else "FAILED"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m settleguard.entrypoints.bench")
+    parser.add_argument("--rows", type=int, default=DEFAULT_ROWS, help="rows to match")
+    parser.add_argument(
+        "--post-rows", type=int, default=DEFAULT_POST_ROWS, help="rows to record and post"
+    )
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--json", type=Path, help="also write the results to this file")
+    args = parser.parse_args(argv)
+    try:
+        _check_sizes(args.rows, args.post_rows)
+    except ValueError as error:
+        parser.error(str(error))
+
+    report = run(args.rows, args.post_rows, args.seed)
+    print(_render(report))
+    if args.json is not None:
+        args.json.write_text(json.dumps(asdict(report), indent=2) + "\n")
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

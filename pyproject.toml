@@ -35,12 +35,11 @@ include_external_packages = true
 
 # Layers, outermost first. `exhaustive` fails the check until a new package is listed here.
 # `|` keeps siblings from importing each other.
-# Still to come: "entrypoints" on top.
 [[tool.importlinter.contracts]]
 name = "Dependencies point inwards"
 type = "layers"
 containers = ["settleguard"]
-layers = ["adapters | synthetic", "application", "domain"]
+layers = ["entrypoints", "adapters | synthetic", "application", "domain"]
 exhaustive = true
 
 [[tool.importlinter.contracts]]
