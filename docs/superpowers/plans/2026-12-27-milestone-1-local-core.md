@@ -4,9 +4,9 @@
 
 **Goal:** A local reconciliation core that gives the same ledger for any event order, never double-posts after a crash, and is benchmarked on 200K rows.
 
-**Architecture:** Events are recorded as immutable facts. When a window's close event finds every expected fact, a pure matcher produces matches and exceptions; matches post through a conditional DynamoDB transaction. A SQLite queue stands in for SQS.
+**Architecture:** Events are recorded as immutable facts. When a window's close event finds every expected fact, a pure matcher produces matches and exceptions; matches post through a conditional DynamoDB transaction. The code follows clean architecture: a pure domain, use cases that depend only on ports, and replaceable adapters. A SQLite queue adapter stands in for SQS.
 
-**Tech Stack:** Python 3.13, uv, boto3, DynamoDB Local 3.3.2 in Docker, SQLite (stdlib), pytest, pytest-xdist, Hypothesis, ruff, mypy.
+**Tech Stack:** Python 3.13, uv, boto3, DynamoDB Local 3.3.2 in Docker, SQLite (stdlib), pytest, pytest-xdist, Hypothesis, ruff, mypy, import-linter.
 
 **Spec:** `docs/superpowers/specs/2026-12-27-milestone-1-local-core-design.md`
 
@@ -16,11 +16,13 @@
 - Money is `int` minor units. `float` and `bool` are rejected with `TypeError`, including when parsed from JSON.
 - Currencies: `USD`, `EUR`, `JPY`.
 - DynamoDB Local image `amazon/dynamodb-local:3.3.2`, in memory, on `127.0.0.1:18000`. No real AWS endpoint or credentials anywhere.
-- The matcher performs no I/O and never imports the generator.
+- Dependencies point inwards only: `entrypoints` -> `adapters`, `synthetic` -> `application` -> `domain`. `adapters` and `synthetic` do not import each other.
+- `domain` and `application` never import `boto3`, `botocore` or `sqlite3`, and perform no I/O of their own. Only `entrypoints` and tests choose concrete adapters.
+- `uv run lint-imports` enforces both rules and is part of every "run all checks" step.
 - No wall-clock time or randomness in stored ledger data.
 - All code passes `uv run ruff check .`, `uv run ruff format --check .` and `uv run mypy` (strict, on `src` and `tests`).
 - Tests that need DynamoDB carry `@pytest.mark.db` and use their own uniquely named table, so they can run in parallel.
-- Run the independent checks at the same time: ruff, mypy, `pytest -m "not db"`, and `pytest -m db -n 4`. No single test should take over 20 seconds.
+- Run the independent checks at the same time: ruff, mypy, `lint-imports`, `pytest -m "not db"`, and `pytest -m db -n 4`. No single test should take over 20 seconds.
 - Work on branch `milestone-1-local-core`. Never push.
 - Commits end with `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`.
 
@@ -34,28 +36,47 @@
 
 ## File Structure
 
-| File | Responsibility |
-|---|---|
-| `src/settleguard/refs.py` | Build and check payment references |
-| `src/settleguard/events.py` | Event types, validation, JSON encoding |
-| `src/settleguard/matcher.py` | Pure matching and reason codes |
-| `src/settleguard/generator.py` | Seeded events and the answer key |
-| `src/settleguard/journal.py` | Balanced entries, entry builders, trial balance |
-| `src/settleguard/table.py` | Client and table creation |
-| `src/settleguard/ledger.py` | Conditional posting, exceptions, digest |
-| `src/settleguard/facts.py` | Fact recording and window state |
-| `src/settleguard/reconcile.py` | Close a window: load, match, post |
-| `src/settleguard/localqueue.py` | SQLite at-least-once queue |
-| `src/settleguard/worker.py` | Queue loop |
-| `src/settleguard/bench.py` | Benchmark command |
+```
+settle-guard/
+  src/settleguard/
+    domain/                 business rules, standard library only
+      refs.py               build and check payment references
+      events.py             event types and validation
+      matching.py           reason codes and the pure matcher
+      journal.py            balanced entries, entry builders, trial balance
+      digest.py             hash of a whole ledger
+      errors.py             FactConflict, LateFact, WindowOverflow, PostingConflict
+    application/            use cases, depend on domain and ports only
+      ports.py              Ledger, FactStore and MessageQueue protocols
+      codec.py              event JSON encoding
+      windows.py            record facts, close windows
+      worker.py             queue loop
+    adapters/               the outside world
+      dynamodb/client.py    client and table creation
+      dynamodb/ledger.py    conditional posting
+      dynamodb/facts.py     fact and window storage
+      sqlite/queue.py       local at-least-once queue
+    synthetic/generator.py  seeded events and the answer key
+    entrypoints/bench.py    benchmark command
+  infra/local/compose.yaml  DynamoDB Local
+  tests/
+    unit/                   domain, application and generator, no Docker
+    contract/               one suite run against every adapter of a port
+    integration/            DynamoDB-specific behaviour
+    proofs/                 replay and crash
+    fakes.py                in-memory ports
+  docs/
+```
+
+`infra/` is deployment, `adapters/` is code that talks to external systems. Milestone 2 adds `infra/cdk/`, `adapters/sqs/` and Lambda handlers in `entrypoints/`; milestone 3 adds `adapters/bedrock/`. Do not create empty folders for them now.
 
 ---
 
 ### Task 1: Project setup, references and events
 
 **Files:**
-- Create: `pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`, `CLAUDE.md`, `src/settleguard/__init__.py`, `src/settleguard/refs.py`, `src/settleguard/events.py`
-- Test: `tests/test_refs.py`, `tests/test_events.py`
+- Create: `pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`, `CLAUDE.md`, `src/settleguard/__init__.py`, `src/settleguard/domain/refs.py`, `src/settleguard/domain/events.py`, `src/settleguard/application/codec.py`, and an `__init__.py` in each package
+- Test: `tests/unit/test_refs.py`, `tests/unit/test_events.py`, `tests/unit/test_codec.py`
 
 **Interfaces:**
 - Produces:
@@ -64,9 +85,10 @@
     - `PaymentCaptured(event_id: str, window_id: str, payment_ref: str, amount_minor: int, currency: str, expected_fee_minor: int)`
     - `SettlementRow(event_id: str, window_id: str, payment_ref: str, gross_minor: int, fee_minor: int, net_minor: int, currency: str)`
     - `WindowClosed(event_id: str, window_id: str, expected_captures: int, expected_rows: int)`
-  - `events.Event` (union of the three), `events.to_json(event: Event) -> str`, `events.from_json(text: str) -> Event`
+  - `events.Event` (union of the three)
+  - `codec.to_json(event: Event) -> str`, `codec.from_json(text: str) -> Event`
 
-- [ ] **Step 1: Set up the project.** Create the branch, then `pyproject.toml` with the `uv_build` backend, `boto3`, and a dev group of pytest, pytest-xdist, hypothesis, ruff, mypy and `boto3-stubs[dynamodb]`. Register the `db` marker. `CLAUDE.md` holds the spec's four rules, the check commands from Global Constraints, how to start DynamoDB Local, and links to the spec and plan. Commit `.claude/settings.json` too.
+- [ ] **Step 1: Set up the project.** Create the branch, then `pyproject.toml` with the `uv_build` backend, `boto3`, and a dev group of pytest, pytest-xdist, hypothesis, ruff, mypy, import-linter and `boto3-stubs[dynamodb]`. Register the `db` marker. Configure import-linter with the two dependency rules from Global Constraints, adding each package to the contract in the task that creates it. Prove it works by adding `import boto3` to a domain file, seeing `lint-imports` fail, and removing it. `CLAUDE.md` holds the spec's four rules, the layer map and dependency rule, the check commands from Global Constraints, how to start DynamoDB Local, and links to the spec and plan. Commit `.claude/settings.json` too.
 
 - [ ] **Step 2: Write the failing tests**
 
@@ -97,7 +119,7 @@ Also test: `from_json(to_json(e)) == e` for each event type; `PaymentCaptured` r
 
 - [ ] **Step 3: Run them.** `uv run pytest -q`. Expected: import errors.
 
-- [ ] **Step 4: Implement `refs.py` and `events.py`.** The check is `98 - (number * 100) % 97`, zero-padded to two digits; a reference is valid when `(number * 100 + check) % 97 == 1`. Require the exact pattern `PAY-\d{10}-\d{2}` in ASCII digits. JSON has a `type` field and sorted keys.
+- [ ] **Step 4: Implement `refs.py`, `events.py` and `codec.py`.** The check is `98 - (number * 100) % 97`, zero-padded to two digits; a reference is valid when `(number * 100 + check) % 97 == 1`. Require the exact pattern `PAY-\d{10}-\d{2}` in ASCII digits. JSON has a `type` field and sorted keys.
 
 - [ ] **Step 5: Run all checks.** Expected: pass.
 
@@ -108,8 +130,8 @@ Also test: `from_json(to_json(e)) == e` for each event type; `PaymentCaptured` r
 ### Task 2: Matcher
 
 **Files:**
-- Create: `src/settleguard/matcher.py`
-- Test: `tests/test_matcher.py`
+- Create: `src/settleguard/domain/matching.py`
+- Test: `tests/unit/test_matching.py`
 
 **Interfaces:**
 - Consumes: Task 1 types and `make_ref`, `is_valid_ref`
@@ -150,7 +172,7 @@ def test_order_never_matters(window, rng):
 
 `windows()` draws up to 12 captures and 12 rows from only 4 reference numbers, so collisions are common. Also assert as properties: every row appears in a match or an exception, and no reference appears in two matches.
 
-- [ ] **Step 2: Run them.** `uv run pytest tests/test_matcher.py -q`. Expected: import errors.
+- [ ] **Step 2: Run them.** `uv run pytest tests/unit/test_matching.py -q`. Expected: import errors.
 
 - [ ] **Step 3: Implement `match`.** Follow the check order in the spec's Matching section. Raise `ValueError` if inputs span more than one window. Sort outputs by event ID or exception ID.
 
@@ -163,8 +185,8 @@ def test_order_never_matters(window, rng):
 ### Task 3: Seeded generator
 
 **Files:**
-- Create: `src/settleguard/generator.py`
-- Test: `tests/test_generator.py`
+- Create: `src/settleguard/synthetic/generator.py`
+- Test: `tests/unit/test_generator.py`
 
 **Interfaces:**
 - Consumes: Tasks 1 and 2
@@ -188,7 +210,7 @@ def test_matcher_agrees_with_answer_key(seed):
     assert {e.reason for e in data.answer_key} == set(ReasonCode) - {ReasonCode.DUPLICATE_CAPTURE}
 ```
 
-Also test: `rows < 20` raises `ValueError`; the close event's counts equal the lengths; all event IDs are unique; all three currencies appear; `matcher.py` does not import `generator`.
+Also test: `rows < 20` raises `ValueError`; the close event's counts equal the lengths; all event IDs are unique; all three currencies appear.
 
 - [ ] **Step 2: Run them.** Expected: import errors.
 
@@ -203,8 +225,8 @@ Also test: `rows < 20` raises `ValueError`; the close event's counts equal the l
 ### Task 4: Journal and DynamoDB ledger
 
 **Files:**
-- Create: `compose.yaml`, `src/settleguard/journal.py`, `src/settleguard/table.py`, `src/settleguard/ledger.py`, `tests/conftest.py`
-- Test: `tests/test_journal.py`, `tests/test_ledger.py`
+- Create: `infra/local/compose.yaml`, `src/settleguard/domain/journal.py`, `src/settleguard/domain/digest.py`, `src/settleguard/domain/errors.py`, `src/settleguard/application/ports.py`, `src/settleguard/adapters/dynamodb/client.py`, `src/settleguard/adapters/dynamodb/ledger.py`, `tests/conftest.py`, `tests/fakes.py`
+- Test: `tests/unit/test_journal.py`, `tests/contract/test_ledger_contract.py`, `tests/integration/test_dynamodb_ledger.py`
 
 **Interfaces:**
 - Consumes: Tasks 1 and 2
@@ -213,27 +235,28 @@ Also test: `rows < 20` raises `ValueError`; the close event's counts equal the l
   - `journal.Entry(entry_id: str, payment_ref: str, kind: Literal["capture", "settlement"], evidence_ids: tuple[str, ...], lines: tuple[Line, ...])`
   - `journal.capture_entry(c: PaymentCaptured) -> Entry`, `journal.settlement_entry(m: Match) -> Entry`
   - `journal.trial_balance(entries: Iterable[Entry]) -> dict[tuple[str, str], int]`, keyed by (account, currency), debits positive
-  - `table.make_client(endpoint: str = "http://127.0.0.1:18000", max_connections: int = 32) -> DynamoDBClient`, `table.create_table(client, name: str) -> None`
-  - `ledger.PostResult(StrEnum)`: `POSTED`, `ALREADY_POSTED`
-  - `ledger.PostingConflict(Exception)`
-  - `ledger.Ledger(client, table: str, hook: Callable[[str], None] = no-op)` with `post(entry: Entry) -> PostResult`, `entries() -> list[Entry]`, `payment_status(ref: str) -> str | None`, `put_exception(e: ReconException) -> None`, `exceptions() -> list[ReconException]`, `digest() -> str`
-  - pytest fixtures `client` (session) and `table_name` (fresh table per test, deleted afterwards)
+  - `digest.ledger_digest(entries: Iterable[Entry], statuses: Mapping[str, str], exceptions: Iterable[ReconException]) -> str`
+  - `errors.FactConflict`, `errors.LateFact`, `errors.WindowOverflow`, `errors.PostingConflict` (all `Exception`)
+  - `ports.PostResult(StrEnum)`: `POSTED`, `ALREADY_POSTED`
+  - `ports.Ledger(Protocol)`: `post(entry: Entry) -> PostResult`, `entries() -> list[Entry]`, `payment_statuses() -> dict[str, str]`, `put_exception(e: ReconException) -> None`, `exceptions() -> list[ReconException]`
+  - `client.make_client(endpoint: str = "http://127.0.0.1:18000", max_connections: int = 32) -> DynamoDBClient`, `client.create_table(client, name: str) -> None`
+  - `adapters.dynamodb.ledger.DynamoLedger(client, table: str, hook: Callable[[str], None] = no-op)`, implementing `Ledger`
+  - `tests.fakes.InMemoryLedger()`, implementing `Ledger` with a lock
+  - pytest fixtures `client` (session), `table_name` (fresh table per test, deleted afterwards) and `ledger` (parametrized over both implementations; the DynamoDB parameter carries the `db` mark). Test helper `digest_of(ledger: Ledger) -> str`
 
 - [ ] **Step 1: Write the failing journal tests.** Capture of 1000 USD gives `provider_receivable` D 1000 and `merchant_payable` C 1000. Its clean settlement gives `cash_in_transit` D 970, `provider_fees` D 30 and `provider_receivable` C 1000. Together the trial balance is `{cash_in_transit: 970, provider_fees: 30, merchant_payable: -1000, provider_receivable: 0}` in USD. A zero fee or zero net omits that line. `Entry` raises `ValueError` if debits and credits differ in any currency, if there are no lines, or if a line is 0 or less.
 
-- [ ] **Step 2: Write the failing ledger tests**
+- [ ] **Step 2: Write the failing ledger tests.** The contract suite runs these against both implementations:
 
 ```python
-@pytest.mark.db
 def test_second_post_is_a_no_op(ledger, cap, stl):
     assert ledger.post(cap) is PostResult.POSTED
     assert ledger.post(stl) is PostResult.POSTED
-    before = ledger.digest()
+    before = digest_of(ledger)
     assert ledger.post(stl) is PostResult.ALREADY_POSTED
     assert ledger.post(cap) is PostResult.ALREADY_POSTED
-    assert ledger.digest() == before and len(ledger.entries()) == 2
+    assert digest_of(ledger) == before and len(ledger.entries()) == 2
 
-@pytest.mark.db
 def test_eight_racing_posts_write_once(ledger, cap):
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(ledger.post, [cap] * 8))
@@ -241,16 +264,18 @@ def test_eight_racing_posts_write_once(ledger, cap):
     assert len(ledger.entries()) == 1
 ```
 
-Also test:
+Also in the contract suite:
 - Same `entry_id` with different lines raises `PostingConflict` and leaves the digest unchanged.
 - A settlement with no capture raises `PostingConflict` and writes nothing.
-- Status goes `None`, `CAPTURED`, `SETTLED`.
+- Status goes absent, `CAPTURED`, `SETTLED`.
+- `put_exception` twice stores one exception.
+
+In the DynamoDB integration tests:
 - Lost response: a client wrapper performs the first `transact_write_items`, then raises `botocore.exceptions.ReadTimeoutError`. The caller's next `post` returns `ALREADY_POSTED` with one entry.
 - A wrapper raising `TransactionCanceledException` with reason `TransactionConflict` twice, then passing through, ends in `POSTED`. If it always raises, `post` re-raises after 8 attempts.
-- `put_exception` twice stores one exception.
 - With 3 MB of entries, `entries()` returns all of them, which proves pagination.
 
-- [ ] **Step 3: Run them.** `docker compose up -d`, then `uv run pytest -q`. Expected: import errors. If DynamoDB is unreachable, the `client` fixture fails with the message `Start DynamoDB Local: docker compose up -d`.
+- [ ] **Step 3: Run them.** `docker compose -f infra/local/compose.yaml up -d`, then `uv run pytest -q`. Expected: import errors. If DynamoDB is unreachable, the `client` fixture fails with the message `Start DynamoDB Local: docker compose -f infra/local/compose.yaml up -d`.
 
 - [ ] **Step 4: Implement.** One table with string keys `pk` and `sk`, on-demand billing.
 
@@ -260,7 +285,7 @@ Also test:
 | Payment | `PAYMENT#<ref>` | `PAYMENT` |
 | Exception | `EXC#<exception_id>` | `EXC` |
 
-`post` sends one `TransactWriteItems`: `Put` the entry with `attribute_not_exists(pk)` and `ReturnValuesOnConditionCheckFailure=ALL_OLD`, and `Update` the payment status with its required prior state. On a failed condition, compare the returned entry with the one being posted: equal means `ALREADY_POSTED`, anything else raises `PostingConflict`. On `TransactionConflict`, retry with jittered exponential backoff from 20 ms. Call `hook("before_post")` before the write and `hook("after_post")` after it succeeds. `digest` is the SHA-256 of canonical JSON of entries, payment statuses and exceptions, each sorted. Set dummy credentials explicitly in `make_client`.
+`post` sends one `TransactWriteItems`: `Put` the entry with `attribute_not_exists(pk)` and `ReturnValuesOnConditionCheckFailure=ALL_OLD`, and `Update` the payment status with its required prior state. On a failed condition, compare the returned entry with the one being posted: equal means `ALREADY_POSTED`, anything else raises `PostingConflict`. On `TransactionConflict`, retry with jittered exponential backoff from 20 ms. Call `hook("before_post")` before the write and `hook("after_post")` after it succeeds. `ledger_digest` is the SHA-256 of canonical JSON of entries, payment statuses and exceptions, each sorted. Set dummy credentials explicitly in `make_client`.
 
 - [ ] **Step 5: Run all checks.** Expected: pass.
 
@@ -268,62 +293,76 @@ Also test:
 
 ---
 
-### Task 5: Facts and window reconciliation
+### Task 5: Facts and window use cases
 
 **Files:**
-- Create: `src/settleguard/facts.py`, `src/settleguard/reconcile.py`
-- Test: `tests/test_facts.py`, `tests/test_reconcile.py`
+- Create: `src/settleguard/application/windows.py`, `src/settleguard/adapters/dynamodb/facts.py`
+- Modify: `src/settleguard/application/ports.py`, `tests/fakes.py`, `tests/conftest.py`
+- Test: `tests/unit/test_windows.py`, `tests/contract/test_facts_contract.py`, `tests/integration/test_windows_dynamodb.py`
 
 **Interfaces:**
 - Consumes: Tasks 1 to 4
 - Produces:
-  - `facts.FactConflict`, `facts.LateFact`, `facts.WindowOverflow` (all `Exception`)
-  - `facts.FactStore(client, table: str)` with `record(event: PaymentCaptured | SettlementRow) -> bool` (True when new), `counts(window_id: str) -> tuple[int, int]` (captures, rows), `close(event: WindowClosed) -> bool` (False when incomplete), `load(window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]`
-  - `reconcile.close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers: int = 8) -> bool` (False when incomplete)
+  - `ports.Fact = PaymentCaptured | SettlementRow`
+  - `ports.FactStore(Protocol)`, storage only, no business rules:
+    - `add(fact: Fact) -> bool` (True when new; `FactConflict` if the ID exists with other content)
+    - `contains(fact: Fact) -> bool`, `remove(fact: Fact) -> None`
+    - `counts(window_id: str) -> tuple[int, int]` (captures, rows)
+    - `load(window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]`
+    - `closed_window(window_id: str) -> WindowClosed | None`
+    - `mark_closed(event: WindowClosed) -> None` (repeatable; `FactConflict` if the expected counts differ)
+  - `adapters.dynamodb.facts.DynamoFactStore(client, table: str)` and `tests.fakes.InMemoryFactStore()`
+  - `windows.record_fact(facts: FactStore, fact: Fact) -> bool` (True when new)
+  - `windows.close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers: int = 8) -> bool` (False when incomplete)
 
-- [ ] **Step 1: Write the failing tests** (all `@pytest.mark.db`)
-  - Recording an event twice returns True then False. The same ID with other content raises `FactConflict`.
-  - `close` is False with one fact missing, and True once it arrives. Repeating it returns True.
+- [ ] **Step 1: Write the failing contract tests** for `FactStore`, run against both implementations: `add` twice gives True then False; conflicting content raises `FactConflict`; `remove` lowers `counts`; `load` returns everything for its own window only; `mark_closed` twice is fine, and with different counts raises `FactConflict`.
+
+- [ ] **Step 2: Write the failing use case tests** in `test_windows.py`, on the in-memory fakes
+  - Closing returns False with one fact missing and posts nothing, then True once it arrives. Repeating it returns True.
   - One fact more than expected raises `WindowOverflow`, and the ledger has no entries.
-  - Closing again with different counts raises `FactConflict`.
   - A new fact after close raises `LateFact` and leaves `counts` unchanged. Recording an existing fact after close returns False.
+  - Race: a fact store whose `add` closes the window just before writing. `record_fact` raises `LateFact` and the extra fact is gone.
   - `close_window` on `generate(1, 100)` gives exceptions equal to the answer key, one settlement entry per match, and a trial balance summing to zero in each currency. A second call leaves the digest unchanged.
-  - Posting is interrupted by a hook that raises on the third entry, then a late fact arrives and is rejected. Calling `close_window` again still completes, with the digest of an uninterrupted run.
+  - A ledger wrapper raises on the third post, then a late fact arrives and is rejected. Calling `close_window` again still completes, with the digest of an uninterrupted run.
   - The same reference captured in windows `w1` and `w2`: closing `w2` raises `PostingConflict`, and the `w1` entries are unchanged.
 
-- [ ] **Step 2: Run them.** Expected: import errors.
+  `test_windows_dynamodb.py` repeats the answer-key test and the two-window test on DynamoDB, and asserts its digest equals the in-memory digest.
 
-- [ ] **Step 3: Implement.** Facts use `pk = FACT#<window_id>#<shard>`, with 16 shards from the SHA-256 of `event_id`, and `sk = CAP#<event_id>` or `ROW#<event_id>`, written with `attribute_not_exists(pk)`. Window state is `pk = WINDOW#<window_id>`, `sk = WINDOW`. Use strongly consistent reads, and paginate.
+- [ ] **Step 3: Run them.** Expected: import errors.
 
-  `close` counts facts: below either expected count returns False; above either raises `WindowOverflow`; equal writes the window item conditionally, then counts again and applies the same overflow check.
+- [ ] **Step 4: Implement the adapter.** Facts use `pk = FACT#<window_id>#<shard>`, with 16 shards from the SHA-256 of `event_id`, and `sk = CAP#<event_id>` or `ROW#<event_id>`, written with `attribute_not_exists(pk)`. Window state is `pk = WINDOW#<window_id>`, `sk = WINDOW`. Use strongly consistent reads, and paginate.
 
-  `record` reads the window item first. If the window is closed and the fact does not exist, it raises `LateFact` without writing. Otherwise it writes, and if the fact was new it reads the window item again. If the window closed in between and counts exceed the expected counts, it deletes the fact it just wrote and raises `LateFact`. A late fact must never stay stored, or a retried close would count it and the window could never finish.
+- [ ] **Step 5: Implement the use cases.**
 
-  `close_window` closes, loads, matches, posts all capture entries, then all settlement entries, then stores exceptions. Post through a thread pool of `workers`; with `workers=1`, post in order on the calling thread.
+  `record_fact` reads the window first. If it is closed and the fact does not exist, it raises `LateFact` without writing. Otherwise it adds the fact, and if the fact was new it reads the window again. If the window closed in between and counts exceed the expected counts, it removes the fact it just wrote and raises `LateFact`. A late fact must never stay stored, or a retried close would count it and the window could never finish.
 
-- [ ] **Step 4: Run all checks.** Expected: pass.
+  `close_window` counts facts: below either expected count returns False; above either raises `WindowOverflow`; equal calls `mark_closed`, then counts again and applies the same overflow check. It then loads, matches, posts all capture entries, then all settlement entries, then stores exceptions. Post through a thread pool of `workers`; with `workers=1`, post in order on the calling thread.
 
-- [ ] **Step 5: Commit** `feat: add fact recording and window reconciliation`
+- [ ] **Step 6: Run all checks.** Expected: pass.
+
+- [ ] **Step 7: Commit** `feat: add fact storage and window reconciliation`
 
 ---
 
 ### Task 6: Queue, worker and replay proof
 
 **Files:**
-- Create: `src/settleguard/localqueue.py`, `src/settleguard/worker.py`
-- Test: `tests/test_localqueue.py`, `tests/test_replay.py`
+- Create: `src/settleguard/adapters/sqlite/queue.py`, `src/settleguard/application/worker.py`
+- Modify: `src/settleguard/application/ports.py`
+- Test: `tests/unit/test_sqlite_queue.py`, `tests/unit/test_worker.py`, `tests/proofs/test_replay.py`
 
 **Interfaces:**
 - Consumes: Tasks 1 to 5
 - Produces:
-  - `localqueue.Message(id: int, body: str, receives: int)`
-  - `localqueue.LocalQueue(path: Path)` with `send(bodies: Iterable[str])`, `receive() -> Message | None`, `ack(id: int)`, `requeue(id: int)` (to the back), `dead_letter(id: int, error: str)`, `dead_letters() -> list[tuple[str, str]]` (body, error), `pending() -> int`. Opening a queue makes unacknowledged messages available again.
+  - `ports.Message(id: str, body: str, receives: int)`
+  - `ports.MessageQueue(Protocol)` with `send(bodies: Iterable[str])`, `receive() -> Message | None`, `ack(id: str)`, `requeue(id: str)` (to the back), `dead_letter(id: str, error: str)`, `pending() -> int`
+  - `adapters.sqlite.queue.SqliteQueue(path: Path)`, implementing `MessageQueue`, plus `dead_letters() -> list[tuple[str, str]]` (body, error). Opening a queue makes unacknowledged messages available again.
   - `worker.DrainReport(processed: int, dead_lettered: int, waiting: int)`
-  - `worker.drain(queue, facts, ledger, workers: int = 8, hook: Callable[[str], None] = no-op) -> DrainReport`
+  - `worker.drain(queue: MessageQueue, facts: FactStore, ledger: Ledger, workers: int = 8, hook: Callable[[str], None] = no-op) -> DrainReport`
 
 - [ ] **Step 1: Write the failing queue tests** (no `db` marker). Messages arrive in order. An unacknowledged message returns after the queue is reopened, with `receives` increased. An acknowledged one does not. `requeue` moves a message to the back.
 
-- [ ] **Step 2: Write the failing replay tests** (`@pytest.mark.db`), using `generate(3, 60)`
+- [ ] **Step 2: Write the failing replay tests** (`@pytest.mark.db`), where `run(ledger, events)` drains a fresh queue and returns the digest, using `generate(3, 60)`
 
 ```python
 def test_ten_shuffles_give_one_ledger(new_ledger, tmp_path):
@@ -341,14 +380,16 @@ def test_ten_replays_into_one_ledger_change_nothing(new_ledger, tmp_path):
 ```
 
   - Both also assert that exceptions equal the answer key and that nothing was dead-lettered.
-  - Hypothesis: for up to 8 captures and 8 rows over 3 reference numbers plus a close event, any permutation with duplicated deliveries gives the digest of the sorted order. Use `max_examples=25, deadline=None`.
+  - Hypothesis: for up to 8 captures and 8 rows over 3 reference numbers plus a close event, any permutation with duplicated deliveries gives the digest of the sorted order. Run it with `max_examples=300` on the in-memory fakes and `max_examples=25` on DynamoDB, both with `deadline=None`.
+
+  In `test_worker.py`, on the in-memory fakes:
   - A late fact is dead-lettered with `LateFact` and the digest is unchanged.
   - A body that is not valid JSON is dead-lettered and the rest is processed.
   - A close event whose facts never arrive ends with `waiting == 1` and does not loop forever.
 
 - [ ] **Step 3: Run them.** Expected: import errors.
 
-- [ ] **Step 4: Implement.** `drain` records facts and calls `close_window` for close events. An incomplete close is requeued. Stop when the queue is empty, or when every pending message has been requeued with no other progress in between. Dead-letter `ValueError`, `TypeError`, `KeyError`, `FactConflict`, `LateFact`, `WindowOverflow` and `PostingConflict` at once, since retrying cannot help. Let other errors propagate without acknowledging. Call `hook("before_ack")` just before each `ack`.
+- [ ] **Step 4: Implement.** `drain` calls `record_fact` for facts and `close_window` for close events. An incomplete close is requeued. Stop when the queue is empty, or when every pending message has been requeued with no other progress in between. Dead-letter `ValueError`, `TypeError`, `KeyError`, `FactConflict`, `LateFact`, `WindowOverflow` and `PostingConflict` at once, since retrying cannot help. Let other errors propagate without acknowledging. Call `hook("before_ack")` just before each `ack`.
 
 - [ ] **Step 5: Run all checks.** Expected: pass.
 
@@ -359,12 +400,12 @@ def test_ten_replays_into_one_ledger_change_nothing(new_ledger, tmp_path):
 ### Task 7: Crash proof
 
 **Files:**
-- Create: `tests/crash_worker.py`
-- Test: `tests/test_crash.py`
+- Create: `tests/proofs/crash_worker.py`
+- Test: `tests/proofs/test_crash.py`
 
 **Interfaces:**
 - Consumes: Tasks 4 to 6
-- Produces: `python tests/crash_worker.py <queue_path> <table> <crash_point> <nth>`, which drains with `workers=1` and sends itself `SIGKILL` on the nth call of that hook. Crash point `none` runs to the end.
+- Produces: `python tests/proofs/crash_worker.py <queue_path> <table> <crash_point> <nth>`, which drains with `workers=1` and sends itself `SIGKILL` on the nth call of that hook. Crash point `none` runs to the end.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -377,7 +418,7 @@ def test_kill_then_restart_gives_the_same_ledger(point, nth, ...):
     assert first.returncode == -signal.SIGKILL
     second = run_worker(queue, table, "none", 0)
     assert second.returncode == 0
-    assert ledger.digest() == expected_digest
+    assert digest_of(ledger) == expected_digest
     assert len(ledger.entries()) == expected_entry_count
 ```
 
@@ -387,7 +428,7 @@ def test_kill_then_restart_gives_the_same_ledger(point, nth, ...):
 
 - [ ] **Step 3: Implement `crash_worker.py`.** Kill with `os.kill(os.getpid(), signal.SIGKILL)`, so no cleanup code runs. Later `after_post` kills count only new posts, because `ALREADY_POSTED` does not call that hook.
 
-- [ ] **Step 4: Prove the test can fail.** Temporarily remove both conditions in `Ledger.post` and make the entry ID random. Confirm the `after_post` cases fail, then restore the code. Record the failure output in the task report.
+- [ ] **Step 4: Prove the test can fail.** Temporarily remove both conditions in `DynamoLedger.post` and make the entry ID random. Confirm the `after_post` cases fail, then restore the code. Record the failure output in the task report.
 
 - [ ] **Step 5: Run all checks.** Expected: pass.
 
@@ -398,12 +439,12 @@ def test_kill_then_restart_gives_the_same_ledger(point, nth, ...):
 ### Task 8: Benchmark and README
 
 **Files:**
-- Create: `src/settleguard/bench.py`, `README.md`, `docs/benchmarks/milestone-1.md`
-- Test: `tests/test_bench.py`
+- Create: `src/settleguard/entrypoints/bench.py`, `README.md`, `docs/benchmarks/milestone-1.md`
+- Test: `tests/integration/test_bench.py`
 
 **Interfaces:**
 - Consumes: Tasks 1 to 5
-- Produces: `python -m settleguard.bench [--rows 200000] [--post-rows 20000] [--seed 1] [--json PATH]`, and `bench.run(rows: int, post_rows: int, seed: int) -> BenchReport`
+- Produces: `python -m settleguard.entrypoints.bench [--rows 200000] [--post-rows 20000] [--seed 1] [--json PATH]`, and `bench.run(rows: int, post_rows: int, seed: int) -> BenchReport`
 
 - [ ] **Step 1: Write the failing test** (`@pytest.mark.db`). `run(rows=400, post_rows=100, seed=1)` reports `rows == 400`, `post_rows == 100`, `answer_key_ok is True`, `trial_balance_ok is True`, `double_posts == 0`, and positive seconds for `generate`, `match`, `record` and `post`. `post_rows > rows` raises `ValueError`.
 
@@ -413,8 +454,8 @@ def test_kill_then_restart_gives_the_same_ledger(point, nth, ...):
 
 - [ ] **Step 4: Run all checks, then the default benchmark.** Expected: under about a minute, with every check passing.
 
-- [ ] **Step 5: Run the sign-off benchmark once in the background.** `uv run python -m settleguard.bench --post-rows 200000 --json <scratch path>`. Expected: several minutes. Nothing else may use the CPU heavily while it runs. Write the measured numbers to `docs/benchmarks/milestone-1.md`.
+- [ ] **Step 5: Run the sign-off benchmark once in the background.** `uv run python -m settleguard.entrypoints.bench --post-rows 200000 --json <scratch path>`. Expected: several minutes. Nothing else may use the CPU heavily while it runs. Write the measured numbers to `docs/benchmarks/milestone-1.md`.
 
-- [ ] **Step 6: Write `README.md`** for a hiring reader: what it does, the three proofs with the command that reruns each, the design in one diagram, why DynamoDB's request token is not enough, measured results with their limits, what is not built yet, and the milestones. Claim nothing that has not been run.
+- [ ] **Step 6: Write `README.md`** for a hiring reader: what it does, the three proofs with the command that reruns each, the design in one diagram, the layer map and why adapters can be swapped, why DynamoDB's request token is not enough, measured results with their limits, what is not built yet, and the milestones. Claim nothing that has not been run.
 
 - [ ] **Step 7: Commit** `feat: add 200K-row benchmark and README`

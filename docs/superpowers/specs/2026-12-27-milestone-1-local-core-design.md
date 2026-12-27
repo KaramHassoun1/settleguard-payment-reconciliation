@@ -92,6 +92,20 @@ Accounts: `provider_receivable`, `merchant_payable`, `cash_in_transit`, `provide
 
 A SQLite file with at-least-once delivery, retries and a dead-letter list. It must outlive the worker process for the crash proof to mean anything. SQS replaces it in milestone 2. **(call)**
 
+### Code architecture
+
+Clean architecture, requested by the project owner on 2026-12-27. Dependencies point inwards only, and an automated import check fails the build when they do not.
+
+| Layer | Holds | May depend on |
+|---|---|---|
+| `src/settleguard/domain` | Events, matcher, journal rules, errors | Standard library |
+| `src/settleguard/application` | Use cases, and ports for the ledger, fact store and queue | `domain` |
+| `src/settleguard/adapters` | DynamoDB and SQLite implementations of the ports | `application`, `domain` |
+| `src/settleguard/synthetic` | Data generator | `domain` |
+| `src/settleguard/entrypoints` | Commands now, Lambda handlers later | All of the above |
+
+`infra/` holds deployment only: `infra/local` now, `infra/cdk` in milestone 2. Business rules such as late events and window overflow live in `application`, not in the DynamoDB code. One contract test suite runs against every implementation of a port, including the in-memory ones used for fast tests. **(call)**
+
 ## Proof
 
 - **Replay:** 10 shuffles, with duplicated deliveries, into 10 empty ledgers give one hash. 10 replays into one ledger leave its hash unchanged. Hypothesis searches for a counterexample.
