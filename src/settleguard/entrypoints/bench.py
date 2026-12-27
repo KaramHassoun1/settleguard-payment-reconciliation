@@ -92,6 +92,8 @@ class BenchReport:
     stages: dict[str, StageResult]
     answer_key_ok: bool
     trial_balance_ok: bool
+    # From the second close of the repeat window: the entries it wrote, or the entries it added to
+    # the ledger, whichever is more. An overwrite adds nothing, and a copy may bypass the hook.
     double_posts: int
     # Entries the matcher's result calls for on the sample, and entries the ledger holds for it.
     expected_entries: int
@@ -178,8 +180,10 @@ def run(rows: int, post_rows: int, seed: int) -> BenchReport:
         with _stage("close the repeat window twice"):
             _close(facts, ledger, repeat.close)
             before = len(ledger.entries())
+            posted.value = 0
             _close(facts, ledger, repeat.close)
             repeat_entries = len(ledger.entries())
+            double_posts = max(posted.value, repeat_entries - before)
 
         sample = _record_window(facts, seed, post_rows, "sample", first_ref=1)
         posted.value = 0
@@ -204,7 +208,7 @@ def run(rows: int, post_rows: int, seed: int) -> BenchReport:
         stages={**matching, "record": sample.stage, "post": post},
         answer_key_ok=matching_ok and stored_ok,
         trial_balance_ok=balanced,
-        double_posts=repeat_entries - before,
+        double_posts=double_posts,
         expected_entries=sample.expected_entries,
         posted_entries=len(entries) - repeat_entries,
         all_entries_posted=len(entries) - repeat_entries == sample.expected_entries,
@@ -336,7 +340,7 @@ def _render(report: BenchReport) -> str:
             f"entries posted  {_verdict(report.all_entries_posted)} "
             f"({report.posted_entries:,} of {report.expected_entries:,} expected)",
             f"double posts    {report.double_posts} "
-            f"(a {report.repeat_rows:,}-row window closed twice)",
+            f"(entries written or added by closing a {report.repeat_rows:,}-row window again)",
             "",
             f"Machine: {env.machine}, {env.cpu_count} CPUs",
             f"Python {env.python}, DynamoDB Local {env.dynamodb_local}",

@@ -131,7 +131,7 @@ Local results. Not a measure of AWS throughput. One run of the default command o
 
 Matching agreed with the answer key, the trial balance was zero in every currency, the ledger held
 every entry the matcher's result calls for (38,590 of 38,590), and closing a 1,000-row window a
-second time added 0 entries.
+second time wrote 0 entries and added 0.
 
 Matching is in memory. Recording and posting use a separate 20,000-row sample; a run that posts all
 200,000 rows has not been done yet. Details and method:

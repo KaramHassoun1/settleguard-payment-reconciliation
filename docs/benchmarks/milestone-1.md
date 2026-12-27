@@ -23,7 +23,10 @@ timed.
 - **Entries posted:** the ledger holds as many entries for the sample as the matcher's result on
   the generated sample calls for: one per capture with a unique reference and one per clean match.
 - **Double posts:** a window of 1,000 rows (fewer if `--post-rows` is smaller) is closed twice, and
-  the entries added by the second close are counted.
+  two things are counted during the second close: the entries it writes, which the ledger reports
+  after each successful new write, and the entries it adds to the table. The larger count is
+  reported, and anything above 0 fails. Counting stored entries alone would miss a write that
+  replaces an entry, because entry IDs are deterministic.
 
 The command exits with status 1 if any check fails. `--json` also writes the results, with the run
 date (UTC), the total time, the size of the window closed twice and the number of matching runs.

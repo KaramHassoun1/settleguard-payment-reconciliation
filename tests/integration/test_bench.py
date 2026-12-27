@@ -1,7 +1,10 @@
 import json
+from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
@@ -11,6 +14,9 @@ from settleguard.adapters.dynamodb.ledger import DynamoLedger
 from settleguard.application.ports import PostResult
 from settleguard.domain.journal import Entry
 from settleguard.entrypoints import bench
+
+if TYPE_CHECKING:
+    from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
 
 
 @pytest.mark.db
@@ -93,6 +99,20 @@ class PostsAgain(DynamoLedger):
         return result
 
 
+class PostsWithoutConditions(DynamoLedger):
+    """Overwrites whatever is there, so a repeated post is a write that adds no entry."""
+
+    def _actions(self, entry: Entry) -> "Sequence[TransactWriteItemTypeDef]":
+        put, update = deepcopy(super()._actions(entry))
+        del put["Put"]["ConditionExpression"]
+        del update["Update"]["ConditionExpression"]
+        update["Update"]["ExpressionAttributeValues"] = {
+            ":after": update["Update"]["ExpressionAttributeValues"][":after"],
+            ":ref": {"S": entry.payment_ref},
+        }
+        return [put, update]
+
+
 @pytest.mark.db
 def test_a_settlement_that_is_never_written_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
@@ -120,6 +140,20 @@ def test_an_entry_posted_twice_is_counted_and_fails_the_run(
     assert report.double_posts > 40
     assert report.all_entries_posted is True
     assert report.passed is False
+
+
+@pytest.mark.db
+def test_posting_without_conditions_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bench, "DynamoLedger", PostsWithoutConditions)
+
+    report = bench.run(rows=100, post_rows=40, seed=1)
+
+    # Every entry of the repeat window is written again, over the first copy.
+    assert report.double_posts > 40
+    assert report.passed is False
+    # The ledger looks right afterwards, so no other check notices.
+    assert (report.answer_key_ok, report.trial_balance_ok) == (True, True)
+    assert report.all_entries_posted is True
 
 
 PASSING = bench.BenchReport(
