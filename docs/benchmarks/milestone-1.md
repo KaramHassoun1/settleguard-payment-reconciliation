@@ -47,10 +47,10 @@ Seed 1. Run on 2026-12-27.
 
 | Stage | Rows | Handled | Seconds | Rate |
 |---|---|---|---|---|
-| generate | 200,000 | 200,000 rows | 0.97 | 205,826 rows/s |
-| match | 200,000 | 200,000 rows | 1.32 | 151,948 rows/s |
-| record | 20,000 | 39,802 facts | 20.65 | 1,928 facts/s |
-| post | 20,000 | 38,590 entries | 24.89 | 1,550 entries/s |
+| generate | 200,000 | 200,000 rows | 1.28 | 156,109 rows/s |
+| match | 200,000 | 200,000 rows | 1.24 | 161,134 rows/s |
+| record | 20,000 | 39,802 facts | 21.07 | 1,889 facts/s |
+| post | 20,000 | 38,590 entries | 24.12 | 1,600 entries/s |
 
 The post rate counts entries only, but its time covers the whole close.
 
@@ -61,7 +61,7 @@ The post rate counts entries only, but its time covers the whole close.
 | Entries posted | ok, 38,590 of 38,590 expected |
 | Double posts | 0 |
 
-The whole command took 69 seconds, which includes checks that are not timed above.
+The whole command took 68 seconds, which includes checks that are not timed above.
 
 This is a single run on a developer machine. Expect the DynamoDB stages to move by several percent
 between runs.

@@ -47,6 +47,13 @@ generator -> queue -> worker -> record fact
 
 Every event has a permanent `event_id`. The same ID with the same content is a redelivery and changes nothing. The same ID with different content is an error.
 
+Events have size limits, so that every accepted event can be stored in DynamoDB. A message that breaks one is dead-lettered and never blocks the queue:
+
+- Amounts: at most 10^15 minor units in magnitude.
+- `event_id` and `window_id`: at most 128 bytes of UTF-8.
+- A row's payment reference: at most 256 bytes of UTF-8.
+- All text must be valid UTF-8.
+
 Payment references look like `PAY-0000000042-NN`, where `NN` is a mod-97 check. That lets the matcher tell a garbled reference from an unknown payment without guessing. **(call)**
 
 ### Window completion
@@ -96,7 +103,7 @@ A SQLite file with at-least-once delivery, retries and a dead-letter list. It mu
 
 ### Code architecture
 
-Clean architecture, requested by the project owner on 2026-12-27. Dependencies point inwards only, and an automated import check fails the build when they do not.
+Clean architecture, requested by the project owner on 2026-12-27. Dependencies point inwards only, and an automated import check fails the checks when they do not.
 
 | Layer | Holds | May depend on |
 |---|---|---|

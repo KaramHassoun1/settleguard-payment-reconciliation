@@ -47,9 +47,11 @@ The credentials in the code are dummies and the endpoint is local. Without Docke
 "Same ledger" means an equal hash over every journal entry, payment status and exception.
 
 **Replay.** Ten shuffles of a 60-row window, each with 30 extra deliveries, go into ten empty
-ledgers and give one hash. Ten replays into a single ledger leave its hash unchanged. Hypothesis
-also searches for two orderings of small, awkward windows that disagree: 300 examples in memory and
-25 on DynamoDB Local.
+ledgers and give one hash. Once each window has closed, 30 repeated facts and the close event are
+delivered again, and the hash stays the same. Ten shuffles of two interleaved windows also give one
+hash, and ten replays into a single ledger leave its hash unchanged. Hypothesis also searches
+for two orderings of small, awkward windows that disagree: 300 examples in memory and 25 on DynamoDB
+Local.
 
 **Crash.** A real worker process is killed with SIGKILL before a ledger write, after a ledger write,
 and before acknowledging a message, at the first, seventh and last occurrence of each, and also
@@ -114,8 +116,10 @@ The use cases see three interfaces, `Ledger`, `FactStore` and `MessageQueue`, de
 `application/ports.py`. Rules such as "a late fact is rejected" live in the use cases, not in the
 database code. The tests in `tests/contract` run against each implementation of an interface,
 including the in-memory ones used by fast tests. A replacement adapter has to pass the same tests,
-and the use cases do not change. One exception is known: the local worker loop assumes a
-first-in, first-out queue, so SQS will need its own handler in milestone 2.
+and the existing use cases do not change. Milestone 2 adds two things beside them: an SQS handler,
+because the local worker loop assumes a first-in, first-out queue, and a use case that posts a
+window in parts. The rules for a single message are already separate from the loop, in
+`handle_message`.
 
 ## Measured results
 
@@ -124,10 +128,10 @@ Local results. Not a measure of AWS throughput. One run of the default command o
 
 | Stage | Rows | Handled | Seconds | Rate |
 |---|---|---|---|---|
-| Generate | 200,000 | 200,000 rows | 0.97 | 205,826 rows/s |
-| Match, median of 3 | 200,000 | 200,000 rows | 1.32 | 151,948 rows/s |
-| Record facts | 20,000 | 39,802 facts | 20.65 | 1,928 facts/s |
-| Close and post | 20,000 | 38,590 entries | 24.89 | 1,550 entries/s |
+| Generate | 200,000 | 200,000 rows | 1.28 | 156,109 rows/s |
+| Match, median of 3 | 200,000 | 200,000 rows | 1.24 | 161,134 rows/s |
+| Record facts | 20,000 | 39,802 facts | 21.07 | 1,889 facts/s |
+| Close and post | 20,000 | 38,590 entries | 24.12 | 1,600 entries/s |
 
 Matching agreed with the answer key, the trial balance was zero in every currency, the ledger held
 every entry the matcher's result calls for (38,590 of 38,590), and closing a 1,000-row window a
@@ -161,6 +165,14 @@ Matching is in memory. Recording and posting use a separate 20,000-row sample; a
 - **Reused event IDs.** The order guarantee covers identical redeliveries. If two different facts
   in one window share an event ID, the first to arrive is kept and the second is dead-lettered.
   Event IDs are not checked across windows.
+- **Size limits.** An amount beyond 10^15 minor units, an event or window ID over 128 bytes, a row
+  reference over 256 bytes, or text that is not valid UTF-8 sends the message to the dead-letter
+  list. Its window then waits for a fact that is not coming.
+- **Unknown errors stop the worker.** A message is dead-lettered only for a listed permanent error,
+  and only transaction conflicts and the AWS client's own temporary errors are retried. Anything
+  else stops the worker until someone acts, because the local queue has no receive limit. One known
+  case is a payment reference shared by thousands of rows in one window: the exception that lists
+  them would exceed DynamoDB's 400 KB item limit.
 - **The local queue** supports one consumer process at a time.
 - **Exceptions are stored, not resolved.** Nothing acts on them yet.
 - **Ledger reads scan the whole table.** They serve tests and checks, not production queries.

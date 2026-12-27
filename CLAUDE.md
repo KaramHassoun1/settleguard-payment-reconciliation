@@ -15,8 +15,6 @@ project, so code quality is on show. The goal is proof that it never double-post
 
 ## Layers
 
-The layout is the target for milestone 1. A folder appears with the task that first needs it.
-
 | Path | Holds | May depend on |
 |---|---|---|
 | `src/settleguard/domain` | Events, matcher, journal rules, errors | Standard library |
