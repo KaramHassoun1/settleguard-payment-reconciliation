@@ -334,7 +334,7 @@ In the DynamoDB integration tests:
 
 - [ ] **Step 5: Implement the use cases.**
 
-  `record_fact` reads the window first. If it is closed and the fact does not exist, it raises `LateFact` without writing. Otherwise it adds the fact, and if the fact was new it reads the window again. If the window closed in between and counts exceed the expected counts, it removes the fact it just wrote and raises `LateFact`. A late fact must never stay stored, or a retried close would count it and the window could never finish.
+  Amended during execution: `FactStore.add` returns `ADDED`, `EXISTS` or `WINDOW_CLOSED`, and there is no `remove` or `contains`. Adding a fact is one transaction conditional on its shard's gate item being absent. `mark_closed` writes the window item and all 16 gate items in one transaction. `record_fact` maps the results to True, False and `LateFact`. This replaces an add, re-check and remove sequence that was unsafe with several workers. Facts use the sort key `FACT#<event_id>`, so a capture and a row can never share an ID.
 
   `close_window` counts facts: below either expected count returns False; above either raises `WindowOverflow`; equal calls `mark_closed`, then counts again and applies the same overflow check. It then loads, matches, posts all capture entries, then all settlement entries, then stores exceptions. Post through a thread pool of `workers`; with `workers=1`, post in order on the calling thread.
 
