@@ -16,6 +16,10 @@ if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient
     from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
 
+# Without a limit, DynamoDB Local reads the rest of the table into memory for every page, and runs
+# out on a large one. On AWS a page is capped at 1 MB anyway.
+SCAN_PAGE_SIZE = 5000
+
 
 def _no_hook(point: str) -> None:
     pass
@@ -110,6 +114,7 @@ class DynamoLedger:
             FilterExpression="sk = :sk",
             ExpressionAttributeValues={":sk": {"S": sort_key}},
             ConsistentRead=True,
+            PaginationConfig={"PageSize": SCAN_PAGE_SIZE},
         )
         for page in pages:
             yield from page["Items"]

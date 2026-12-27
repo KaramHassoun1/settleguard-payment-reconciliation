@@ -150,13 +150,15 @@ def test_hooks_surround_new_writes_only(
     assert calls == [("before_post", 0), ("after_post", 1), ("before_post", 1), ("before_post", 1)]
 
 
-def test_every_read_is_strongly_consistent(table_name: str, cap: Entry) -> None:
+def test_every_read_is_strongly_consistent_and_limits_its_pages(
+    table_name: str, cap: Entry
+) -> None:
     # DynamoDB Local always returns the latest data, so the requests are checked instead.
-    reads: list[tuple[str, bool]] = []
+    reads: list[tuple[str, bool, int | None]] = []
 
     def record(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
         if model.name not in WRITES:
-            reads.append((model.name, params.get("ConsistentRead", False)))
+            reads.append((model.name, params.get("ConsistentRead", False), params.get("Limit")))
 
     client = make_client()
     client.meta.events.register("before-parameter-build.dynamodb", record)
@@ -164,7 +166,7 @@ def test_every_read_is_strongly_consistent(table_name: str, cap: Entry) -> None:
     ledger.post(cap)
     ledger.post(cap)
     digest_of(ledger)
-    assert reads == [("Scan", True)] * 3
+    assert reads == [("Scan", True, 5000)] * 3
 
 
 def test_reads_go_past_the_first_page(client: DynamoDBClient, table_name: str, cap: Entry) -> None:
