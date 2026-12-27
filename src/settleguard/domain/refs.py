@@ -17,5 +17,5 @@ def is_valid_ref(ref: str) -> bool:
     parts = _PATTERN.fullmatch(ref)
     if parts is None:
         return False
-    number, check = int(parts[1]), int(parts[2])
-    return (number * 100 + check) % 97 == 1
+    # Comparing with make_ref also rejects 00, 01 and 99, which pass a plain mod-97 test.
+    return ref == make_ref(int(parts[1]))

@@ -31,6 +31,18 @@ def test_any_check_digit_change_is_detected(number: int, pos: int, delta: int) -
     assert not is_valid_ref(ref[:pos] + changed + ref[pos + 1 :])
 
 
+@pytest.mark.parametrize(
+    ("number", "check", "alias"),
+    [(65, "97", "00"), (97, "98", "01"), (32, "02", "99")],
+)
+def test_check_digits_congruent_to_the_canonical_ones_are_invalid(
+    number: int, check: str, alias: str
+) -> None:
+    ref = make_ref(number)
+    assert ref.endswith(check) and is_valid_ref(ref)
+    assert not is_valid_ref(ref[:-2] + alias)
+
+
 @pytest.mark.parametrize("number", [-1, 10_000_000_000])
 def test_number_must_fit_ten_digits(number: int) -> None:
     with pytest.raises(ValueError):

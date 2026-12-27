@@ -22,7 +22,7 @@ The layout is the target for milestone 1. A folder appears with the task that fi
 | `src/settleguard/domain` | Events, matcher, journal rules, errors | Standard library |
 | `src/settleguard/application` | Use cases, ports, event codec | `domain` |
 | `src/settleguard/adapters` | DynamoDB and SQLite implementations of the ports | `application`, `domain` |
-| `src/settleguard/synthetic` | Data generator | `application`, `domain` |
+| `src/settleguard/synthetic` | Data generator | `domain` |
 | `src/settleguard/entrypoints` | Commands now, Lambda handlers later | all of the above |
 | `infra/` | Deployment only | |
 

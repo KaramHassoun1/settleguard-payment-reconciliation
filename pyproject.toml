@@ -35,6 +35,9 @@ include_external_packages = true
 
 # Layers, outermost first. `exhaustive` fails the check until a new package is listed here.
 # Still to come: "entrypoints" on top, then "adapters | synthetic" (`|` keeps them independent).
+# The task that creates `synthetic` must also add forbidden contracts from settleguard.synthetic to
+# settleguard.application (layers alone would allow it) and from settleguard.adapters to
+# settleguard.synthetic.
 [[tool.importlinter.contracts]]
 name = "Dependencies point inwards"
 type = "layers"
