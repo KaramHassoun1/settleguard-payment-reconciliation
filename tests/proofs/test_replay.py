@@ -19,12 +19,16 @@ from settleguard.application.codec import to_json
 from settleguard.application.ports import FactStore, Ledger, MessageQueue
 from settleguard.application.worker import DrainReport, drain
 from settleguard.domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from settleguard.domain.matching import ReconException
 from settleguard.domain.refs import make_ref
-from settleguard.synthetic.generator import generate
+from settleguard.synthetic.generator import Dataset, generate
 from tests.conftest import temporary_table
-from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of
+from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of, facts_of
 
 DATA = generate(3, 60)
+# Two windows with no payment in common: the references of the first are numbered below 61.
+FIRST = generate(4, 30, window_id="w1")
+SECOND = generate(5, 30, window_id="w2", first_ref=1000)
 
 
 class Books(NamedTuple):
@@ -72,55 +76,98 @@ def run(tmp_path: Path) -> Callable[[Books, Sequence[Event]], str]:
     return run
 
 
-def redelivered(seed: int) -> list[Event]:
-    """Every event of the data set, some more than once, in an order chosen by the seed."""
+type Run = Callable[[Books, Sequence[Event]], str]
+
+
+def shuffled(*windows: Dataset, seed: int) -> list[Event]:
+    """Every event of the windows, some more than once, in an order chosen by the seed."""
     rng = random.Random(seed)
-    events = DATA.events() + rng.choices(DATA.events(), k=30)
+    events = [event for window in windows for event in window.events()]
+    events += rng.choices(events, k=30)
     rng.shuffle(events)
     return events
 
 
-def test_ten_shuffles_give_one_ledger(
-    new_books: Callable[[], Books], run: Callable[[Books, Sequence[Event]], str]
-) -> None:
-    digests = set()
+def replay(books: Books, run: Run, *windows: Dataset, seed: int) -> set[str]:
+    """Deliver a shuffle, then repeat facts and the closes. Returns the digest after each part."""
+    digests = {run(books, shuffled(*windows, seed=seed))}
+    # Every window has closed, so what follows reaches the worker after a successful close.
+    for window in windows:
+        assert books.facts.closed_window(window.close.window_id) == window.close
+    facts = [fact for window in windows for fact in facts_of(window)]
+    late = random.Random(seed).choices(facts, k=30)
+    digests.add(run(books, [*late, *(window.close for window in windows)]))
+
+    expected = frozenset[ReconException]().union(*(window.answer_key for window in windows))
+    assert set(books.ledger.exceptions()) == expected
+    return digests
+
+
+def test_ten_shuffles_give_one_ledger(new_books: Callable[[], Books], run: Run) -> None:
+    digests = set[str]()
     for seed in range(10):
-        books = new_books()
-        digests.add(run(books, redelivered(seed)))
-        assert set(books.ledger.exceptions()) == DATA.answer_key
+        digests |= replay(new_books(), run, DATA, seed=seed)
 
     assert len(digests) == 1
 
 
 def test_ten_replays_into_one_ledger_change_nothing(
-    new_books: Callable[[], Books], run: Callable[[Books, Sequence[Event]], str]
+    new_books: Callable[[], Books], run: Run
 ) -> None:
     books = new_books()
-    digests = set()
+    digests = set[str]()
     for seed in range(10):
-        digests.add(run(books, redelivered(seed)))
-        assert set(books.ledger.exceptions()) == DATA.answer_key
+        digests |= replay(books, run, DATA, seed=seed)
 
     assert len(digests) == 1
 
 
-# Few values, so that clean matches, mismatches and repeated references are all common.
-_REFS = st.sampled_from([make_ref(number) for number in (1, 2, 3)])
-_AMOUNTS = st.sampled_from([1000, 2000])
-_FEES = st.sampled_from([30, 60])
-_CURRENCIES = st.sampled_from(["USD", "EUR"])
+def test_ten_shuffles_of_two_interleaved_windows_give_one_ledger(
+    new_books: Callable[[], Books], run: Run
+) -> None:
+    digests = set[str]()
+    for seed in range(10):
+        digests |= replay(new_books(), run, FIRST, SECOND, seed=seed)
+
+    assert len(digests) == 1
+
+
+type _Payment = tuple[str, int, str, int]
+
+# Few values, so that mismatches and repeated references are common.
+_REFS = st.sampled_from([make_ref(number) for number in range(1, 6)])
+_TERMS = (st.sampled_from([1000, 2000]), st.sampled_from(["USD", "EUR"]), st.sampled_from([30, 60]))
+_PAYMENTS = st.tuples(_REFS, *_TERMS)
+_NOISE: st.SearchStrategy[list[_Payment]] = st.one_of(
+    st.just([]), st.just([]), st.lists(_PAYMENTS, max_size=3)
+)
+
+
+def _claims(payment: _Payment) -> st.SearchStrategy[_Payment]:
+    """Mostly the correct claim about a payment, sometimes one with other terms."""
+    correct = st.just(payment)
+    return st.one_of(correct, correct, correct, st.tuples(st.just(payment[0]), *_TERMS))
 
 
 @st.composite
 def _deliveries(draw: st.DrawFn) -> tuple[list[Event], list[Event]]:
-    """The events of one window in sorted order, and a reordering with repeats."""
-    captures = draw(st.lists(st.tuples(_REFS, _AMOUNTS, _CURRENCIES, _FEES), max_size=8))
-    rows = draw(st.lists(st.tuples(_REFS, _AMOUNTS, _FEES, _CURRENCIES), max_size=8))
+    """The events of one window in sorted order, and a reordering with repeats.
+
+    Rows drawn on their own almost never match, so most are derived from a capture.
+    """
+    captures = draw(st.lists(_PAYMENTS, max_size=5, unique_by=lambda payment: payment[0]))
+    captures += draw(_NOISE)
+    rows = [
+        draw(_claims(payment))
+        for payment in captures
+        for _ in range(draw(st.sampled_from([1, 1, 1, 0, 2])))
+    ]
+    rows += draw(_NOISE)
     events: list[Event] = [
         *(PaymentCaptured(f"c{i}", "w1", *fields) for i, fields in enumerate(captures)),
         *(
             SettlementRow(f"r{i}", "w1", ref, gross, fee, gross - fee, currency)
-            for i, (ref, gross, fee, currency) in enumerate(rows)
+            for i, (ref, gross, currency, fee) in enumerate(rows)
         ),
         WindowClosed("close", "w1", len(captures), len(rows)),
     ]

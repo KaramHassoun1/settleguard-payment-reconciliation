@@ -80,6 +80,28 @@ def test_a_conflict_that_hides_an_absent_entry_ends_as_a_posting_conflict(
     assert ledger.payment_statuses() == {}
 
 
+@pytest.mark.parametrize("identical", [True, False])
+def test_a_known_entry_decides_even_if_the_payment_is_contended(
+    client: DynamoDBClient, table_name: str, cap: Entry, identical: bool
+) -> None:
+    DynamoLedger(client, table_name).post(cap)
+    key = {"pk": {"S": f"ENTRY#{cap.entry_id}"}, "sk": {"S": "ENTRY"}}
+    stored = client.get_item(TableName=table_name, Key=key)["Item"]
+    fault = cancelled("ConditionalCheckFailed", "TransactionConflict", stored)
+    faulty, sleeps = FaultyClient(client, [fault]), list[float]()
+    ledger = ledger_on(faulty, table_name, sleeps)
+
+    if identical:
+        assert ledger.post(cap) is PostResult.ALREADY_POSTED
+    else:
+        with pytest.raises(PostingConflict):
+            ledger.post(replace(cap, evidence_ids=("other",)))
+
+    # Answered from the refusal itself, with no retry.
+    assert (faulty.calls, sleeps) == (1, [])
+    assert ledger.entries() == [cap]
+
+
 def test_contention_that_never_ends_is_raised_after_eight_attempts(
     client: DynamoDBClient, table_name: str, cap: Entry
 ) -> None:

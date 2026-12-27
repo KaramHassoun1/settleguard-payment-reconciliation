@@ -5,6 +5,7 @@ The kill is real: no exception handler, `finally` block or connection close runs
 
 import random
 import signal
+import sqlite3
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -64,7 +65,10 @@ def reference(client: DynamoDBClient, tmp_path_factory: pytest.TempPathFactory) 
 
         assert report == DrainReport(processed=len(DATA.events()), dead_lettered=0, waiting=0)
         assert set(ledger.exceptions()) == DATA.answer_key
-        return Reference(digest_of(ledger), len(ledger.entries()), hook_calls)
+        entries = ledger.entries()
+        # The generator repeats no reference, so every capture posts.
+        assert Counter(entry.kind for entry in entries)["capture"] == len(DATA.captures)
+        return Reference(digest_of(ledger), len(entries), hook_calls)
 
 
 @pytest.fixture
@@ -96,6 +100,16 @@ def kill_worker(queue_path: Path, table: str, point: str, nth: int) -> None:
     worker = run_worker(queue_path, table, point, nth)
     # Exactly this code, so that a worker which merely failed does not count as killed.
     assert worker.returncode == -signal.SIGKILL, worker.stderr
+
+
+def stored_messages(queue_path: Path) -> Counter[str]:
+    """Messages by state, read from the file itself.
+
+    Opening it as a SqliteQueue would release the message that the killed worker held.
+    """
+    with closing(sqlite3.connect(queue_path)) as connection:
+        states = connection.execute("SELECT in_flight FROM messages").fetchall()
+    return Counter("in flight" if in_flight else "waiting" for (in_flight,) in states)
 
 
 def finish_and_check(
@@ -142,6 +156,10 @@ def test_kill_then_restart_gives_the_same_ledger(
     written = {"before_post": call - 1, "after_post": call}
     if point in written:
         assert len(ledger.entries()) == written[point]
+    else:
+        # The message that was just handled is still there, and every one before it is gone.
+        waiting = len(DATA.events()) - call
+        assert stored_messages(queue_path) == Counter({"in flight": 1, "waiting": waiting})
     finish_and_check(queue_path, table_name, ledger, reference)
 
 
