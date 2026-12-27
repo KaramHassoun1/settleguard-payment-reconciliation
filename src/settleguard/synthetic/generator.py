@@ -34,7 +34,7 @@ _PROBLEMS = (
     ReasonCode.FEE_MISMATCH,
     ReasonCode.MISSING_IN_SETTLEMENT,
 )
-_CLEAN_PERCENT = 93  # each problem takes 1 percent of the rest
+_CLEAN_PERCENT = 100 - len(_PROBLEMS)  # each problem takes 1 percent of the rest
 
 
 @dataclass(frozen=True, slots=True)

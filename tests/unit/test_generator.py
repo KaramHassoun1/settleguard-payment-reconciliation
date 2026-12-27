@@ -80,6 +80,8 @@ def test_event_ids_are_unique_and_opaque() -> None:
     assert data.close.event_id not in ids
     # A random token, so an ID says nothing about the scenario behind the event.
     assert all(len(i) == len("w1-") + 16 and int(i.removeprefix("w1-"), 16) >= 0 for i in ids)
+    in_reference_order = [c.event_id for c in sorted(data.captures, key=lambda c: c.payment_ref)]
+    assert in_reference_order != sorted(in_reference_order)
 
 
 def test_all_currencies_appear() -> None:
@@ -102,5 +104,6 @@ def test_exceptions_are_not_clustered_at_the_start_of_the_reference_range() -> N
     data = generate(1, 500)
     flagged = {i for e in data.answer_key for i in e.evidence_ids}
     first_refs = {make_ref(number) for number in range(1, 8)}
+    flagged_refs = {f.payment_ref for f in facts(data) if f.event_id in flagged}
 
-    assert any(c.event_id not in flagged for c in data.captures if c.payment_ref in first_refs)
+    assert not first_refs <= flagged_refs
