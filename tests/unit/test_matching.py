@@ -108,6 +108,7 @@ def test_identical_rows_keep_the_lowest_event_id() -> None:
     result = match([C1], [R3, R2, R1])
 
     assert result.matches == (Match(C1, R1),)
+    assert result.postable_captures == (C1,)
     assert reported(result) == [
         (ReasonCode.DUPLICATE_ROW, ("r1", "r2")),
         (ReasonCode.DUPLICATE_ROW, ("r1", "r3")),
@@ -118,6 +119,7 @@ def test_kept_row_of_identical_rows_is_still_checked() -> None:
     result = match([C1], [replace(R1, currency="EUR"), replace(R2, currency="EUR")])
 
     assert result.matches == ()
+    assert result.postable_captures == (C1,)
     assert reported(result) == [
         (ReasonCode.CURRENCY_MISMATCH, ("c1", "r1")),
         (ReasonCode.DUPLICATE_ROW, ("r1", "r2")),
@@ -190,29 +192,51 @@ def test_accepts_one_shot_iterables() -> None:
     assert match(iter([C1]), iter([R1])) == match([C1], [R1])
 
 
-# Few reference numbers and few amounts, so that collisions and clean matches are both common.
+# Few reference numbers and amounts so that collisions happen. Rows drawn purely at random almost
+# never match, so most rows are built from a capture, some with a wrong field, plus noise.
+MAX_EVENTS = 12
 numbers = st.integers(min_value=1, max_value=4)
 row_refs = st.one_of(numbers.map(make_ref), st.just(GARBLED_REF))
-captured = st.tuples(numbers.map(make_ref), st.sampled_from([1000, 1100]))
-settled = st.tuples(
+amounts = st.sampled_from([1000, 1100])
+noise_row = st.tuples(
     row_refs,
-    st.sampled_from([1000, 1100]),
+    amounts,
     st.sampled_from([30, 40]),
     st.sampled_from([960, 970]),
     st.sampled_from(["USD", "EUR"]),
+)
+noise_rows: st.SearchStrategy[list[tuple[str, int, int, int, str]]] = st.one_of(
+    st.just([]),
+    st.lists(noise_row, max_size=2),
+    st.lists(noise_row, max_size=MAX_EVENTS),
+)
+# Draws from lists are mostly short, so the number of distinct references is drawn explicitly.
+unique_numbers = st.sampled_from([0, 1, 2, 3, 4, 4, 4]).flatmap(
+    lambda size: st.lists(numbers, min_size=size, max_size=size, unique=True)
+)
+repeated_numbers: st.SearchStrategy[list[int]] = st.one_of(
+    st.just([]), st.just([]), st.lists(numbers, max_size=MAX_EVENTS - 4)
 )
 
 
 @st.composite
 def windows(draw: st.DrawFn) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
     captures = [
-        PaymentCaptured(f"c{i}", "w1", ref, amount, "USD", 30)
-        for i, (ref, amount) in enumerate(draw(st.lists(captured, max_size=12)))
+        PaymentCaptured(f"c{i}", "w1", make_ref(number), draw(amounts), "USD", 30)
+        for i, number in enumerate(draw(unique_numbers) + draw(repeated_numbers))
     ]
-    rows = [
-        SettlementRow(f"r{i}", "w1", *fields)
-        for i, fields in enumerate(draw(st.lists(settled, max_size=12)))
-    ]
+    fields = []
+    for c in captures:
+        ref, gross, currency = c.payment_ref, c.amount_minor, c.currency
+        clean = (ref, gross, 30, gross - 30, currency)
+        wrong_fee = (ref, gross, 40, gross - 40, currency)
+        wrong_net = (ref, gross, 30, gross - 40, currency)
+        wrong_currency = (ref, gross, 30, gross - 30, "EUR")
+        row = draw(st.sampled_from([clean] * 7 + [wrong_fee, wrong_net, wrong_currency]))
+        # No row, one row, or the same row delivered again under a new event ID.
+        fields += [row] * draw(st.sampled_from([0, 1, 1, 1, 2, 3]))
+    fields += draw(noise_rows)
+    rows = [SettlementRow(f"r{i}", "w1", *f) for i, f in enumerate(fields[:MAX_EVENTS])]
     return captures, rows
 
 
