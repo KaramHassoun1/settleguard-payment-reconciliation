@@ -1,0 +1,106 @@
+import os
+import subprocess
+import sys
+
+import pytest
+
+from settleguard.domain.events import PaymentCaptured, SettlementRow
+from settleguard.domain.matching import ReasonCode, match
+from settleguard.domain.refs import is_valid_ref, make_ref
+from settleguard.synthetic.generator import Dataset, generate
+
+
+def facts(data: Dataset) -> list[PaymentCaptured | SettlementRow]:
+    return [*data.captures, *data.rows]
+
+
+def refs(data: Dataset) -> set[str]:
+    return {fact.payment_ref for fact in facts(data)}
+
+
+def test_same_seed_same_data() -> None:
+    assert generate(7, 500) == generate(7, 500)
+    assert generate(7, 500) != generate(8, 500)
+
+
+def test_same_seed_same_data_in_another_process() -> None:
+    # String hashing differs between processes, so iterating a set would show up here.
+    script = (
+        "from settleguard.synthetic.generator import generate; print(repr(generate(7, 500).rows))"
+    )
+    outputs = {
+        subprocess.check_output(
+            [sys.executable, "-c", script], env={**os.environ, "PYTHONHASHSEED": hash_seed}
+        )
+        for hash_seed in ("1", "2", "3", "4")
+    }
+
+    assert len(outputs) == 1
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_matcher_agrees_with_answer_key(seed: int) -> None:
+    data = generate(seed, 500)
+    assert len(data.rows) == 500
+
+    result = match(data.captures, data.rows)
+
+    assert frozenset(result.exceptions) == data.answer_key
+    assert {e.reason for e in data.answer_key} == set(ReasonCode) - {ReasonCode.DUPLICATE_CAPTURE}
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_smallest_window_has_exactly_the_rows_asked_for(seed: int) -> None:
+    data = generate(seed, 20)
+
+    assert len(data.rows) == 20
+    assert frozenset(match(data.captures, data.rows).exceptions) == data.answer_key
+
+
+def test_fewer_than_20_rows_is_rejected() -> None:
+    with pytest.raises(ValueError, match="at least 20"):
+        generate(1, 19)
+
+
+def test_close_event_counts_the_captures_and_rows() -> None:
+    data = generate(1, 100, "w7")
+
+    assert data.close.window_id == "w7"
+    assert data.close.expected_captures == len(data.captures)
+    assert data.close.expected_rows == len(data.rows)
+    assert data.events() == [*data.captures, *data.rows, data.close]
+    assert {e.window_id for e in data.events()} == {"w7"}
+
+
+def test_event_ids_are_unique_and_opaque() -> None:
+    data = generate(1, 500)
+    ids = [fact.event_id for fact in facts(data)]
+
+    assert len(set(ids)) == len(ids)
+    assert data.close.event_id not in ids
+    # A random token, so an ID says nothing about the scenario behind the event.
+    assert all(len(i) == len("w1-") + 16 and int(i.removeprefix("w1-"), 16) >= 0 for i in ids)
+
+
+def test_all_currencies_appear() -> None:
+    assert {c.currency for c in generate(1, 500).captures} == {"USD", "EUR", "JPY"}
+
+
+def test_windows_with_separate_ranges_share_no_reference() -> None:
+    assert not refs(generate(1, 100)) & refs(generate(1, 100, "w2", first_ref=201))
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_references_stay_within_twice_the_row_count(seed: int) -> None:
+    data = generate(seed, 100, first_ref=1001)
+    allowed = {make_ref(number) for number in range(1001, 1201)}
+
+    assert {ref for ref in refs(data) if is_valid_ref(ref)} <= allowed
+
+
+def test_exceptions_are_not_clustered_at_the_start_of_the_reference_range() -> None:
+    data = generate(1, 500)
+    flagged = {i for e in data.answer_key for i in e.evidence_ids}
+    first_refs = {make_ref(number) for number in range(1, 8)}
+
+    assert any(c.event_id not in flagged for c in data.captures if c.payment_ref in first_refs)

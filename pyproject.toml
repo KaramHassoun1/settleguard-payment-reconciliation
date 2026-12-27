@@ -34,15 +34,13 @@ root_packages = ["settleguard"]
 include_external_packages = true
 
 # Layers, outermost first. `exhaustive` fails the check until a new package is listed here.
-# Still to come: "entrypoints" on top, then "adapters | synthetic" (`|` keeps them independent).
-# The task that creates `synthetic` must also add forbidden contracts from settleguard.synthetic to
-# settleguard.application (layers alone would allow it) and from settleguard.adapters to
-# settleguard.synthetic.
+# `|` keeps siblings from importing each other, and parentheses mark a package not yet created.
+# Still to come: "entrypoints" on top.
 [[tool.importlinter.contracts]]
 name = "Dependencies point inwards"
 type = "layers"
 containers = ["settleguard"]
-layers = ["application", "domain"]
+layers = ["(adapters) | synthetic", "application", "domain"]
 exhaustive = true
 
 [[tool.importlinter.contracts]]
@@ -50,6 +48,12 @@ name = "Domain and application stay free of external systems"
 type = "forbidden"
 source_modules = ["settleguard.domain", "settleguard.application"]
 forbidden_modules = ["boto3", "botocore", "sqlite3"]
+
+[[tool.importlinter.contracts]]
+name = "The generator depends on the domain only"
+type = "forbidden"
+source_modules = ["settleguard.synthetic"]
+forbidden_modules = ["settleguard.application"]
 
 [dependency-groups]
 dev = [
