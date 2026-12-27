@@ -1,11 +1,15 @@
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.client import create_table
+from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.application.ports import PostResult
+from settleguard.domain.journal import Entry
 from settleguard.entrypoints import bench
 
 
@@ -17,6 +21,11 @@ def test_run_reports_every_stage_and_check() -> None:
     assert report.answer_key_ok is True
     assert report.trial_balance_ok is True
     assert report.double_posts == 0
+    assert report.all_entries_posted is True
+    assert report.posted_entries == report.expected_entries == report.stages["post"].count > 0
+    assert (report.repeat_rows, report.match_runs) == (100, 3)
+    assert report.run_date == datetime.now(UTC).date().isoformat()
+    assert report.total_seconds > sum(stage.seconds for stage in report.stages.values()) / 3
     assert {name: stage.rows for name, stage in report.stages.items()} == {
         "generate": 400,
         "match": 400,
@@ -58,15 +67,77 @@ def test_the_table_is_deleted_when_a_run_is_stopped(
         client.describe_table(TableName=tables[0])
 
 
+class SkipsASettlement(DynamoLedger):
+    """Says that one settlement of the sample was posted, without writing it."""
+
+    skipped = False
+
+    def post(self, entry: Entry) -> PostResult:
+        sample = entry.evidence_ids[0].startswith("sample-")
+        if sample and entry.kind == "settlement" and not self.skipped:
+            self.skipped = True
+            return PostResult.POSTED
+        return super().post(entry)
+
+
+class PostsAgain(DynamoLedger):
+    """Writes a second copy of an entry that it is asked to post again."""
+
+    def post(self, entry: Entry) -> PostResult:
+        result = super().post(entry)
+        if result is PostResult.ALREADY_POSTED:
+            key = {"pk": {"S": f"ENTRY#{entry.entry_id}"}, "sk": {"S": "ENTRY"}}
+            item = self._client.get_item(TableName=self._table, Key=key)["Item"]
+            copy = {**item, "pk": {"S": f"ENTRY#copy:{entry.entry_id}"}}
+            self._client.put_item(TableName=self._table, Item=copy)
+        return result
+
+
+@pytest.mark.db
+def test_a_settlement_that_is_never_written_fails_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bench, "DynamoLedger", SkipsASettlement)
+
+    report = bench.run(rows=100, post_rows=40, seed=1)
+
+    assert report.posted_entries == report.expected_entries - 1
+    assert report.all_entries_posted is False
+    assert report.passed is False
+    # No other check notices, which is why this one is needed.
+    assert (report.answer_key_ok, report.trial_balance_ok, report.double_posts) == (True, True, 0)
+
+
+@pytest.mark.db
+def test_an_entry_posted_twice_is_counted_and_fails_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bench, "DynamoLedger", PostsAgain)
+
+    report = bench.run(rows=100, post_rows=40, seed=1)
+
+    # Every entry of the repeat window, which is as large as the sample here.
+    assert report.double_posts > 40
+    assert report.all_entries_posted is True
+    assert report.passed is False
+
+
 PASSING = bench.BenchReport(
     rows=400,
     post_rows=100,
     seed=1,
     workers=8,
+    repeat_rows=100,
+    match_runs=3,
+    run_date="2026-12-27",
+    total_seconds=3.5,
     stages={"match": bench.StageResult(rows=400, count=400, unit="rows", seconds=2.0)},
     answer_key_ok=True,
     trial_balance_ok=True,
     double_posts=0,
+    expected_entries=196,
+    posted_entries=196,
+    all_entries_posted=True,
     environment=bench.Environment("3.13.0", "test machine", 4, "3.3.2"),
 )
 
@@ -78,6 +149,7 @@ PASSING = bench.BenchReport(
         (replace(PASSING, answer_key_ok=False), 1),
         (replace(PASSING, trial_balance_ok=False), 1),
         (replace(PASSING, double_posts=1), 1),
+        (replace(PASSING, posted_entries=195, all_entries_posted=False), 1),
     ],
 )
 def test_the_command_writes_json_and_fails_on_a_failed_check(
@@ -102,4 +174,11 @@ def test_the_command_writes_json_and_fails_on_a_failed_check(
     }
     assert written["environment"]["dynamodb_local"] == "3.3.2"
     assert written["double_posts"] == report.double_posts
-    assert "Local results. Not a measure of AWS throughput." in capsys.readouterr().out
+    assert written["all_entries_posted"] is report.all_entries_posted
+    assert (written["expected_entries"], written["posted_entries"]) == (196, report.posted_entries)
+    assert (written["run_date"], written["total_seconds"]) == ("2026-12-27", 3.5)
+    assert (written["repeat_rows"], written["match_runs"]) == (100, 3)
+    printed = capsys.readouterr().out
+    assert "Local results. Not a measure of AWS throughput." in printed
+    verdict = "ok" if report.all_entries_posted else "FAILED"
+    assert f"entries posted  {verdict} ({report.posted_entries} of 196 expected)" in printed

@@ -20,10 +20,13 @@ timed.
 - **Answer key:** the matcher's exceptions on all rows, and the exceptions stored in DynamoDB,
   equal the ones the generator planted.
 - **Trial balance:** debits equal credits in each currency across every stored entry.
+- **Entries posted:** the ledger holds as many entries for the sample as the matcher's result on
+  the generated sample calls for: one per capture with a unique reference and one per clean match.
 - **Double posts:** a window of 1,000 rows (fewer if `--post-rows` is smaller) is closed twice, and
   the entries added by the second close are counted.
 
-The command exits with status 1 if any check fails.
+The command exits with status 1 if any check fails. `--json` also writes the results, with the run
+date (UTC), the total time, the size of the window closed twice and the number of matching runs.
 
 ## Environment
 
@@ -41,10 +44,10 @@ Seed 1. Run on 2026-12-27.
 
 | Stage | Rows | Handled | Seconds | Rate |
 |---|---|---|---|---|
-| generate | 200,000 | 200,000 rows | 0.99 | 201,900 rows/s |
-| match | 200,000 | 200,000 rows | 1.44 | 139,041 rows/s |
-| record | 20,000 | 39,802 facts | 22.02 | 1,808 facts/s |
-| post | 20,000 | 38,590 entries | 24.22 | 1,593 entries/s |
+| generate | 200,000 | 200,000 rows | 0.97 | 205,826 rows/s |
+| match | 200,000 | 200,000 rows | 1.32 | 151,948 rows/s |
+| record | 20,000 | 39,802 facts | 20.65 | 1,928 facts/s |
+| post | 20,000 | 38,590 entries | 24.89 | 1,550 entries/s |
 
 The post rate counts entries only, but its time covers the whole close.
 
@@ -52,9 +55,10 @@ The post rate counts entries only, but its time covers the whole close.
 |---|---|
 | Answer key | ok |
 | Trial balance | ok |
+| Entries posted | ok, 38,590 of 38,590 expected |
 | Double posts | 0 |
 
-The whole command took 70 seconds, which includes checks that are not timed above.
+The whole command took 69 seconds, which includes checks that are not timed above.
 
 This is a single run on a developer machine. Expect the DynamoDB stages to move by several percent
 between runs.
@@ -80,4 +84,5 @@ uv run python -m settleguard.entrypoints.bench --post-rows 200000 --json sign-of
 |---|---|
 | Answer key | |
 | Trial balance | |
+| Entries posted | |
 | Double posts | |

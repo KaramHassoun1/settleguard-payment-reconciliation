@@ -1,17 +1,20 @@
 """The ledger in DynamoDB. Conditions inside one transaction are what prevent double-posting."""
 
+from __future__ import annotations
+
 import time
 from collections.abc import Callable, Iterator, Sequence
-from typing import Any
-
-from mypy_boto3_dynamodb import DynamoDBClient
-from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
+from typing import TYPE_CHECKING, Any
 
 from settleguard.adapters.dynamodb.transactions import Item, transact
 from settleguard.application.ports import PostResult
 from settleguard.domain.errors import PostingConflict
 from settleguard.domain.journal import STATUS_CHANGES, Entry, Line
 from settleguard.domain.matching import ReasonCode, ReconException
+
+if TYPE_CHECKING:
+    from mypy_boto3_dynamodb import DynamoDBClient
+    from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
 
 
 def _no_hook(point: str) -> None:

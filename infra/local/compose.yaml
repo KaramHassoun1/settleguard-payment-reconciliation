@@ -3,6 +3,6 @@ name: settleguard
 services:
   dynamodb:
     image: amazon/dynamodb-local:3.3.2
-    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb", "-disableTelemetry"]
     ports:
       - "127.0.0.1:18000:8000"

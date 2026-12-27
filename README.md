@@ -14,7 +14,8 @@ rows claimed by the provider. A close event says how many of each to expect.
 1. Every capture and row is stored once, as it arrives, in any order.
 2. When the close event finds all of them, the window is frozen.
 3. A pure function matches rows to captures.
-4. Each captured payment gets a journal entry, and each clean match gets a settlement entry.
+4. Each captured payment with a unique reference gets a journal entry, and each clean match gets a
+   settlement entry.
 5. Everything else becomes an exception with a reason code and the IDs of the events behind it,
    such as `amount_mismatch`, `duplicate_row` or `garbled_reference`.
 
@@ -123,13 +124,14 @@ Local results. Not a measure of AWS throughput. One run of the default command o
 
 | Stage | Rows | Handled | Seconds | Rate |
 |---|---|---|---|---|
-| Generate | 200,000 | 200,000 rows | 0.99 | 201,900 rows/s |
-| Match, median of 3 | 200,000 | 200,000 rows | 1.44 | 139,041 rows/s |
-| Record facts | 20,000 | 39,802 facts | 22.02 | 1,808 facts/s |
-| Close and post | 20,000 | 38,590 entries | 24.22 | 1,593 entries/s |
+| Generate | 200,000 | 200,000 rows | 0.97 | 205,826 rows/s |
+| Match, median of 3 | 200,000 | 200,000 rows | 1.32 | 151,948 rows/s |
+| Record facts | 20,000 | 39,802 facts | 20.65 | 1,928 facts/s |
+| Close and post | 20,000 | 38,590 entries | 24.89 | 1,550 entries/s |
 
-Matching agreed with the answer key, the trial balance was zero in every currency, and closing a
-1,000-row window a second time added 0 entries.
+Matching agreed with the answer key, the trial balance was zero in every currency, the ledger held
+every entry the matcher's result calls for (38,590 of 38,590), and closing a 1,000-row window a
+second time added 0 entries.
 
 Matching is in memory. Recording and posting use a separate 20,000-row sample; a run that posts all
 200,000 rows has not been done yet. Details and method:
@@ -143,18 +145,22 @@ Matching is in memory. Recording and posting use a separate 20,000-row sample; a
 
 ## Known limits
 
-- **Refunds and chargebacks** are not handled. A negative row is reported as an exception.
+- **Refunds and chargebacks** are not handled. A negative row is reported as an exception. A refund
+  line that shares the original row's reference makes the two rows differ, so the group becomes one
+  `duplicate_row` and the original payment is not settled.
 - **Cross-window settlement** is not handled. A payment captured in one window and settled in
   another is an exception in both.
 - **Completion relies on declared counts.** If a close event declares too few facts, whichever
   arrives after the window closes is rejected to the dead-letter list, so which one is left out
   depends on arrival order. If it declares too many, the window never closes. More stored facts than
   declared stops the window with nothing posted.
-- **A payment reference reused across windows** stops the second window when it tries to post that
-  payment. Entries already posted for that window stay, its close event goes to the dead-letter
-  list, and which window wins depends on which closed first.
+- **A payment reference reused across windows** for a different payment stops the second window
+  when it tries to post it. Entries already posted for that window stay, its exceptions are not
+  stored, its close event goes to the dead-letter list, and which window wins depends on which
+  closed first.
 - **Reused event IDs.** The order guarantee covers identical redeliveries. If two different facts
-  share an event ID, the first to arrive is kept and the second is dead-lettered.
+  in one window share an event ID, the first to arrive is kept and the second is dead-lettered.
+  Event IDs are not checked across windows.
 - **The local queue** supports one consumer process at a time.
 - **Exceptions are stored, not resolved.** Nothing acts on them yet.
 - **Ledger reads scan the whole table.** They serve tests and checks, not production queries.

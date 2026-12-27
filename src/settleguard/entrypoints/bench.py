@@ -6,6 +6,8 @@ Matching runs on every row. Recording facts and closing the window run against D
 `--post-rows` rows. The exit status is 1 if any check fails.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -20,12 +22,12 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from functools import partial
 from itertools import batched, chain
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
-
-from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.client import create_table, make_client
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
@@ -36,6 +38,9 @@ from settleguard.domain.events import WindowClosed
 from settleguard.domain.journal import trial_balance
 from settleguard.domain.matching import ReconException, match
 from settleguard.synthetic.generator import MIN_ROWS, generate
+
+if TYPE_CHECKING:
+    from mypy_boto3_dynamodb import DynamoDBClient
 
 DEFAULT_ROWS = 200_000
 DEFAULT_POST_ROWS = 20_000
@@ -77,15 +82,27 @@ class BenchReport:
     post_rows: int
     seed: int
     workers: int
+    # Rows of the window that is closed twice, and how often matching is timed.
+    repeat_rows: int
+    match_runs: int
+    # The day the run started, in UTC.
+    run_date: str
+    # From the start of `run` to the end of the checks.
+    total_seconds: float
     stages: dict[str, StageResult]
     answer_key_ok: bool
     trial_balance_ok: bool
     double_posts: int
+    # Entries the matcher's result calls for on the sample, and entries the ledger holds for it.
+    expected_entries: int
+    posted_entries: int
+    all_entries_posted: bool
     environment: Environment
 
     @property
     def passed(self) -> bool:
-        return self.answer_key_ok and self.trial_balance_ok and self.double_posts == 0
+        checks = (self.answer_key_ok, self.trial_balance_ok, self.all_entries_posted)
+        return all(checks) and self.double_posts == 0
 
 
 class _Tally:
@@ -144,6 +161,9 @@ def _temporary_table(client: DynamoDBClient) -> Iterator[str]:
 def run(rows: int, post_rows: int, seed: int) -> BenchReport:
     """Generate and match `rows` rows, then record and post a data set of `post_rows` rows."""
     _check_sizes(rows, post_rows)
+    run_date = datetime.now(UTC).date().isoformat()
+    start = time.perf_counter()
+    repeat_rows = min(REPEAT_ROWS, post_rows)
     client = make_client()
     with _temporary_table(client) as table:
         matching_ok, matching = _match_all(rows, seed)
@@ -154,23 +174,21 @@ def run(rows: int, post_rows: int, seed: int) -> BenchReport:
 
         # Closed twice first, while the table is small, so that counting the entries is quick.
         # A window uses at most 2 * rows references, so starting above the sample's shares none.
-        repeat_close, repeat_expected, _ = _record_window(
-            facts, seed, min(REPEAT_ROWS, post_rows), "repeat", first_ref=1 + 2 * post_rows
-        )
+        repeat = _record_window(facts, seed, repeat_rows, "repeat", first_ref=1 + 2 * post_rows)
         with _stage("close the repeat window twice"):
-            _close(facts, ledger, repeat_close)
+            _close(facts, ledger, repeat.close)
             before = len(ledger.entries())
-            _close(facts, ledger, repeat_close)
-            double_posts = len(ledger.entries()) - before
+            _close(facts, ledger, repeat.close)
+            repeat_entries = len(ledger.entries())
 
-        close, expected, record = _record_window(facts, seed, post_rows, "sample", first_ref=1)
+        sample = _record_window(facts, seed, post_rows, "sample", first_ref=1)
         posted.value = 0
         with _stage("post", posted) as timer:
-            _close(facts, ledger, close)
+            _close(facts, ledger, sample.close)
         post = StageResult(post_rows, posted.value, "entries", timer.seconds)
 
         with _stage("check the ledger"):
-            stored_ok = set(ledger.exceptions()) == expected | repeat_expected
+            stored_ok = set(ledger.exceptions()) == sample.answer_key | repeat.answer_key
             entries = ledger.entries()
             balanced = _balances_to_zero(trial_balance(entries))
 
@@ -179,10 +197,17 @@ def run(rows: int, post_rows: int, seed: int) -> BenchReport:
         post_rows=post_rows,
         seed=seed,
         workers=WORKERS,
-        stages={**matching, "record": record, "post": post},
+        repeat_rows=repeat_rows,
+        match_runs=MATCH_RUNS,
+        run_date=run_date,
+        total_seconds=time.perf_counter() - start,
+        stages={**matching, "record": sample.stage, "post": post},
         answer_key_ok=matching_ok and stored_ok,
         trial_balance_ok=balanced,
-        double_posts=double_posts,
+        double_posts=repeat_entries - before,
+        expected_entries=sample.expected_entries,
+        posted_entries=len(entries) - repeat_entries,
+        all_entries_posted=len(entries) - repeat_entries == sample.expected_entries,
         environment=_environment(),
     )
 
@@ -215,13 +240,21 @@ def _match_all(rows: int, seed: int) -> tuple[bool, dict[str, StageResult]]:
     }
 
 
+@dataclass(frozen=True)
+class _Window:
+    """What is still needed of a window once its facts are stored."""
+
+    close: WindowClosed
+    answer_key: frozenset[ReconException]
+    # Capture and settlement entries that closing it should post.
+    expected_entries: int
+    stage: StageResult
+
+
 def _record_window(
     facts: FactStore, seed: int, rows: int, window_id: str, first_ref: int
-) -> tuple[WindowClosed, frozenset[ReconException], StageResult]:
-    """Record the facts of a new window.
-
-    Returns its close event and answer key, which are all that is needed once the facts are stored.
-    """
+) -> _Window:
+    """Record the facts of a new window."""
     data = generate(seed, rows, window_id, first_ref)
     total = len(data.captures) + len(data.rows)
     recorded = _Tally()
@@ -234,7 +267,14 @@ def _record_window(
         for batch in batched(chain(data.captures, data.rows), 1000, strict=False):
             for _ in pool.map(add, batch):
                 recorded.add()
-    return data.close, data.answer_key, StageResult(rows, total, "facts", timer.seconds)
+    # Matched here, from the generated data, so that the expectation does not come from the store.
+    result = match(data.captures, data.rows)
+    return _Window(
+        close=data.close,
+        answer_key=data.answer_key,
+        expected_entries=len(result.postable_captures) + len(result.matches),
+        stage=StageResult(rows, total, "facts", timer.seconds),
+    )
 
 
 def _count_posted(posted: _Tally, point: str) -> None:
@@ -284,18 +324,23 @@ def _render(report: BenchReport) -> str:
     ]
     return "\n".join(
         [
-            f"Matching ran on {report.rows:,} rows. Recording and posting ran on "
-            f"{report.post_rows:,} rows with {report.workers} threads. Seed {report.seed}.",
+            f"Matching ran on {report.rows:,} rows, median of {report.match_runs} runs. "
+            f"Recording and posting ran on {report.post_rows:,} rows with {report.workers} "
+            f"threads. Seed {report.seed}.",
             "",
             f"{'stage':<9}{'rows':>9}{'handled':>10} {'':<8}{'seconds':>9}{'rate':>14}",
             *stages,
             "",
             f"answer key      {_verdict(report.answer_key_ok)}",
             f"trial balance   {_verdict(report.trial_balance_ok)}",
-            f"double posts    {report.double_posts}",
+            f"entries posted  {_verdict(report.all_entries_posted)} "
+            f"({report.posted_entries:,} of {report.expected_entries:,} expected)",
+            f"double posts    {report.double_posts} "
+            f"(a {report.repeat_rows:,}-row window closed twice)",
             "",
             f"Machine: {env.machine}, {env.cpu_count} CPUs",
             f"Python {env.python}, DynamoDB Local {env.dynamodb_local}",
+            f"Run on {report.run_date} (UTC), {report.total_seconds:.0f} seconds in all",
             DISCLAIMER,
         ]
     )

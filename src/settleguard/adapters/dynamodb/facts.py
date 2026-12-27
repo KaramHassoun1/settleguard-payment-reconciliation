@@ -5,19 +5,22 @@ its shard has no gate. Both are transactions, so every fact is either in before 
 refused. There is a gate per shard so that parallel writers do not contend on a single item.
 """
 
+from __future__ import annotations
+
 import hashlib
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
-from typing import Any
-
-from mypy_boto3_dynamodb import DynamoDBClient
-from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
+from typing import TYPE_CHECKING, Any
 
 from settleguard.adapters.dynamodb.transactions import Item, transact
 from settleguard.application.ports import AddResult, Fact
 from settleguard.domain.errors import FactConflict
 from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
+
+if TYPE_CHECKING:
+    from mypy_boto3_dynamodb import DynamoDBClient
+    from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
 
 # Spreads the facts of one window over several partitions, so that none of them is hot.
 SHARDS = 16
