@@ -86,10 +86,7 @@ class InMemoryFactStore:
     def mark_closed(self, event: WindowClosed) -> None:
         with self._lock:
             closed = self._closed.setdefault(event.window_id, event)
-        if (closed.expected_captures, closed.expected_rows) != (
-            event.expected_captures,
-            event.expected_rows,
-        ):
+        if closed.expected_counts != event.expected_counts:
             raise FactConflict(f"window {event.window_id} is already closed with other counts")
 
 

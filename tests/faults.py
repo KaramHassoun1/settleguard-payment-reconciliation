@@ -15,8 +15,8 @@ def client_error(code: str, reasons: Iterable[str] = ()) -> ClientError:
     return ClientError(response, "TransactWriteItems")
 
 
-def cancelled(entry_reason: str, payment_reason: str) -> ClientError:
-    return client_error("TransactionCanceledException", (entry_reason, payment_reason))
+def cancelled(first_reason: str, second_reason: str) -> ClientError:
+    return client_error("TransactionCanceledException", (first_reason, second_reason))
 
 
 class FaultyClient:

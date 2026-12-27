@@ -10,7 +10,7 @@ import pytest
 from settleguard.application.ports import Fact, Ledger, PostResult
 from settleguard.application.windows import close_window, record_fact
 from settleguard.domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
-from settleguard.domain.events import PaymentCaptured, WindowClosed
+from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from settleguard.domain.journal import Entry, trial_balance
 from settleguard.domain.matching import ReconException, match
 from settleguard.domain.refs import make_ref
@@ -124,6 +124,52 @@ def test_a_payment_captured_in_two_windows_stops_the_second() -> None:
     with pytest.raises(PostingConflict):
         close_window(facts, ledger, WindowClosed("x2", "w2", 1, 0))
     assert digest_of(ledger) == before
+
+
+@pytest.mark.parametrize("expected_captures", [0, 2])
+def test_closing_a_closed_window_with_other_counts_is_a_conflict(expected_captures: int) -> None:
+    facts, ledger = stored([LATE]), InMemoryLedger()
+    close = WindowClosed("close", "w1", 1, 0)
+    assert close_window(facts, ledger, close) is True
+    before = digest_of(ledger)
+    with pytest.raises(FactConflict):
+        close_window(facts, ledger, replace(close, expected_captures=expected_captures))
+    assert digest_of(ledger) == before
+
+
+class ClosedAfterCounting(InMemoryFactStore):
+    """The last fact arrives, and another worker closes the window, just after the first count."""
+
+    def counts(self, window_id: str) -> tuple[int, int]:
+        counted = super().counts(window_id)
+        if self.closed_window(window_id) is None:
+            self.add(LATE)
+            self.mark_closed(WindowClosed("other", window_id, 1, 0))
+        return counted
+
+
+def test_a_close_that_another_worker_overtakes_is_not_a_conflict() -> None:
+    facts, ledger = ClosedAfterCounting(), InMemoryLedger()
+    close = WindowClosed("close", "w1", 1, 0)
+    assert close_window(facts, ledger, close) is False
+    assert close_window(facts, ledger, close) is True
+
+
+class LosesFacts(InMemoryFactStore):
+    """Breaks its contract: a stored fact is missing when the window is loaded."""
+
+    def load(self, window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
+        return [], []
+
+    def counts(self, window_id: str) -> tuple[int, int]:
+        return 1, 0
+
+
+def test_facts_lost_after_closing_are_an_error_and_not_a_reason_to_wait() -> None:
+    ledger = InMemoryLedger()
+    with pytest.raises(RuntimeError):
+        close_window(LosesFacts(), ledger, WindowClosed("close", "w1", 1, 0))
+    assert is_empty(ledger)
 
 
 # Restarts

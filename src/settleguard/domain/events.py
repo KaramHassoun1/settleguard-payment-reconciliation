@@ -91,5 +91,10 @@ class WindowClosed:
         if self.expected_captures < 0 or self.expected_rows < 0:
             raise ValueError("expected counts must not be negative")
 
+    @property
+    def expected_counts(self) -> tuple[int, int]:
+        """Captures, then rows."""
+        return self.expected_captures, self.expected_rows
+
 
 Event = PaymentCaptured | SettlementRow | WindowClosed

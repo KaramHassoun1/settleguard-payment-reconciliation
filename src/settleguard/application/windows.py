@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
 
 from settleguard.application.ports import AddResult, Fact, FactStore, Ledger
-from settleguard.domain.errors import LateFact, WindowOverflow
+from settleguard.domain.errors import FactConflict, LateFact, WindowOverflow
 from settleguard.domain.events import WindowClosed
 from settleguard.domain.journal import capture_entry, settlement_entry
 from settleguard.domain.matching import match as match_window
@@ -32,16 +32,23 @@ def close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers:
     """Reconcile a window. False, with nothing posted, while facts are still missing.
 
     Every write is idempotent, so after a stop at any point it can be run again to finish.
-    Raises WindowOverflow, with nothing posted, if there are more facts than expected.
+    Raises WindowOverflow, with nothing posted, if there are more facts than expected, and
+    FactConflict if the window is already closed with other expected counts.
     """
-    if not _is_complete(facts.counts(event.window_id), event):
+    counts = facts.counts(event.window_id)
+    if counts != event.expected_counts:
+        # First, because a closed window is frozen: waiting for more facts would never end.
+        _reject_conflicting_close(facts, event)
+        _reject_overflow(counts, event)
         return False
     facts.mark_closed(event)
 
     # The facts are frozen now, but one more may have been accepted between the count and the close.
     captures, rows = facts.load(event.window_id)
-    if not _is_complete((len(captures), len(rows)), event):
-        return False
+    loaded = len(captures), len(rows)
+    _reject_overflow(loaded, event)
+    if loaded != event.expected_counts:
+        raise RuntimeError(f"window {event.window_id} lost facts: {loaded} left of {counts}")
 
     result = match_window(captures, rows)
     # Each call finishes before the next starts: a settlement needs its capture to be posted.
@@ -51,14 +58,20 @@ def close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers:
     return True
 
 
-def _is_complete(counts: tuple[int, int], event: WindowClosed) -> bool:
+def _reject_conflicting_close(facts: FactStore, event: WindowClosed) -> None:
+    closed = facts.closed_window(event.window_id)
+    # Another worker may have closed it with the same counts since they were read. That is fine.
+    if closed is not None and closed.expected_counts != event.expected_counts:
+        raise FactConflict(f"window {event.window_id} is already closed with other counts")
+
+
+def _reject_overflow(counts: tuple[int, int], event: WindowClosed) -> None:
     captures, rows = counts
     if captures > event.expected_captures or rows > event.expected_rows:
         raise WindowOverflow(
             f"window {event.window_id} holds {counts} captures and rows, "
-            f"but expects {(event.expected_captures, event.expected_rows)}"
+            f"but expects {event.expected_counts}"
         )
-    return counts == (event.expected_captures, event.expected_rows)
 
 
 def _for_each[T](action: Callable[[T], object], items: Iterable[T], workers: int) -> None:

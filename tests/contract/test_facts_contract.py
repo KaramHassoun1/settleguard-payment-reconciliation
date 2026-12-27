@@ -1,5 +1,6 @@
 """What every implementation of the FactStore port must do."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -46,8 +47,9 @@ def test_closing_freezes_a_window_that_is_still_receiving(facts: FactStore) -> N
     arriving = [replace(CAPTURE, event_id=f"c{n}") for n in range(400)]
     with ThreadPoolExecutor(8) as pool:
         results = pool.map(facts.add, arriving)
+        deadline = time.monotonic() + 10
         while facts.counts("w1")[0] < 50:
-            pass
+            assert time.monotonic() < deadline, "the facts are not being stored"
         facts.mark_closed(CLOSE)
         frozen, _ = facts.load("w1")
         added = {

@@ -91,10 +91,7 @@ class DynamoFactStore:
         if refusal is None:
             return
         closed = _to_window(refusal.stored)
-        if (closed.expected_captures, closed.expected_rows) != (
-            event.expected_captures,
-            event.expected_rows,
-        ):
+        if closed.expected_counts != event.expected_counts:
             raise FactConflict(f"window {event.window_id} is already closed with other counts")
 
     def _put_if_absent(self, item: Item) -> TransactWriteItemTypeDef:
