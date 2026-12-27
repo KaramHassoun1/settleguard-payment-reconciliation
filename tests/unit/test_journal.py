@@ -73,6 +73,13 @@ def test_a_row_that_does_not_fit_the_capture_cannot_become_an_entry(row: Settlem
         settlement_entry(Match(CAPTURE, row))
 
 
+def test_a_row_for_another_payment_cannot_become_an_entry() -> None:
+    # The amounts agree, so only the references tell that the match is wrong.
+    other = replace(ROW, payment_ref=make_ref(2))
+    with pytest.raises(ValueError, match="reference"):
+        settlement_entry(Match(CAPTURE, other))
+
+
 def test_trial_balance_keeps_accounts_that_net_to_zero() -> None:
     entries = [capture_entry(CAPTURE), settlement_entry(Match(CAPTURE, ROW))]
     assert trial_balance(entries) == {

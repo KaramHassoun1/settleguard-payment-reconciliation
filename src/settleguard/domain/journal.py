@@ -72,7 +72,12 @@ def capture_entry(c: PaymentCaptured) -> Entry:
 
 def settlement_entry(m: Match) -> Entry:
     capture, row = m.capture, m.row
-    # Debits come from the row and the credit from the capture, so a wrong match cannot balance.
+    if row.payment_ref != capture.payment_ref:
+        raise ValueError(
+            f"a row with reference {row.payment_ref!r} cannot settle {capture.payment_ref}"
+        )
+    # Debits come from the row and the credit from the capture, so a row whose amounts or currency
+    # do not fit the capture cannot balance.
     debits = (
         Line("cash_in_transit", "D", row.net_minor, row.currency),
         Line("provider_fees", "D", row.fee_minor, row.currency),
