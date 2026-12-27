@@ -1,13 +1,31 @@
 """The queue loop, on in-memory ports."""
 
+import json
 from collections.abc import Iterable
+from contextlib import closing
+from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
+from settleguard.adapters.sqlite.queue import SqliteQueue
 from settleguard.application.codec import to_json
 from settleguard.application.ports import PostResult
-from settleguard.application.worker import DrainReport, drain
-from settleguard.domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from settleguard.application.worker import (
+    PERMANENT_ERRORS,
+    DrainReport,
+    dead_letter_reason,
+    drain,
+    handle_message,
+)
+from settleguard.domain.events import (
+    MAX_AMOUNT_MINOR,
+    MAX_ID_BYTES,
+    Event,
+    PaymentCaptured,
+    SettlementRow,
+    WindowClosed,
+)
 from settleguard.domain.journal import Entry
 from settleguard.domain.refs import make_ref
 from settleguard.synthetic.generator import generate
@@ -34,11 +52,14 @@ class Books:
 
 
 class BrokenLedger(InMemoryLedger):
-    broken = True
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__()
+        self.broken = True
+        self._error = error or RuntimeError("ledger is down")
 
     def post(self, entry: Entry) -> PostResult:
         if self.broken:
-            raise RuntimeError("ledger is down")
+            raise self._error
         return super().post(entry)
 
 
@@ -82,6 +103,38 @@ def test_an_unreadable_body_is_dead_lettered_and_the_rest_processed(body: str, e
     assert report == DrainReport(processed=len(FIRST.events()), dead_lettered=1, waiting=0)
     assert books.queue.dead_letters()[0][0] == body
     assert books.errors() == [error]
+
+
+def row_json(**changes: object) -> str:
+    row = SettlementRow("bad", "w1", make_ref(1), 1000, 30, 970, "USD")
+    return json.dumps({"type": "settlement_row", **asdict(row), **changes})
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        pytest.param(row_json(gross_minor=MAX_AMOUNT_MINOR + 1), "ValueError", id="amount"),
+        pytest.param(row_json(event_id="x" * (MAX_ID_BYTES + 1)), "ValueError", id="event ID"),
+        pytest.param(row_json(payment_ref="\ud800"), "ValueError", id="surrogate in a value"),
+        # The error quotes the name, so the reason itself has to be made storable.
+        pytest.param(row_json(**{"\ud800": 1}), "TypeError", id="surrogate in a name"),
+        pytest.param("[" * 100_000, "RecursionError", id="deep nesting"),
+    ],
+)
+def test_a_malformed_row_does_not_block_the_durable_queue(
+    body: str, error: str, tmp_path: Path
+) -> None:
+    ledger = InMemoryLedger()
+    with closing(SqliteQueue(tmp_path / "queue.db")) as queue:
+        queue.send([body, *map(to_json, FIRST.events())])
+
+        report = drain(queue, InMemoryFactStore(), ledger)
+
+        assert report == DrainReport(processed=len(FIRST.events()), dead_lettered=1, waiting=0)
+        [(dead_body, reason)] = queue.dead_letters()
+    assert dead_body == body
+    assert reason.startswith(f"{error}: ")
+    assert set(ledger.exceptions()) == FIRST.answer_key
 
 
 def test_a_reused_event_id_is_dead_lettered() -> None:
@@ -156,10 +209,14 @@ def test_waiting_closes_finish_when_their_facts_arrive_later() -> None:
     assert set(books.ledger.exceptions()) == FIRST.answer_key | SECOND.answer_key
 
 
-def test_an_unexpected_error_propagates_and_the_message_is_not_acknowledged() -> None:
-    books = Books(BrokenLedger())
+# The last four are permanent when a message is decoded, but a use case that raises one has a bug.
+@pytest.mark.parametrize("error", [RuntimeError, TypeError, ValueError, KeyError, RecursionError])
+def test_an_unexpected_error_propagates_and_the_message_is_not_acknowledged(
+    error: type[Exception],
+) -> None:
+    books = Books(BrokenLedger(error("bug")))
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(error, match="bug"):
         books.drain(FIRST.events())
 
     assert books.queue.pending() == 1
@@ -193,3 +250,20 @@ def test_the_hook_runs_before_each_acknowledgement() -> None:
 
     count = len(FIRST.captures)
     assert seen == [("before_ack", left) for left in range(count, 0, -1)]
+
+
+def test_one_message_can_be_handled_without_the_loop() -> None:
+    facts, ledger = InMemoryFactStore(), InMemoryLedger()
+    capture = to_json(PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30))
+    close = to_json(WindowClosed("close", "w1", 1, 0))
+
+    assert handle_message(close, facts, ledger) is False
+    assert handle_message(capture, facts, ledger) is True
+    assert handle_message(close, facts, ledger) is True
+    assert len(ledger.entries()) == 1
+    with pytest.raises(PERMANENT_ERRORS) as unreadable:
+        handle_message("not json", facts, ledger)
+    assert dead_letter_reason(unreadable.value).startswith("JSONDecodeError: ")
+    with pytest.raises(PERMANENT_ERRORS) as late:
+        handle_message(capture.replace("c1", "c2"), facts, ledger)
+    assert dead_letter_reason(late.value).startswith("LateFact: ")
