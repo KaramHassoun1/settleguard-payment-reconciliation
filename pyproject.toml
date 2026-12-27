@@ -1,0 +1,60 @@
+[project]
+name = "settleguard"
+version = "0.1.0"
+description = "Payment reconciliation engine that never double-posts"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "boto3>=1.45.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["--strict-markers", "--strict-config"]
+markers = ["db: needs DynamoDB Local"]
+
+[tool.ruff]
+line-length = 100
+# Specs and plans hold illustrative snippets; keep the formatter out of them.
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]
+
+[tool.importlinter]
+root_packages = ["settleguard"]
+include_external_packages = true
+
+# Layers, outermost first. `exhaustive` fails the check until a new package is listed here.
+# Still to come: "entrypoints" on top, then "adapters | synthetic" (`|` keeps them independent).
+[[tool.importlinter.contracts]]
+name = "Dependencies point inwards"
+type = "layers"
+containers = ["settleguard"]
+layers = ["application", "domain"]
+exhaustive = true
+
+[[tool.importlinter.contracts]]
+name = "Domain and application stay free of external systems"
+type = "forbidden"
+source_modules = ["settleguard.domain", "settleguard.application"]
+forbidden_modules = ["boto3", "botocore", "sqlite3"]
+
+[dependency-groups]
+dev = [
+    "boto3-stubs[dynamodb]>=1.45.8",
+    "hypothesis>=6.179.0",
+    "import-linter>=2.18",
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.9.0",
+    "ruff>=0.17.8",
+]

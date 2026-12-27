@@ -1,0 +1,63 @@
+# SettleGuard
+
+Reconciles payment provider settlement files against a double-entry ledger. It is a portfolio
+project, so code quality is on show. The goal is proof that it never double-posts.
+
+- Spec: `docs/superpowers/specs/2026-12-27-milestone-1-local-core-design.md`
+- Plan: `docs/superpowers/plans/2026-12-27-milestone-1-local-core.md`
+
+## Rules
+
+- Money is integer minor units, never floats. Debits always equal credits.
+- Posting is idempotent through a DynamoDB conditional transaction.
+- The LLM returns a reason code and evidence IDs, never an amount.
+- No NAT Gateway, no always-on compute.
+
+## Layers
+
+The layout is the target for milestone 1. A folder appears with the task that first needs it.
+
+| Path | Holds | May depend on |
+|---|---|---|
+| `src/settleguard/domain` | Events, matcher, journal rules, errors | Standard library |
+| `src/settleguard/application` | Use cases, ports, event codec | `domain` |
+| `src/settleguard/adapters` | DynamoDB and SQLite implementations of the ports | `application`, `domain` |
+| `src/settleguard/synthetic` | Data generator | `application`, `domain` |
+| `src/settleguard/entrypoints` | Commands now, Lambda handlers later | all of the above |
+| `infra/` | Deployment only | |
+
+Dependencies point inwards only. `adapters` and `synthetic` do not import each other. `domain` and
+`application` never import `boto3`, `botocore` or `sqlite3`, and do no I/O. Only `entrypoints` and
+tests choose concrete adapters.
+
+`lint-imports` enforces the import rules (not the I/O rule). A new package under `settleguard` must
+be added to the layers contract in `pyproject.toml`, or the check fails.
+
+## Checks
+
+Python 3.13, managed by uv. All must pass; they are independent, so run them at the same time.
+
+```sh
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy                      # strict, src and tests
+uv run lint-imports
+uv run pytest -m "not db"
+uv run pytest -m db -n 4         # needs DynamoDB Local
+```
+
+Tests that need DynamoDB carry `@pytest.mark.db` and use their own uniquely named table. No test
+should take over 20 seconds. Tests live in the `tests` package.
+
+## DynamoDB Local
+
+```sh
+docker compose -f infra/local/compose.yaml up -d
+```
+
+Image `amazon/dynamodb-local:3.3.2`, in memory, on `127.0.0.1:18000`. Never use a real AWS endpoint
+or real credentials. The compose file arrives with the first DynamoDB code.
+
+## Git
+
+Never push. Commit messages use the `type: summary` form.
