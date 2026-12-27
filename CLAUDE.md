@@ -56,7 +56,7 @@ docker compose -f infra/local/compose.yaml up -d
 ```
 
 Image `amazon/dynamodb-local:3.3.2`, in memory, on `127.0.0.1:18000`. Never use a real AWS endpoint
-or real credentials. The compose file arrives with the first DynamoDB code.
+or real credentials.
 
 ## Git
 

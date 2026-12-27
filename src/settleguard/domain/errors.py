@@ -1,0 +1,17 @@
+"""Business rule violations. Trying again cannot fix any of them."""
+
+
+class FactConflict(Exception):
+    """An event ID was reused with different content."""
+
+
+class LateFact(Exception):
+    """A new fact arrived after its window closed."""
+
+
+class WindowOverflow(Exception):
+    """A window holds more facts than its close event expects."""
+
+
+class PostingConflict(Exception):
+    """An entry contradicts what is already in the ledger."""
