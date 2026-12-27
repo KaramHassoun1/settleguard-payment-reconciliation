@@ -6,17 +6,21 @@ from typing import Any, cast
 
 import pytest
 from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from settleguard.adapters.dynamodb.client import make_client
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
 from settleguard.application.ports import PostResult
 from settleguard.domain.errors import PostingConflict
 from settleguard.domain.journal import Entry
 from settleguard.domain.refs import make_ref
+from tests.fakes import digest_of
 
 pytestmark = pytest.mark.db
 
 LOST_RESPONSE = ReadTimeoutError(endpoint_url="http://127.0.0.1:18000")
+WRITES = {"PutItem", "TransactWriteItems"}
 
 
 def client_error(code: str, reasons: Iterable[str] = ()) -> ClientError:
@@ -88,6 +92,30 @@ def test_contention_is_retried_with_growing_delays(
     assert 0.02 <= sleeps[0] <= 0.04 <= sleeps[1] <= 0.08
 
 
+def test_a_conflict_that_hides_an_identical_entry_ends_as_already_posted(
+    client: DynamoDBClient, table_name: str, cap: Entry
+) -> None:
+    DynamoLedger(client, table_name).post(cap)
+    # A racing post of the same entry has moved the payment, but still holds the entry.
+    faulty = FaultyClient(client, [cancelled("TransactionConflict", "ConditionalCheckFailed")])
+    ledger = ledger_on(faulty, table_name, [])
+    assert ledger.post(cap) is PostResult.ALREADY_POSTED
+    assert faulty.calls == 2
+    assert ledger.entries() == [cap]
+
+
+def test_a_conflict_that_hides_an_absent_entry_ends_as_a_posting_conflict(
+    client: DynamoDBClient, table_name: str, stl: Entry
+) -> None:
+    faulty = FaultyClient(client, [cancelled("TransactionConflict", "ConditionalCheckFailed")])
+    ledger = ledger_on(faulty, table_name, [])
+    with pytest.raises(PostingConflict):
+        ledger.post(stl)
+    assert faulty.calls == 2
+    assert ledger.entries() == []
+    assert ledger.payment_statuses() == {}
+
+
 def test_contention_that_never_ends_is_raised_after_eight_attempts(
     client: DynamoDBClient, table_name: str, cap: Entry
 ) -> None:
@@ -106,8 +134,6 @@ def test_contention_that_never_ends_is_raised_after_eight_attempts(
     [
         pytest.param(cancelled("ValidationError", "None"), id="other reason"),
         pytest.param(client_error("ResourceNotFoundException"), id="other error"),
-        # The entry was busy, so whether it is already posted is unknown: not a PostingConflict.
-        pytest.param(cancelled("TransactionConflict", "ConditionalCheckFailed"), id="undecided"),
     ],
 )
 def test_other_failures_are_raised_at_once(
@@ -133,6 +159,23 @@ def test_hooks_surround_new_writes_only(
     with pytest.raises(PostingConflict):
         ledger.post(replace(stl, payment_ref=make_ref(2)))
     assert calls == [("before_post", 0), ("after_post", 1), ("before_post", 1), ("before_post", 1)]
+
+
+def test_every_read_is_strongly_consistent(table_name: str, cap: Entry) -> None:
+    # DynamoDB Local always returns the latest data, so the requests are checked instead.
+    reads: list[tuple[str, bool]] = []
+
+    def record(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
+        if model.name not in WRITES:
+            reads.append((model.name, params.get("ConsistentRead", False)))
+
+    client = make_client()
+    client.meta.events.register("before-parameter-build.dynamodb", record)
+    ledger = DynamoLedger(client, table_name)
+    ledger.post(cap)
+    ledger.post(cap)
+    digest_of(ledger)
+    assert reads == [("Scan", True)] * 3
 
 
 def test_reads_go_past_the_first_page(client: DynamoDBClient, table_name: str, cap: Entry) -> None:

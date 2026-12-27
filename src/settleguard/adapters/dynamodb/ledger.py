@@ -72,16 +72,20 @@ class DynamoLedger:
                 self._client.transact_write_items(TransactItems=actions)
                 return PostResult.POSTED
             except ClientError as error:
-                if "ConditionalCheckFailed" in _reason_codes(error):
-                    return _resolve_failed_condition(error, entry)
-                if attempt == MAX_ATTEMPTS or not _is_contention(error):
+                if _is_already_posted(error, entry):
+                    return PostResult.ALREADY_POSTED
+                # Checked before the payment, because a conflict can hide an entry that is posted.
+                if not _is_contention(error):
+                    _raise_if_payment_refused(error, entry)
+                    raise
+                if attempt == MAX_ATTEMPTS:
                     raise
             # The jitter keeps competing writers from meeting again.
             self._sleep(FIRST_DELAY_SECONDS * 2 ** (attempt - 1) * random.uniform(1, 2))
             attempt += 1
 
     def _actions(self, entry: Entry) -> Sequence[TransactWriteItemTypeDef]:
-        """The entry and then the payment, the order that _resolve_failed_condition relies on."""
+        """The entry and then the payment, the order that the cancellation reasons follow."""
         before, after = STATUS_CHANGES[entry.kind]
         values = {":after": {"S": after}, ":ref": {"S": entry.payment_ref}}
         if before is None:
@@ -121,8 +125,15 @@ class DynamoLedger:
             yield from page["Items"]
 
 
-def _reason_codes(error: ClientError) -> list[str]:
-    return [reason["Code"] for reason in error.response.get("CancellationReasons", [])]
+def _is_already_posted(error: ClientError, entry: Entry) -> bool:
+    """Whether this entry is stored. Raises PostingConflict if its ID holds other content."""
+    reasons = error.response.get("CancellationReasons")
+    if not reasons or reasons[0]["Code"] != "ConditionalCheckFailed":
+        return False
+    posted: Any = reasons[0]["Item"]
+    if _to_entry(posted) != entry:
+        raise PostingConflict(f"{entry.entry_id} is already posted with other content")
+    return True
 
 
 def _is_contention(error: ClientError) -> bool:
@@ -131,22 +142,17 @@ def _is_contention(error: ClientError) -> bool:
     return "TransactionConflict" in _reason_codes(error)
 
 
-def _resolve_failed_condition(error: ClientError, entry: Entry) -> PostResult:
-    entry_reason, _ = error.response["CancellationReasons"]
-    match entry_reason["Code"]:
-        case "ConditionalCheckFailed":
-            posted: Any = entry_reason["Item"]
-            if _to_entry(posted) == entry:
-                return PostResult.ALREADY_POSTED
-            raise PostingConflict(f"{entry.entry_id} is already posted with other content")
-        case "None":
-            before, _ = STATUS_CHANGES[entry.kind]
-            raise PostingConflict(
-                f"{entry.entry_id} needs payment {entry.payment_ref} to be {before or 'new'}"
-            )
-        case _:
-            # The entry's condition was never checked, so it may or may not be posted already.
-            raise error
+def _raise_if_payment_refused(error: ClientError, entry: Entry) -> None:
+    # The entry's own condition is ruled out by now, so a failed one is the payment's.
+    if "ConditionalCheckFailed" in _reason_codes(error):
+        before, _ = STATUS_CHANGES[entry.kind]
+        raise PostingConflict(
+            f"{entry.entry_id} needs payment {entry.payment_ref} to be {before or 'new'}"
+        )
+
+
+def _reason_codes(error: ClientError) -> list[str]:
+    return [reason["Code"] for reason in error.response.get("CancellationReasons", [])]
 
 
 def _key(pk: str, sk: str) -> dict[str, Any]:
