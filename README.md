@@ -54,7 +54,7 @@ To deploy the stack on AWS, follow [docs/aws.md](docs/aws.md). It costs money.
 | A worker killed with SIGKILL and restarted gives the same ledger | `uv run pytest tests/proofs/test_crash.py` |
 | So does a Lambda handler that is killed and gets its message again | `uv run pytest tests/proofs/test_crash_in_parts.py` |
 | Many writers that get in each other's way give the same ledger | `uv run pytest tests/proofs/test_contention.py` |
-| The AWS stack keeps its rules on cost, safety and teardown | `uv run pytest tests/infra` |
+| The template of the AWS stack keeps the rules on cost, safety and teardown | `uv run pytest tests/infra` |
 | 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m settleguard.entrypoints.bench --post-rows 200000 --facts-per-part 10000` |
 
 "Same ledger" means an equal hash over every journal entry, payment status and exception.
@@ -237,7 +237,8 @@ the first version, which posted a window in one go, are in
 - **Time limits, memory and permissions.** No test runs a handler inside Lambda. The tests check
   what the role of each function allows, but nothing enforces it.
 
-`python -m settleguard.entrypoints.aws_check` is there to measure this on a deployed stack. It has
+`python -m settleguard.entrypoints.aws_check` sends a window through a deployed stack, compares the
+ledger with the expected one, and reports the time, conflicts, throttling and write units. It has
 not been used on AWS yet.
 
 ## Known limits

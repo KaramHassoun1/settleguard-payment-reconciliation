@@ -24,7 +24,7 @@ resources that is created and deleted as one. The code is in `infra/cdk` and des
 
 | Stack | Holds |
 |---|---|
-| `SettleGuard` | The system: an S3 bucket, three SQS queues with a dead-letter queue each, three Lambda functions, one DynamoDB table, alarms and logs |
+| `SettleGuard` | The system: an S3 bucket, three SQS queues with a dead-letter queue each, three Lambda functions, one DynamoDB table, alarms, an SNS topic that emails them, and logs. The CDK adds a fourth function, which empties the bucket when the stack is deleted |
 | `SettleGuardBudget` | A monthly budget that sends an email when the account spends more than expected |
 
 A dead-letter queue holds messages that could not be processed. The [README](../README.md#on-aws)
@@ -54,7 +54,12 @@ hours before an email arrives.
 You need:
 
 - an AWS account, and a user in it with administrator rights. `PowerUserAccess` is not enough,
-  because the CDK creates roles. Do not use the root user.
+  because the CDK creates roles. Do not use the root user for the steps below.
+- access to the billing pages for that user. AWS blocks them for everyone but the root user, even
+  for administrators, until the root user has once turned on
+  [Activate IAM Access](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/control-access-billing.html)
+  on the Account page of the console. Without it you cannot see in step 2 whether the budget can
+  reach you.
 - the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html),
   version 2
 - [Node](https://nodejs.org) 22 or later, for the CDK command. CI uses 24.
@@ -64,15 +69,37 @@ You need:
 
 ### Sign in
 
-Set up a profile once. This asks for the start URL of
-[IAM Identity Center](https://docs.aws.amazon.com/singlesignon/latest/userguide/getting-started.html),
-the AWS service for signing in, and for a name for the profile:
+Set up a profile once, in one of two ways. A profile is a name under which the AWS CLI keeps a
+sign-in.
+
+**With IAM Identity Center**, the AWS service for signing in. No lasting key is stored on your
+computer.
+
+> **On the free plan of AWS, this ends the plan.** In an account of its own, Identity Center first
+> creates an AWS Organization. AWS then moves the account to the paid plan, and its
+> [terms](https://aws.amazon.com/free/terms/) say that Free Tier credits can no longer be used. To
+> keep them, use an access key.
+
+[Enable it](https://docs.aws.amazon.com/singlesignon/latest/userguide/getting-started.html) as an
+organization instance, because an account instance gives no access to AWS accounts. Give your user
+the permission set `AdministratorAccess` for the account. Then:
 
 ```sh
 aws configure sso
 ```
 
-Then, in every new terminal window:
+It asks for a session name (any), the start URL and the Region of Identity Center, and the scopes
+(press Enter). After you sign in in the browser, choose the account and the role
+`AdministratorAccess`, and give the profile a name.
+
+**With an access key** of an IAM user that has the policy `AdministratorAccess`. The key works until
+you delete it, so keep it secret, and delete it in the IAM console when you no longer need it:
+
+```sh
+aws configure --profile <profile>
+```
+
+Then, in every new terminal window. The first line is only for Identity Center:
 
 ```sh
 aws sso login --profile <profile>
@@ -85,8 +112,7 @@ The last command should show the number of the account you want to use. If it sh
 stop and correct the profile. Set both Region variables: the CDK looks at `AWS_REGION` first, while
 the AWS check knows only `AWS_DEFAULT_REGION` of the two.
 
-An access key set up with `aws configure` works too. A session from `aws login` does not: the AWS
-check then stops with `Missing Dependency`.
+A session from `aws login` does not work: the AWS check then stops with `Missing Dependency`.
 
 ### Check without AWS
 
@@ -138,8 +164,9 @@ amount add `-c monthly_usd=<whole dollars>`, now and whenever you deploy this st
 **Confirm the address.** AWS sends budget emails only to
 [verified addresses](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-email-recipients.html).
 Open the link in the email from AWS within 12 hours, signed in to the same account. Then open the
-budget in the AWS console, under Billing and Cost Management, Budgets. It should show your address
-as `Active`. If it does not:
+budget in the AWS console, under Billing and Cost Management, Budgets. If you have no access to that
+page, see [Before you start](#before-you-start). The budget should show your address as `Active`. If
+it does not:
 
 | Status | Do this |
 |---|---|
@@ -172,7 +199,8 @@ aws sns list-subscriptions --query "Subscriptions[].[Endpoint,SubscriptionArn]" 
 ```
 
 Next to your address there should be a long name that starts with `arn:`. `PendingConfirmation`
-means that it is still to be confirmed.
+means that it is still to be confirmed. If your address is not listed, the 48 hours have passed: do
+step 5, then this step again.
 
 ### 4. Check it with 1,000 rows
 
@@ -216,6 +244,9 @@ The two digests must be equal. `echo $?` right after the command shows its exit 
 Run one check at a time on a stack, because the write units are counted for the whole table. The
 check refuses to start while a dead-letter queue is not empty.
 
+**If you stop here, also after a failed check, do step 5.** Otherwise the stack stays and keeps
+costing a little.
+
 ### 5. Delete the system and look for leftovers
 
 **This deletes the bucket with its files, the table, the queues and the logs.** In `infra/cdk`:
@@ -224,9 +255,15 @@ check refuses to start while a dead-letter queue is not empty.
 npx cdk destroy SettleGuard -c alert_email=<address>
 ```
 
-Answer `y`. It should end with `✅  SettleGuard: destroyed`. If it says `not deployed, nothing to
-destroy`, the account or the Region is not the one you deployed to, and the stack is still there. If
-it fails, run it again. It names the resource that could not be deleted.
+Answer `y`. It should end with `✅  SettleGuard: destroyed`. If it fails, run it again. It names the
+resource that could not be deleted. If it says `not deployed, nothing to destroy`, the stack is
+already deleted, or you are in another account or Region than the one you deployed to. Compare them
+with step 1 before you go on:
+
+```sh
+aws sts get-caller-identity
+echo $AWS_REGION $AWS_DEFAULT_REGION
+```
 
 Then, in the repository root:
 
@@ -325,8 +362,8 @@ aws dynamodb get-item --table-name "$(stack_output TableName)" \
   --query Item.status.S --output text
 ```
 
-Each function writes one line per call to its log, with the number of messages that were done,
-waiting, set aside or failed. List the logs, then read one:
+Each function writes one line per call to its log. It counts what became of the messages, and how
+many `failed`. List the logs, then read one:
 
 ```sh
 aws logs describe-log-groups --log-group-name-prefix SettleGuard- \
@@ -410,8 +447,9 @@ Two stacks stay on purpose. Neither is listed by `leftovers`.
 npx cdk destroy SettleGuardBudget -c alert_email=<address>
 ```
 
-**`CDKToolkit`** holds the uploaded code of the functions, which costs next to nothing. Keep it if
-you will deploy again, or if anything else in the account uses the CDK. Otherwise:
+**`CDKToolkit`** holds the uploaded code of the functions, which costs next to nothing, and the roles
+that `cdk destroy` needs. **Delete it only after `SettleGuard` and `SettleGuardBudget` are both
+gone**, and only if nothing else in the account uses the CDK:
 
 ```sh
 aws cloudformation delete-stack --stack-name CDKToolkit
