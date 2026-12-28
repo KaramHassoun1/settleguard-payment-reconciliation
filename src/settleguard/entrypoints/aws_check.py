@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -127,29 +128,32 @@ class CheckReport:
 
 @dataclass
 class _Patience:
-    """Asks AWS again while it is out of reach, up to a deadline."""
+    """Calls AWS again while it is out of reach, up to a deadline."""
 
     window_id: str
     deadline: datetime
     now: Callable[[], datetime]
     sleep: Callable[[float], None]
 
-    def ask[T](self, read: Callable[[], T]) -> T:
-        """What `read` returns. Raises CannotRun at the deadline, and a refusal at once."""
+    def ask[T](self, call: Callable[[], T], at_deadline: str = "") -> T:
+        """What `call` returns. Raises CannotRun at the deadline, and a refusal at once.
+
+        `at_deadline` is what to say then, if it is not that the end of the window is unknown.
+        """
         said = False
         while True:
             try:
-                return read()
+                return call()
             except (BotoCoreError, ClientError) as error:
                 if not is_temporary(error):
                     raise
                 if self.now() >= self.deadline:
+                    outcome = at_deadline or f"so it is not known how window {self.window_id} ended"
                     raise CannotRun(
-                        f"AWS was out of reach until the timeout, so it is not known how window "
-                        f"{self.window_id} ended: {_one_line(error)}"
+                        f"AWS was out of reach until the timeout, {outcome}: {_one_line(error)}"
                     ) from error
                 if not said:
-                    _say(f"not known yet, asking AWS again: {_one_line(error)}")
+                    _say(f"no answer from AWS yet, trying again: {_one_line(error)}")
                     said = True
             self.sleep(POLL_SECONDS)
 
@@ -191,11 +195,11 @@ def check(
     # Asked while nothing is uploaded, because a refusal costs nothing yet.
     deployment.metrics(started - timedelta(minutes=1), started)
     dead_letters, posted = look()
+    patience = _Patience(window_id, started + timeout, now, sleep)
     if not dead_letters:
         _say(f"uploading window {window_id}")
-        uploaded = _upload(deployment, data, seed)
+        uploaded = _upload(deployment, data, seed, patience)
 
-    patience = _Patience(window_id, started + timeout, now, sleep)
     waited = waited_before = timedelta()
     said = None
     while not dead_letters and posted < len(parts) and waited < timeout:
@@ -241,15 +245,24 @@ def check(
     )
 
 
-def _upload(deployment: Deployment, data: Dataset, seed: int) -> int:
+def _upload(deployment: Deployment, data: Dataset, seed: int, patience: _Patience) -> int:
     """Upload the events with some repeats, shuffled over a few files, and return how many."""
+    window_id = data.close.window_id
     rng = random.Random(seed)  # noqa: S311 - not a secret, and a seed has to give the same order
     events = data.events()
     events += rng.choices(events, k=len(events) // REPEAT_ONE_IN)
     rng.shuffle(events)
+
+    def put(number: int) -> None:
+        # The lines are made anew for every attempt, because an attempt uses them up. A file that
+        # arrives twice only repeats its events.
+        lines = map(to_json, events[number::FILES])
+        deployment.put(f"inbox/{window_id}-{number + 1}.jsonl", lines)
+
     for number in range(FILES):
-        name = f"inbox/{data.close.window_id}-{number + 1}.jsonl"
-        deployment.put(name, map(to_json, events[number::FILES]))
+        # At least, because the answer to an upload can be lost.
+        at_deadline = f"with at least {number} of {FILES} files of window {window_id} uploaded"
+        patience.ask(partial(put, number), at_deadline)
     return len(events)
 
 

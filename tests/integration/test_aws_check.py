@@ -4,10 +4,10 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from itertools import pairwise
+from itertools import count, pairwise
 from pathlib import Path
 from typing import Any
 
@@ -112,7 +112,8 @@ class ImitatedStack:
         self.damage: Callable[[bytes], bytes] = lambda content: content
         # Everything uploaded, by the name of the file.
         self.files: dict[str, list[Event]] = {}
-        # Called with the name of each read of the check. It can raise in place of an answer.
+        # Called with the name of each read and upload of the check. It can raise in place of an
+        # answer. An upload has its content by then, so the lines it was made from are used up.
         self.before_read: Callable[[str], None] = lambda name: None
 
         self._s3: S3Client = clients.s3_client()
@@ -128,8 +129,11 @@ class ImitatedStack:
         self._cloudwatch.activate()
         monkeypatch.setattr(clients, "cloudformation_client", lambda: cloudformation)
         monkeypatch.setattr(clients, "cloudwatch_client", lambda: cloudwatch)
+        upload = clients.upload_client()
+        monkeypatch.setattr(clients, "upload_client", lambda: upload)
         monkeypatch.setattr(clients, "sqs_client", lambda: self.sqs)
         for client, operation in (
+            (upload, "s3.PutObject"),
             (self.sqs, "sqs.GetQueueAttributes"),
             (cloudwatch, "cloudwatch.GetMetricData"),
         ):
@@ -603,7 +607,7 @@ def test_a_dropout_during_the_wait_does_not_end_the_run(
     printed = capsys.readouterr()
     assert "\nparts posted    ok (1 of 1 after 18 to 60 s)" in printed.out
     # Said once, and not every two seconds.
-    [line] = [line for line in printed.err.splitlines() if "not known yet" in line]
+    [line] = [line for line in printed.err.splitlines() if "trying again" in line]
     assert str(error) in line
 
 
@@ -620,7 +624,78 @@ def test_a_dropout_after_the_wait_does_not_end_the_run(
 
     assert stack.seconds == 230
     assert stack.report["writes"]["units"] == 341
-    assert "not known yet" in capsys.readouterr().err
+    assert "trying again" in capsys.readouterr().err
+
+
+def uploads_fail(stack: ImitatedStack, error: Exception, attempts: Collection[int]) -> None:
+    """Fail these attempts to upload a file, numbered from 1 over all files."""
+    numbers = count(1)
+
+    def before_read(name: str) -> None:
+        if name == "PutObject" and next(numbers) in attempts:
+            raise error
+
+    stack.before_read = before_read
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OUT_OF_REACH,
+        ConnectionClosedError(endpoint_url=URL),
+        ReadTimeoutError(endpoint_url=URL),
+        # What S3 answers when the content comes too slowly. It has the status of a refusal.
+        refusal("RequestTimeout"),
+        refusal("SlowDown", 503),
+    ],
+    ids=["out of reach", "closed", "no answer", "too slow", "busy"],
+)
+def test_a_dropout_during_the_upload_sends_the_whole_file_again(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    # The first two attempts for the second file, and the first one for the last.
+    uploads_fail(stack, error, {2, 3, 6})
+
+    assert stack.check() == 0
+
+    assert [name[-8:] for name in sorted(stack.files)] == [f"-{n}.jsonl" for n in range(1, 5)]
+    assert [len(events) for events in stack.files.values()] == [21] * 4
+    assert stack.report["uploaded_events"] == 84
+    lines = capsys.readouterr().err.splitlines()
+    assert len([line for line in lines if "trying again" in line and str(error) in line]) == 2
+
+
+def test_a_timeout_during_the_upload_says_that_some_files_went_up(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uploads_fail(stack, OUT_OF_REACH, range(3, 9999))
+
+    assert stack.check("--timeout-minutes", "2", measured=None) == 2
+
+    assert 120 <= stack.seconds < 130
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    last = printed.err.splitlines()[-1]
+    assert len(stack.files) == 2
+    [window_id] = {event.window_id for event in stack.uploaded()}
+    assert window_id in last
+    assert "at least 2 of 4 files" in last
+    assert str(OUT_OF_REACH) in last
+
+
+def test_a_refusal_during_the_upload_ends_the_run_at_once(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uploads_fail(stack, refusal("AccessDenied", 403), {2})
+
+    assert stack.check(measured=None) == 2
+
+    assert stack.seconds == 0
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert "AccessDenied" in printed.err.splitlines()[-1]
+    stack.sleep(1)
+    assert len(stack.files) == 1
 
 
 def test_a_run_that_cannot_see_the_window_until_the_timeout_names_it(

@@ -35,11 +35,13 @@ METRICS = {
     "write_units": "ConsumedWriteCapacityUnits",
 }
 
-# What a service answers when it has too much to do. It has the status of a refusal.
-_BUSY = {
+# Answers that have the status of a refusal but pass with time: too many requests, or a file that
+# came too slowly.
+_PASSING = {
     "ProvisionedThroughputExceededException",
     "RequestLimitExceeded",
     "RequestThrottled",
+    "RequestTimeout",
     "ThrottlingException",
 }
 
@@ -78,10 +80,10 @@ class Leftovers:
 
 
 def is_temporary(error: Exception) -> bool:
-    """Whether AWS was out of reach or busy, so that asking again later can help."""
+    """Whether AWS was out of reach or busy, so that the same call can work later."""
     if isinstance(error, ClientError):
         status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
-        return status >= 500 or error.response["Error"]["Code"] in _BUSY
+        return status >= 500 or error.response["Error"]["Code"] in _PASSING
     return isinstance(error, NoConnection | HTTPClientError)
 
 
