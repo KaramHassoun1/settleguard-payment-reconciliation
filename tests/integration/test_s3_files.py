@@ -1,6 +1,3 @@
-import json
-from urllib.parse import quote_plus
-
 import pytest
 from mypy_boto3_s3 import S3Client
 
@@ -8,6 +5,7 @@ from settleguard.adapters.aws import s3_client
 from settleguard.adapters.s3.files import S3Files, created_names
 from settleguard.application.files import SplitReport, split_file
 from tests.fakes import RecordingSender
+from tests.simulated_aws import S3_TEST_MESSAGE, notification
 
 BUCKET = "inbox-bucket"
 
@@ -19,24 +17,6 @@ def client(aws: None) -> S3Client:
     client = s3_client()
     client.create_bucket(Bucket=BUCKET)
     return client
-
-
-def notification(*keys: str) -> str:
-    """What S3 puts on a queue for new objects, with the keys encoded as S3 does."""
-    return json.dumps(
-        {
-            "Records": [
-                {
-                    "eventName": "ObjectCreated:Put",
-                    "s3": {
-                        "bucket": {"name": BUCKET},
-                        "object": {"key": quote_plus(key, safe="/")},
-                    },
-                }
-                for key in keys
-            ]
-        }
-    )
 
 
 @pytest.mark.parametrize("key", KEYS)
@@ -54,9 +34,7 @@ def test_a_notification_can_name_several_files() -> None:
 
 
 def test_the_test_message_of_s3_names_no_file() -> None:
-    message = {"Service": "Amazon S3", "Event": "s3:TestEvent", "Bucket": BUCKET}
-
-    assert created_names(json.dumps(message)) == []
+    assert created_names(S3_TEST_MESSAGE) == []
 
 
 @pytest.mark.parametrize(

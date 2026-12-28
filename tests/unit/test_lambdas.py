@@ -1,0 +1,280 @@
+"""The handlers behind the functions that Lambda calls, on in-memory ports."""
+
+import json
+import logging
+from collections.abc import Iterable
+from threading import Barrier
+
+import pytest
+
+from settleguard.application.codec import part_to_json, to_json
+from settleguard.application.deliveries import WAITS, wait_seconds
+from settleguard.application.parts import Part
+from settleguard.application.ports import AddResult, Fact, OutgoingMessage, PostResult
+from settleguard.domain.events import PaymentCaptured, WindowClosed
+from settleguard.domain.journal import Entry
+from settleguard.domain.refs import make_ref
+from settleguard.entrypoints.lambdas import (
+    BatchResponse,
+    SqsEvent,
+    SqsRecord,
+    handle_events,
+    handle_files,
+    handle_parts,
+)
+from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, stored
+from tests.simulated_aws import S3_TEST_MESSAGE, InMemoryFiles, notification, sqs_record
+
+CAPTURES = [PaymentCaptured(f"c{n}", "w1", make_ref(n + 1), 1000, "USD", 30) for n in range(10)]
+CLOSE = WindowClosed("close", "w1", len(CAPTURES), 0)
+PART = Part("w1", 0, 1)
+
+
+class Unreachable(InMemoryFactStore):
+    """Fails for one event, for a reason that may pass."""
+
+    def __init__(self, event_id: str) -> None:
+        super().__init__()
+        self._event_id = event_id
+
+    def add(self, fact: Fact) -> AddResult:
+        if fact.event_id == self._event_id:
+            raise ConnectionError("no answer from the table")
+        return super().add(fact)
+
+
+class Function:
+    """Calls the handlers, and keeps the ports they work on."""
+
+    def __init__(self, facts: InMemoryFactStore | None = None) -> None:
+        self.files = InMemoryFiles()
+        self.facts = facts or InMemoryFactStore()
+        self.ledger = InMemoryLedger()
+        self.events = RecordingSender()
+        self.parts = RecordingSender()
+        self.dead_letters = RecordingSender()
+
+    def split(self, *bodies: str) -> BatchResponse:
+        return handle_files(event(bodies), self.files, self.events, self.dead_letters)
+
+    def record(self, *records: SqsRecord) -> BatchResponse:
+        return handle_events(
+            {"Records": list(records)}, self.facts, self.events, self.parts, self.dead_letters
+        )
+
+    def post(self, *bodies: str) -> BatchResponse:
+        return handle_parts(event(bodies), self.facts, self.ledger, self.dead_letters)
+
+
+def records(bodies: Iterable[str]) -> list[SqsRecord]:
+    """One message for each body, with the IDs m0, m1 and so on."""
+    return [sqs_record(f"m{number}", body) for number, body in enumerate(bodies)]
+
+
+def event(bodies: Iterable[str]) -> SqsEvent:
+    return {"Records": records(bodies)}
+
+
+def failed(*message_ids: str) -> BatchResponse:
+    return {"batchItemFailures": [{"itemIdentifier": message_id} for message_id in message_ids]}
+
+
+# Events
+
+
+def test_only_the_failed_message_of_a_batch_is_reported() -> None:
+    function = Function(Unreachable("c3"))
+
+    response = function.record(*records(map(to_json, CAPTURES)))
+
+    assert response == failed("m3")
+    assert set(function.facts.load("w1")[0]) == {c for c in CAPTURES if c.event_id != "c3"}
+    assert function.dead_letters.messages == []
+
+
+def test_a_waiting_close_is_acknowledged() -> None:
+    function = Function()
+
+    assert function.record(sqs_record("m0", to_json(CLOSE))) == failed()
+
+    assert function.events.messages == [OutgoingMessage(to_json(CLOSE), 30, {WAITS: "1"})]
+    assert function.parts.messages == function.dead_letters.messages == []
+
+
+def test_the_count_of_waits_is_read_from_the_message() -> None:
+    function = Function()
+
+    # Received 3 times, which is a count of errors and not of waits.
+    function.record(sqs_record("m0", to_json(CLOSE), {WAITS: "7"}, receives=3))
+
+    assert function.events.messages == [
+        OutgoingMessage(to_json(CLOSE), wait_seconds(7), {WAITS: "8"})
+    ]
+
+
+def test_a_count_of_waits_that_is_not_a_number_fails_its_message_only() -> None:
+    function = Function()
+    unreadable = sqs_record("m0", to_json(CLOSE), {WAITS: "many"})
+
+    assert function.record(unreadable, sqs_record("m1", to_json(CAPTURES[0]))) == failed("m0")
+
+    assert function.facts.counts("w1") == (1, 0)
+
+
+def test_a_close_with_its_facts_sends_its_parts() -> None:
+    function = Function(stored(CAPTURES))
+
+    assert function.record(sqs_record("m0", to_json(CLOSE))) == failed()
+
+    assert function.parts.messages == [OutgoingMessage(part_to_json(PART))]
+    assert function.events.messages == function.dead_letters.messages == []
+
+
+def test_an_event_that_can_never_work_is_a_dead_letter_and_acknowledged() -> None:
+    function = Function()
+
+    assert function.record(sqs_record("m0", "not json")) == failed()
+
+    assert [message.body for message in function.dead_letters.messages] == ["not json"]
+
+
+def test_four_events_are_recorded_at_the_same_time() -> None:
+    class Meeting(InMemoryFactStore):
+        """Every fact waits until four are being added."""
+
+        barrier = Barrier(4)
+
+        def add(self, fact: Fact) -> AddResult:
+            self.barrier.wait(timeout=5)
+            return super().add(fact)
+
+    function = Function(Meeting())
+
+    assert function.record(*records(map(to_json, CAPTURES[:8]))) == failed()
+    assert function.facts.counts("w1") == (8, 0)
+
+
+# Files
+
+
+def test_every_file_that_a_message_names_is_split() -> None:
+    function = Function()
+    function.files.put("inbox/a b.jsonl", b"{a}\n{b}\n")
+    function.files.put("inbox/c.jsonl", b"{c}\n{\x00}\n")
+
+    assert function.split(notification("inbox/a b.jsonl", "inbox/c.jsonl")) == failed()
+
+    assert [message.body for message in function.events.messages] == ["{a}", "{b}", "{c}"]
+    [letter] = function.dead_letters.messages
+    assert (letter.attributes["file"], letter.attributes["line"]) == ("inbox/c.jsonl", "2")
+
+
+def test_a_file_that_fails_after_another_brings_the_message_back() -> None:
+    function = Function()
+    function.files.put("inbox/a.jsonl", b"{a}\n")
+    body = notification("inbox/a.jsonl", "inbox/b.jsonl")
+
+    assert function.split(body) == failed("m0")
+    function.files.put("inbox/b.jsonl", b"{b}\n")
+    assert function.split(body) == failed()
+
+    assert [message.body for message in function.events.messages] == ["{a}", "{a}", "{b}"]
+
+
+def test_the_test_message_of_s3_is_acknowledged() -> None:
+    function = Function()
+
+    assert function.split(S3_TEST_MESSAGE) == failed()
+
+    assert function.events.messages == function.dead_letters.messages == []
+
+
+def test_a_message_that_is_not_a_notification_is_reported() -> None:
+    assert Function().split("{}") == failed("m0")
+
+
+# Parts
+
+
+def test_a_part_is_posted_and_acknowledged() -> None:
+    function = Function(stored(CAPTURES))
+    function.facts.mark_closed(CLOSE)
+
+    assert function.post(part_to_json(PART)) == failed()
+
+    assert len(function.ledger.entries()) == len(CAPTURES)
+    assert function.facts.posted_parts("w1") == {PART}
+
+
+def test_a_part_that_cannot_be_posted_yet_is_reported() -> None:
+    function = Function(stored(CAPTURES))
+
+    # The window is not closed.
+    assert function.post(part_to_json(PART), "not json") == failed("m0")
+
+    assert [message.body for message in function.dead_letters.messages] == ["not json"]
+
+
+def test_a_part_whose_ledger_fails_is_reported() -> None:
+    class Failing(InMemoryLedger):
+        def post(self, entry: Entry) -> PostResult:
+            raise ConnectionError("no answer from the table")
+
+    function = Function(stored(CAPTURES))
+    function.facts.mark_closed(CLOSE)
+    function.ledger = Failing()
+
+    assert function.post(part_to_json(PART)) == failed("m0")
+
+    assert function.facts.posted_parts("w1") == set()
+
+
+# The log
+
+
+def counts(caplog: pytest.LogCaptureFixture) -> dict[str, int]:
+    """What the one line at INFO says."""
+    [line] = [record.getMessage() for record in caplog.records if record.levelname == "INFO"]
+    assert "\n" not in line
+    found: dict[str, int] = json.loads(line)
+    return found
+
+
+def test_a_call_logs_one_line_that_counts_the_outcomes(caplog: pytest.LogCaptureFixture) -> None:
+    # As in Lambda, where only the logger itself can let a line below WARNING through.
+    assert logging.getLogger().level == logging.WARNING
+    function = Function(Unreachable("c1"))
+
+    function.record(*records([*map(to_json, CAPTURES[:4]), "not json", to_json(CLOSE)]))
+
+    assert counts(caplog) == {"done": 3, "waiting": 1, "dead_lettered": 1, "failed": 1}
+
+
+def test_a_call_that_splits_files_logs_how_many_lines(caplog: pytest.LogCaptureFixture) -> None:
+    function = Function()
+    function.files.put("inbox/a.jsonl", b"{a}\n{b}\n{\x00}\n")
+
+    function.split(notification("inbox/a.jsonl"), notification("inbox/missing.jsonl"))
+
+    assert counts(caplog) == {"files": 1, "sent": 2, "refused": 1, "failed": 1}
+
+
+def test_a_call_that_posts_a_part_logs_its_outcome(caplog: pytest.LogCaptureFixture) -> None:
+    Function().post("not json")
+
+    assert counts(caplog) == {"done": 0, "waiting": 0, "dead_lettered": 1, "failed": 0}
+
+
+def test_a_log_line_does_not_hold_the_body(caplog: pytest.LogCaptureFixture) -> None:
+    function = Function(Unreachable("c3"))
+
+    function.record(*records(map(to_json, CAPTURES)))
+    function.split('{"account": "4000-1234"}')
+
+    # The message ID and the traceback are there to find out what happened.
+    assert "message m3 failed" in caplog.text
+    assert "Traceback" in caplog.text
+    assert "ConnectionError: no answer from the table" in caplog.text
+    assert "message m0 failed" in caplog.text
+    assert not [c for c in CAPTURES if c.payment_ref in caplog.text]
+    assert "4000-1234" not in caplog.text
