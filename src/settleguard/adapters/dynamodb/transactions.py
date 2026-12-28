@@ -1,0 +1,67 @@
+"""Conditional transactions that are retried while they compete with others."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from botocore.exceptions import ClientError
+
+if TYPE_CHECKING:
+    from mypy_boto3_dynamodb import DynamoDBClient
+    from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
+
+MAX_ATTEMPTS = 8
+FIRST_DELAY_SECONDS = 0.02
+
+type Item = Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """The action whose condition stopped a transaction."""
+
+    action: int
+    # The item already there, if the action asked for it with ReturnValuesOnConditionCheckFailure.
+    stored: Item
+
+
+def transact(
+    client: DynamoDBClient,
+    actions: Sequence[TransactWriteItemTypeDef],
+    sleep: Callable[[float], None],
+) -> Refusal | None:
+    """Write everything and return None, or write nothing and return what refused it.
+
+    The first action is the one that tells a repeated write from a new one. A failed condition
+    further on is reported only when the first action is known to be fine.
+    """
+    attempt = 1
+    while True:
+        try:
+            client.transact_write_items(TransactItems=actions)
+            return None
+        except ClientError as error:
+            reasons: list[Any] = error.response.get("CancellationReasons", [])
+            codes = [reason["Code"] for reason in reasons]
+            if codes and codes[0] == "ConditionalCheckFailed":
+                return Refusal(0, reasons[0]["Item"])
+            # Checked before the other conditions, because a conflict can hide a repeated write.
+            if not _is_contention(error, codes):
+                if "ConditionalCheckFailed" in codes and codes[0] == "None":
+                    action = codes.index("ConditionalCheckFailed")
+                    return Refusal(action, reasons[action].get("Item", {}))
+                raise
+            if attempt == MAX_ATTEMPTS:
+                raise
+        # The jitter keeps competing writers from meeting again.
+        sleep(FIRST_DELAY_SECONDS * 2 ** (attempt - 1) * random.uniform(1, 2))
+        attempt += 1
+
+
+def _is_contention(error: ClientError, codes: list[str]) -> bool:
+    if error.response["Error"]["Code"] == "TransactionInProgressException":
+        return True
+    return "TransactionConflict" in codes

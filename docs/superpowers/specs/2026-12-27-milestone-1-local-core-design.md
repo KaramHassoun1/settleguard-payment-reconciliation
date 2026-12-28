@@ -47,6 +47,13 @@ generator -> queue -> worker -> record fact
 
 Every event has a permanent `event_id`. The same ID with the same content is a redelivery and changes nothing. The same ID with different content is an error.
 
+Events have size limits, so that every accepted event can be stored in DynamoDB. A message that breaks one is dead-lettered and never blocks the queue:
+
+- Amounts: at most 10^15 minor units in magnitude.
+- `event_id` and `window_id`: at most 128 bytes of UTF-8.
+- A row's payment reference: at most 256 bytes of UTF-8.
+- All text must be valid UTF-8.
+
 Payment references look like `PAY-0000000042-NN`, where `NN` is a mod-97 check. That lets the matcher tell a garbled reference from an unknown payment without guessing. **(call)**
 
 ### Window completion
@@ -54,6 +61,8 @@ Payment references look like `PAY-0000000042-NN`, where `NN` is a mod-97 check. 
 - A close event that arrives early goes back on the queue until the recorded counts reach the expected counts.
 - More facts than expected stops the window with an error. Nothing is posted.
 - A new fact for an already closed window is rejected to the dead-letter list, never silently dropped. It is not stored, so it cannot stop a half-posted window from finishing after a crash.
+- Closing is atomic. Adding a fact and closing the window are conditional transactions on the same gate items, so once a window closes its set of facts is frozen.
+- Completion relies on counts. If the declared counts are too low, whichever fact arrives after the count is reached is the one rejected. It goes to the dead-letter list, so the bad declaration is visible.
 - Each window is self-contained. A payment captured in one window and settled in another appears as an exception in both. Carrying these over belongs to milestone 3. **(call)**
 
 ### Matching
@@ -94,7 +103,7 @@ A SQLite file with at-least-once delivery, retries and a dead-letter list. It mu
 
 ### Code architecture
 
-Clean architecture, requested by the project owner on 2026-12-27. Dependencies point inwards only, and an automated import check fails the build when they do not.
+Clean architecture, requested by the project owner on 2026-12-27. Dependencies point inwards only, and an automated import check fails the checks when they do not.
 
 | Layer | Holds | May depend on |
 |---|---|---|

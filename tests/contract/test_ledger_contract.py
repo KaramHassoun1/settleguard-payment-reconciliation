@@ -1,0 +1,105 @@
+"""What every implementation of the Ledger port must do."""
+
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+
+from settleguard.application.ports import Ledger, PostResult
+from settleguard.domain.errors import PostingConflict
+from settleguard.domain.journal import Entry, Line
+from settleguard.domain.matching import ReasonCode, ReconException
+from tests.fakes import digest_of
+
+
+def with_other_amounts(entry: Entry) -> Entry:
+    lines = tuple(replace(line, amount_minor=line.amount_minor * 2) for line in entry.lines)
+    return replace(entry, lines=lines)
+
+
+def with_other_evidence(entry: Entry) -> Entry:
+    return replace(entry, evidence_ids=("other",))
+
+
+def test_entries_are_read_back_as_posted(ledger: Ledger, cap: Entry, stl: Entry) -> None:
+    ledger.post(cap)
+    ledger.post(stl)
+    assert sorted(ledger.entries(), key=lambda e: e.entry_id) == [cap, stl]
+
+
+def test_second_post_is_a_no_op(ledger: Ledger, cap: Entry, stl: Entry) -> None:
+    assert ledger.post(cap) is PostResult.POSTED
+    assert ledger.post(stl) is PostResult.POSTED
+    before = digest_of(ledger)
+    assert ledger.post(stl) is PostResult.ALREADY_POSTED
+    assert ledger.post(cap) is PostResult.ALREADY_POSTED
+    assert digest_of(ledger) == before and len(ledger.entries()) == 2
+
+
+def test_eight_racing_posts_write_once(ledger: Ledger, cap: Entry) -> None:
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(ledger.post, [cap] * 8))
+    assert results.count(PostResult.POSTED) == 1
+    assert results.count(PostResult.ALREADY_POSTED) == 7
+    assert len(ledger.entries()) == 1
+
+
+@pytest.mark.parametrize("change", [with_other_amounts, with_other_evidence])
+@pytest.mark.parametrize("settled", [False, True])
+def test_same_id_with_other_content_is_a_conflict(
+    ledger: Ledger, cap: Entry, stl: Entry, change: Callable[[Entry], Entry], settled: bool
+) -> None:
+    ledger.post(cap)
+    if settled:
+        ledger.post(stl)
+    before = digest_of(ledger)
+    with pytest.raises(PostingConflict):
+        ledger.post(change(stl if settled else cap))
+    assert digest_of(ledger) == before
+
+
+def test_settlement_without_a_capture_writes_nothing(ledger: Ledger, stl: Entry) -> None:
+    with pytest.raises(PostingConflict):
+        ledger.post(stl)
+    assert ledger.entries() == []
+    assert ledger.payment_statuses() == {}
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_a_payment_changes_state_once_whatever_the_entry_id(
+    ledger: Ledger, cap: Entry, stl: Entry, settled: bool
+) -> None:
+    ledger.post(cap)
+    if settled:
+        ledger.post(stl)
+    before = digest_of(ledger)
+    with pytest.raises(PostingConflict):
+        ledger.post(replace(stl if settled else cap, entry_id="another"))
+    assert digest_of(ledger) == before
+
+
+def test_payment_status_follows_the_entries(ledger: Ledger, cap: Entry, stl: Entry) -> None:
+    assert ledger.payment_statuses() == {}
+    ledger.post(cap)
+    assert ledger.payment_statuses() == {cap.payment_ref: "CAPTURED"}
+    ledger.post(stl)
+    assert ledger.payment_statuses() == {cap.payment_ref: "SETTLED"}
+
+
+def test_exceptions_are_stored_once(ledger: Ledger) -> None:
+    fee = ReconException("w1", ReasonCode.FEE_MISMATCH, ("c1", "r1"))
+    missing = ReconException("w1", ReasonCode.MISSING_IN_SETTLEMENT, ("c2",))
+    for exception in (fee, missing, fee):
+        ledger.put_exception(exception)
+    assert sorted(ledger.exceptions(), key=lambda e: e.reason) == [fee, missing]
+
+
+def test_amounts_stay_exact(ledger: Ledger, cap: Entry) -> None:
+    big = 2**63 + 1  # beyond what a float can hold
+    lines = (
+        Line("provider_receivable", "D", big, "JPY"),
+        Line("merchant_payable", "C", big, "JPY"),
+    )
+    ledger.post(replace(cap, lines=lines))
+    assert [line.amount_minor for line in ledger.entries()[0].lines] == [big, big]
