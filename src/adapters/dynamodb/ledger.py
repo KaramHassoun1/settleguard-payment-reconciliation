@@ -6,11 +6,11 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
-from settleguard.adapters.dynamodb.transactions import Item, transact
-from settleguard.application.ports import PostResult
-from settleguard.domain.errors import PostingConflict
-from settleguard.domain.journal import STATUS_CHANGES, Entry, Line
-from settleguard.domain.matching import ReasonCode, ReconException
+from adapters.dynamodb.transactions import Item, transact
+from application.ports import PostResult
+from domain.errors import PostingConflict
+from domain.journal import STATUS_CHANGES, Entry, Line
+from domain.matching import ReasonCode, ReconException
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient

@@ -17,13 +17,13 @@ from collections.abc import Callable, Iterable
 from contextlib import closing
 from pathlib import Path
 
-from settleguard.adapters.dynamodb.client import make_client
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.sqlite.queue import SqliteQueue
-from settleguard.application.parts import Part
-from settleguard.application.ports import OutgoingMessage
-from settleguard.entrypoints.lambdas import BatchResponse, SqsEvent, handle_events, handle_parts
+from adapters.dynamodb.client import make_client
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.sqlite.queue import SqliteQueue
+from application.parts import Part
+from application.ports import OutgoingMessage
+from entrypoints.lambdas import BatchResponse, SqsEvent, handle_events, handle_parts
 from tests.simulated_aws import sqs_record
 
 EVENTS = "events.db"

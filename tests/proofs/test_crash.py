@@ -12,12 +12,12 @@ from typing import Literal, NamedTuple
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.sqlite.queue import SqliteQueue
-from settleguard.application.codec import to_json
-from settleguard.application.worker import DrainReport, drain
-from settleguard.synthetic.generator import generate
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.sqlite.queue import SqliteQueue
+from application.codec import to_json
+from application.worker import DrainReport, drain
+from synthetic.generator import generate
 from tests.conftest import temporary_table
 from tests.fakes import digest_of
 from tests.proofs.killing import (

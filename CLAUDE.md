@@ -18,11 +18,11 @@ ignores.
 
 | Path | Holds | May depend on |
 |---|---|---|
-| `src/settleguard/domain` | Events, matcher, journal rules, errors | Standard library |
-| `src/settleguard/application` | Use cases, ports, event codec | `domain` |
-| `src/settleguard/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
-| `src/settleguard/synthetic` | Data generator | `domain` |
-| `src/settleguard/entrypoints` | Commands and Lambda handlers | all of the above |
+| `src/domain` | Events, matcher, journal rules, errors | Standard library |
+| `src/application` | Use cases, ports, event codec | `domain` |
+| `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
+| `src/synthetic` | Data generator | `domain` |
+| `src/entrypoints` | Commands and Lambda handlers | all of the above |
 | `infra/cdk` | The AWS stacks. Deployment only | `entrypoints.lambdas`, for the handler names |
 | `infra/local` | DynamoDB Local | |
 
@@ -30,8 +30,9 @@ Dependencies point inwards only. `adapters` and `synthetic` do not import each o
 `application` never import `boto3`, `botocore` or `sqlite3`, and do no I/O. Only `entrypoints` and
 tests choose concrete adapters.
 
-`lint-imports` enforces the import rules (not the I/O rule). A new package under `settleguard` must
-be added to the layers contract in `pyproject.toml`, or the check fails.
+`lint-imports` enforces the import rules (not the I/O rule). A new package in `src` must be added to
+`pyproject.toml` in four places: the build, the coverage source, the root packages and the layers
+contract. `tests/unit/test_packages.py` fails until it is.
 
 ## Checks
 

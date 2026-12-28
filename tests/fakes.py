@@ -5,8 +5,8 @@ from collections.abc import Iterable
 from dataclasses import replace
 from threading import Lock
 
-from settleguard.application.parts import Part
-from settleguard.application.ports import (
+from application.parts import Part
+from application.ports import (
     AddResult,
     Fact,
     Ledger,
@@ -14,13 +14,13 @@ from settleguard.application.ports import (
     OutgoingMessage,
     PostResult,
 )
-from settleguard.application.windows import record_fact
-from settleguard.domain.digest import ledger_digest
-from settleguard.domain.errors import FactConflict, PostingConflict
-from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from settleguard.domain.journal import STATUS_CHANGES, Entry
-from settleguard.domain.matching import ReconException
-from settleguard.synthetic.generator import Dataset
+from application.windows import record_fact
+from domain.digest import ledger_digest
+from domain.errors import FactConflict, PostingConflict
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.journal import STATUS_CHANGES, Entry
+from domain.matching import ReconException
+from synthetic.generator import Dataset
 
 
 class InMemoryLedger:

@@ -9,18 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from settleguard.adapters.sqlite.queue import SqliteQueue
-from settleguard.application.codec import to_json
-from settleguard.application.ports import PostResult
-from settleguard.application.windows import close_window
-from settleguard.application.worker import (
+from adapters.sqlite.queue import SqliteQueue
+from application.codec import to_json
+from application.ports import PostResult
+from application.windows import close_window
+from application.worker import (
     PERMANENT_ERRORS,
     DrainReport,
     dead_letter_reason,
     drain,
     handle_message,
 )
-from settleguard.domain.events import (
+from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     Event,
@@ -28,9 +28,9 @@ from settleguard.domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from settleguard.domain.journal import Entry
-from settleguard.domain.refs import make_ref
-from settleguard.synthetic.generator import generate
+from domain.journal import Entry
+from domain.refs import make_ref
+from synthetic.generator import generate
 from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of
 
 FIRST = generate(1, 20, window_id="w1")

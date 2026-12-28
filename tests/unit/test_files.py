@@ -2,9 +2,9 @@ from collections.abc import Iterable, Iterator
 
 import pytest
 
-from settleguard.application.files import SplitReport, split_file
-from settleguard.application.messages import can_carry
-from settleguard.application.ports import OutgoingMessage
+from application.files import SplitReport, split_file
+from application.messages import can_carry
+from application.ports import OutgoingMessage
 from tests.fakes import RecordingSender
 
 

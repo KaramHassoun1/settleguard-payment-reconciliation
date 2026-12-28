@@ -11,11 +11,11 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from settleguard.adapters.dynamodb.client import make_client
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.sqlite.queue import SqliteQueue
-from settleguard.application.worker import drain
+from adapters.dynamodb.client import make_client
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.sqlite.queue import SqliteQueue
+from application.worker import drain
 
 
 def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:

@@ -109,4 +109,4 @@ jobs:
       - name: Import the built wheel in a clean environment
         run: |
           uv run --isolated --no-project --with dist/*.whl \
-            python -c "from settleguard.entrypoints import aws_check, bench, lambdas"
+            python -c "from entrypoints import aws_check, bench, lambdas"

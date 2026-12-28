@@ -2,10 +2,10 @@ import json
 
 import pytest
 
-from settleguard.application.codec import from_json, part_from_json, part_to_json, to_json
-from settleguard.application.parts import Part
-from settleguard.domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
-from settleguard.domain.refs import make_ref
+from application.codec import from_json, part_from_json, part_to_json, to_json
+from application.parts import Part
+from domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.refs import make_ref
 
 EVENTS: list[Event] = [
     PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30),

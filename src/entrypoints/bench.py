@@ -1,6 +1,6 @@
 """Benchmark the local core and check what it wrote.
 
-    python -m settleguard.entrypoints.bench [--rows N] [--post-rows N] [--seed N]
+    python -m entrypoints.bench [--rows N] [--post-rows N] [--seed N]
         [--facts-per-part N] [--json PATH]
 
 Matching runs on every row. Recording facts and closing the window run against DynamoDB Local on
@@ -31,17 +31,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
-from settleguard.adapters.dynamodb.client import create_table, make_client
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.codec import part_from_json
-from settleguard.application.parts import require_facts_per_part
-from settleguard.application.ports import FactStore, OutgoingMessage
-from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
-from settleguard.domain.events import WindowClosed
-from settleguard.domain.matching import ReconException, match
-from settleguard.entrypoints.reports import balances_to_zero, verdict
-from settleguard.synthetic.generator import MIN_ROWS, generate
+from adapters.dynamodb.client import create_table, make_client
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from application.codec import part_from_json
+from application.parts import require_facts_per_part
+from application.ports import FactStore, OutgoingMessage
+from application.windows import close_in_parts, close_window, post_part, record_fact
+from domain.events import WindowClosed
+from domain.matching import ReconException, match
+from entrypoints.reports import balances_to_zero, verdict
+from synthetic.generator import MIN_ROWS, generate
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient
@@ -424,7 +424,7 @@ def _render(report: BenchReport) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m settleguard.entrypoints.bench")
+    parser = argparse.ArgumentParser(prog="python -m entrypoints.bench")
     parser.add_argument("--rows", type=int, default=DEFAULT_ROWS, help="rows to match")
     parser.add_argument(
         "--post-rows", type=int, default=DEFAULT_POST_ROWS, help="rows to record and post"

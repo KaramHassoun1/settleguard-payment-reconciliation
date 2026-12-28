@@ -7,7 +7,7 @@ them are in the same part, so matching the parts gives the same result as matchi
 import hashlib
 from dataclasses import dataclass
 
-from settleguard.domain.events import MAX_ID_BYTES, WindowClosed
+from domain.events import MAX_ID_BYTES, WindowClosed
 
 # Every reference hashes to one of these, and a part is a range of them.
 BUCKETS = 65_536

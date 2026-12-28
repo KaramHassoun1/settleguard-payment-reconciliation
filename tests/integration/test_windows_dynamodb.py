@@ -13,16 +13,16 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from settleguard.adapters.dynamodb.client import make_client
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.codec import part_from_json, to_json
-from settleguard.application.parts import Part
-from settleguard.application.ports import AddResult, Fact, FactStore, Ledger
-from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
-from settleguard.application.worker import DrainReport, drain
-from settleguard.domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
-from settleguard.domain.events import (
+from adapters.dynamodb.client import make_client
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from application.codec import part_from_json, to_json
+from application.parts import Part
+from application.ports import AddResult, Fact, FactStore, Ledger
+from application.windows import close_in_parts, close_window, post_part, record_fact
+from application.worker import DrainReport, drain
+from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
+from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
@@ -31,10 +31,10 @@ from settleguard.domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from settleguard.domain.journal import capture_entry, settlement_entry
-from settleguard.domain.matching import Match, ReasonCode, ReconException
-from settleguard.domain.refs import make_ref
-from settleguard.synthetic.generator import Dataset, generate
+from domain.journal import capture_entry, settlement_entry
+from domain.matching import Match, ReasonCode, ReconException
+from domain.refs import make_ref
+from synthetic.generator import Dataset, generate
 from tests.fakes import (
     InMemoryFactStore,
     InMemoryLedger,

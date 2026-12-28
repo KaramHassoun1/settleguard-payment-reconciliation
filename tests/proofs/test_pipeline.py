@@ -12,18 +12,18 @@ from typing import NamedTuple
 
 import pytest
 
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.sqs.sender import SendFailed
-from settleguard.application.codec import to_json
-from settleguard.application.deliveries import REASON
-from settleguard.application.parts import split
-from settleguard.application.ports import FactStore, Ledger, OutgoingMessage, PostResult
-from settleguard.application.windows import close_window
-from settleguard.domain.events import Event, WindowClosed
-from settleguard.domain.journal import Entry
-from settleguard.domain.matching import ReconException
-from settleguard.synthetic.generator import Dataset, generate
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.sqs.sender import SendFailed
+from application.codec import to_json
+from application.deliveries import REASON
+from application.parts import split
+from application.ports import FactStore, Ledger, OutgoingMessage, PostResult
+from application.windows import close_window
+from domain.events import Event, WindowClosed
+from domain.journal import Entry
+from domain.matching import ReconException
+from synthetic.generator import Dataset, generate
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of, facts_of, is_empty, stored
 from tests.simulated_aws import MAX_RECEIVES, Clock, Pipeline, Refused, StandardQueue
 

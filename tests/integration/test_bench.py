@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from settleguard.adapters.dynamodb.client import create_table
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.parts import Part
-from settleguard.application.ports import FactStore, Ledger, MessageSender, PostResult
-from settleguard.application.windows import close_in_parts, close_window, post_part
-from settleguard.domain.events import WindowClosed
-from settleguard.domain.journal import Entry
-from settleguard.entrypoints import bench
+from adapters.dynamodb.client import create_table
+from adapters.dynamodb.ledger import DynamoLedger
+from application.parts import Part
+from application.ports import FactStore, Ledger, MessageSender, PostResult
+from application.windows import close_in_parts, close_window, post_part
+from domain.events import WindowClosed
+from domain.journal import Entry
+from entrypoints import bench
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef

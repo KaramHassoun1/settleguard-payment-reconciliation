@@ -15,17 +15,17 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from typing import TypedDict
 
-from settleguard.adapters import aws
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.s3.files import S3Files, created_names
-from settleguard.adapters.sqs.sender import SqsSender
-from settleguard.application.deliveries import WAITS, Outcome, deliver_event, deliver_part
-from settleguard.application.files import split_file
-from settleguard.application.parts import FACTS_PER_PART
-from settleguard.application.ports import FactStore, FileStore, Ledger, MessageSender
-from settleguard.application.windows import close_in_parts
-from settleguard.domain.events import WindowClosed
+from adapters import aws
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.s3.files import S3Files, created_names
+from adapters.sqs.sender import SqsSender
+from application.deliveries import WAITS, Outcome, deliver_event, deliver_part
+from application.files import split_file
+from application.parts import FACTS_PER_PART
+from application.ports import FactStore, FileStore, Ledger, MessageSender
+from application.windows import close_in_parts
+from domain.events import WindowClosed
 
 # The environment variables that name what the functions work on.
 INBOX_BUCKET = "INBOX_BUCKET"

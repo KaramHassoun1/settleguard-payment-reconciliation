@@ -9,13 +9,13 @@ from botocore.exceptions import ClientError, ReadTimeoutError
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from settleguard.adapters.dynamodb.client import make_client
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.ports import PostResult
-from settleguard.domain.errors import PostingConflict
-from settleguard.domain.journal import Entry
-from settleguard.domain.matching import ReasonCode, ReconException
-from settleguard.domain.refs import make_ref
+from adapters.dynamodb.client import make_client
+from adapters.dynamodb.ledger import DynamoLedger
+from application.ports import PostResult
+from domain.errors import PostingConflict
+from domain.journal import Entry
+from domain.matching import ReasonCode, ReconException
+from domain.refs import make_ref
 from tests.fakes import digest_of
 from tests.faults import FaultyClient, cancelled, client_error
 

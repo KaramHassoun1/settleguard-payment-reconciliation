@@ -11,11 +11,11 @@ from typing import TYPE_CHECKING
 from botocore.exceptions import ClientError, HTTPClientError
 from botocore.exceptions import ConnectionError as NoConnection
 
-from settleguard.adapters import aws
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.s3.files import S3Files
-from settleguard.application.ports import FactStore, Ledger
+from adapters import aws
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.s3.files import S3Files
+from application.ports import FactStore, Ledger
 
 if TYPE_CHECKING:
     from mypy_boto3_cloudformation import CloudFormationClient

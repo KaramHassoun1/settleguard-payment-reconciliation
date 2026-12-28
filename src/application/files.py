@@ -3,8 +3,8 @@
 from dataclasses import dataclass
 from itertools import batched
 
-from settleguard.application.messages import MAX_BODY_BYTES, can_carry, dead_letter
-from settleguard.application.ports import FileStore, MessageSender, OutgoingMessage
+from application.messages import MAX_BODY_BYTES, can_carry, dead_letter
+from application.ports import FileStore, MessageSender, OutgoingMessage
 
 _LINES_PER_GROUP = 1_000
 _BYTE_ORDER_MARK = b"\xef\xbb\xbf"

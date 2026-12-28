@@ -6,15 +6,15 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from settleguard.application.parts import BUCKETS, Part, bucket_of, split
-from settleguard.domain.events import (
+from application.parts import BUCKETS, Part, bucket_of, split
+from domain.events import (
     MAX_ID_BYTES,
     Event,
     PaymentCaptured,
     SettlementRow,
     WindowClosed,
 )
-from settleguard.domain.matching import match
+from domain.matching import match
 from tests.strategies import deliveries
 
 

@@ -14,6 +14,11 @@ dependencies = [
 requires = ["uv_build>=0.13,<0.15"]
 build-backend = "uv_build"
 
+# The packages lie directly in src. A new one has to be listed here, in the coverage source, and in
+# the import rules below. tests/unit/test_packages.py fails until it is.
+[tool.uv.build-backend]
+module-name = ["adapters", "application", "domain", "entrypoints", "synthetic"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "infra/cdk"]
@@ -21,7 +26,7 @@ addopts = ["--strict-markers", "--strict-config"]
 markers = ["db: needs DynamoDB Local"]
 
 [tool.coverage.run]
-source = ["settleguard"]
+source = ["adapters", "application", "domain", "entrypoints", "synthetic"]
 branch = true
 
 [tool.coverage.report]
@@ -57,7 +62,7 @@ ignore = [
 # Tests assert, shuffle with seeded randomness, and start their own worker processes.
 "tests/**" = ["S101", "S311", "S603"]
 # The generator must be repeatable, so it uses seeded randomness.
-"src/settleguard/synthetic/**" = ["S311"]
+"src/synthetic/**" = ["S311"]
 
 [tool.mypy]
 strict = true
@@ -67,29 +72,26 @@ mypy_path = "infra/cdk"
 exclude = ['/cdk\.out/']
 
 [tool.importlinter]
-root_packages = ["settleguard"]
+root_packages = ["adapters", "application", "domain", "entrypoints", "synthetic"]
 include_external_packages = true
 
-# Layers, outermost first. `exhaustive` fails the check until a new package is listed here.
-# `|` keeps siblings from importing each other.
+# Layers, outermost first. `|` keeps siblings from importing each other.
 [[tool.importlinter.contracts]]
 name = "Dependencies point inwards"
 type = "layers"
-containers = ["settleguard"]
 layers = ["entrypoints", "adapters | synthetic", "application", "domain"]
-exhaustive = true
 
 [[tool.importlinter.contracts]]
 name = "Domain and application stay free of external systems"
 type = "forbidden"
-source_modules = ["settleguard.domain", "settleguard.application"]
+source_modules = ["domain", "application"]
 forbidden_modules = ["boto3", "botocore", "sqlite3"]
 
 [[tool.importlinter.contracts]]
 name = "The generator depends on the domain only"
 type = "forbidden"
-source_modules = ["settleguard.synthetic"]
-forbidden_modules = ["settleguard.application"]
+source_modules = ["synthetic"]
+forbidden_modules = ["application"]
 
 [dependency-groups]
 dev = [

@@ -50,7 +50,7 @@ The command exits with status 1 if any check fails. `--json` also writes the res
 ## Sign-off run: 200,000 rows recorded, and posted in parts
 
 ```sh
-uv run python -m settleguard.entrypoints.bench --post-rows 200000 --facts-per-part 10000
+uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000
 ```
 
 Seed 1. Run on 2026-12-28.

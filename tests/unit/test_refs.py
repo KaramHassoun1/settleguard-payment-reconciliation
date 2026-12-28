@@ -2,7 +2,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from settleguard.domain.refs import is_valid_ref, make_ref
+from domain.refs import is_valid_ref, make_ref
 
 
 def test_ref_round_trip() -> None:

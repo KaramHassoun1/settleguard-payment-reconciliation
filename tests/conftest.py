@@ -9,14 +9,14 @@ from botocore.exceptions import BotoCoreError
 from moto import mock_aws
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from settleguard.adapters.dynamodb.client import create_table, make_client
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.ports import FactStore, Ledger
-from settleguard.domain.events import PaymentCaptured, SettlementRow
-from settleguard.domain.journal import Entry, capture_entry, settlement_entry
-from settleguard.domain.matching import Match
-from settleguard.domain.refs import make_ref
+from adapters.dynamodb.client import create_table, make_client
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from application.ports import FactStore, Ledger
+from domain.events import PaymentCaptured, SettlementRow
+from domain.journal import Entry, capture_entry, settlement_entry
+from domain.matching import Match
+from domain.refs import make_ref
 from tests.fakes import InMemoryFactStore, InMemoryLedger
 
 

@@ -8,9 +8,9 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
 
-from settleguard.application.codec import part_to_json
-from settleguard.application.parts import FACTS_PER_PART, Part, split
-from settleguard.application.ports import (
+from application.codec import part_to_json
+from application.parts import FACTS_PER_PART, Part, split
+from application.ports import (
     AddResult,
     Fact,
     FactStore,
@@ -18,10 +18,10 @@ from settleguard.application.ports import (
     MessageSender,
     OutgoingMessage,
 )
-from settleguard.domain.errors import FactConflict, LateFact, WindowOverflow
-from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from settleguard.domain.journal import capture_entry, settlement_entry
-from settleguard.domain.matching import match as match_window
+from domain.errors import FactConflict, LateFact, WindowOverflow
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.journal import capture_entry, settlement_entry
+from domain.matching import match as match_window
 
 # Bounds the work that is queued for the threads, and so what is left to cancel after a failure.
 _BATCH_SIZE = 1000

@@ -11,15 +11,15 @@ import pytest
 from hypothesis import given, settings
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.sqlite.queue import SqliteQueue
-from settleguard.application.codec import to_json
-from settleguard.application.ports import FactStore, Ledger, MessageQueue
-from settleguard.application.worker import DrainReport, drain
-from settleguard.domain.events import Event
-from settleguard.domain.matching import ReconException
-from settleguard.synthetic.generator import Dataset, generate
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.sqlite.queue import SqliteQueue
+from application.codec import to_json
+from application.ports import FactStore, Ledger, MessageQueue
+from application.worker import DrainReport, drain
+from domain.events import Event
+from domain.matching import ReconException
+from synthetic.generator import Dataset, generate
 from tests.conftest import temporary_table
 from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of, facts_of
 from tests.strategies import deliveries

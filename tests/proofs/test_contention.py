@@ -16,14 +16,14 @@ import pytest
 from botocore.exceptions import ClientError
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.parts import split
-from settleguard.application.ports import FactStore, Ledger, PostResult
-from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
-from settleguard.domain.errors import PostingConflict
-from settleguard.domain.journal import Entry
-from settleguard.synthetic.generator import Dataset, generate
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from application.parts import split
+from application.ports import FactStore, Ledger, PostResult
+from application.windows import close_in_parts, close_window, post_part, record_fact
+from domain.errors import PostingConflict
+from domain.journal import Entry
+from synthetic.generator import Dataset, generate
 from tests.contention import ContendedClient
 from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, digest_of, facts_of
 

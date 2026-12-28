@@ -36,7 +36,7 @@ tests of the AWS stack use the CDK, which runs on Node. Run from the repository 
 uv sync
 docker compose -f infra/local/compose.yaml up -d   # DynamoDB Local on 127.0.0.1:18000
 uv run pytest -n 4
-uv run python -m settleguard.entrypoints.bench     # about 80 seconds on an M3 Max
+uv run python -m entrypoints.bench                 # about 80 seconds on an M3 Max
 ```
 
 The credentials in these commands are dummies and the endpoint is local. Without Docker,
@@ -55,7 +55,7 @@ To deploy the stack on AWS, follow [docs/aws.md](docs/aws.md). It costs money.
 | So does a Lambda handler that is killed and gets its message again | `uv run pytest tests/proofs/test_crash_in_parts.py` |
 | Many writers that get in each other's way give the same ledger | `uv run pytest tests/proofs/test_contention.py` |
 | The template of the AWS stack keeps the rules on cost, safety and teardown | `uv run pytest tests/infra` |
-| 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m settleguard.entrypoints.bench --post-rows 200000 --facts-per-part 10000` |
+| 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000` |
 
 "Same ledger" means an equal hash over every journal entry, payment status and exception.
 
@@ -167,11 +167,11 @@ operation see [docs/aws.md](docs/aws.md).
 
 | Path | Holds | May depend on |
 |---|---|---|
-| `src/settleguard/domain` | Events, matcher, journal rules, errors | Standard library |
-| `src/settleguard/application` | Use cases, ports, event encoding | `domain` |
-| `src/settleguard/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
-| `src/settleguard/synthetic` | Seeded data generator with an answer key | `domain` |
-| `src/settleguard/entrypoints` | The Lambda handlers, the benchmark and the check of a deployed stack | All of the above |
+| `src/domain` | Events, matcher, journal rules, errors | Standard library |
+| `src/application` | Use cases, ports, event encoding | `domain` |
+| `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
+| `src/synthetic` | Seeded data generator with an answer key | `domain` |
+| `src/entrypoints` | The Lambda handlers, the benchmark and the check of a deployed stack | All of the above |
 | `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints`, for the names of the handlers |
 | `infra/local` | Docker Compose file for DynamoDB Local | |
 
@@ -237,7 +237,7 @@ the first version, which posted a window in one go, are in
 - **Time limits, memory and permissions.** No test runs a handler inside Lambda. The tests check
   what the role of each function allows, but nothing enforces it.
 
-`python -m settleguard.entrypoints.aws_check` sends a window through a deployed stack, compares the
+`python -m entrypoints.aws_check` sends a window through a deployed stack, compares the
 ledger with the expected one, and reports the time, conflicts, throttling and write units. It has
 not been used on AWS yet.
 

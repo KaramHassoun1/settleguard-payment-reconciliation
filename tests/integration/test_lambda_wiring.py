@@ -12,17 +12,17 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
-from settleguard.adapters import aws as clients
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.codec import to_json
-from settleguard.application.windows import close_window
-from settleguard.domain.events import Event
-from settleguard.synthetic.generator import generate
+from adapters import aws as clients
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from application.codec import to_json
+from application.windows import close_window
+from domain.events import Event
+from synthetic.generator import generate
 from tests.fakes import InMemoryLedger, digest_of, facts_of, stored
 from tests.simulated_aws import notification, sqs_record
 
-LAMBDAS = "settleguard.entrypoints.lambdas"
+LAMBDAS = "entrypoints.lambdas"
 BUCKET = "inbox-bucket"
 QUEUES = {
     "EVENTS_QUEUE_URL": "events",

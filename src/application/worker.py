@@ -7,11 +7,11 @@ consumer to use. `drain` is the loop around them for the local queue.
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from settleguard.application.codec import from_json
-from settleguard.application.ports import FactStore, Ledger, MessageQueue
-from settleguard.application.windows import close_window, record_fact
-from settleguard.domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
-from settleguard.domain.events import WindowClosed
+from application.codec import from_json
+from application.ports import FactStore, Ledger, MessageQueue
+from application.windows import close_window, record_fact
+from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
+from domain.events import WindowClosed
 
 
 class UnreadableMessage(Exception):

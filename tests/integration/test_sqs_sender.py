@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from mypy_boto3_sqs import SQSClient
 
-from settleguard.adapters.aws import (
+from adapters.aws import (
     cloudformation_client,
     cloudwatch_client,
     dynamodb_client,
@@ -14,9 +14,9 @@ from settleguard.adapters.aws import (
     tagging_client,
     upload_client,
 )
-from settleguard.adapters.dynamodb.client import make_client
-from settleguard.adapters.sqs.sender import SendFailed, SqsSender
-from settleguard.application.ports import OutgoingMessage
+from adapters.dynamodb.client import make_client
+from adapters.sqs.sender import SendFailed, SqsSender
+from application.ports import OutgoingMessage
 from tests.conftest import temporary_table
 
 pytestmark = pytest.mark.usefixtures("aws")

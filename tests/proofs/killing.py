@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from settleguard.domain.journal import Entry, trial_balance
+from domain.journal import Entry, trial_balance
 
 # The repository root, from which a worker can import the tests package.
 _ROOT = Path(__file__).parents[2]

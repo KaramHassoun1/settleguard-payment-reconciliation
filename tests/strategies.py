@@ -2,8 +2,8 @@
 
 from hypothesis import strategies as st
 
-from settleguard.domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
-from settleguard.domain.refs import make_ref
+from domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.refs import make_ref
 
 type _Payment = tuple[str, int, str, int]
 

@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from settleguard.domain.refs import is_valid_ref
+from domain.refs import is_valid_ref
 
 CURRENCIES = frozenset({"USD", "EUR", "JPY"})
 

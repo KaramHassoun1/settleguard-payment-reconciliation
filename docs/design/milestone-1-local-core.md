@@ -107,11 +107,11 @@ Clean architecture, requested by the project owner on 2026-12-27. Dependencies p
 
 | Layer | Holds | May depend on |
 |---|---|---|
-| `src/settleguard/domain` | Events, matcher, journal rules, errors | Standard library |
-| `src/settleguard/application` | Use cases, and ports for the ledger, fact store and queue | `domain` |
-| `src/settleguard/adapters` | DynamoDB and SQLite implementations of the ports | `application`, `domain` |
-| `src/settleguard/synthetic` | Data generator | `domain` |
-| `src/settleguard/entrypoints` | Commands now, Lambda handlers later | All of the above |
+| `src/domain` | Events, matcher, journal rules, errors | Standard library |
+| `src/application` | Use cases, and ports for the ledger, fact store and queue | `domain` |
+| `src/adapters` | DynamoDB and SQLite implementations of the ports | `application`, `domain` |
+| `src/synthetic` | Data generator | `domain` |
+| `src/entrypoints` | Commands now, Lambda handlers later | All of the above |
 
 `infra/` holds deployment only: `infra/local` now, `infra/cdk` in milestone 2. Business rules such as late events and window overflow live in `application`, not in the DynamoDB code. One contract test suite runs against every implementation of a port, including the in-memory ones used for fast tests. **(call)**
 

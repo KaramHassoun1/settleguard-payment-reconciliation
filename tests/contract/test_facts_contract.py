@@ -6,11 +6,11 @@ from dataclasses import replace
 
 import pytest
 
-from settleguard.application.parts import BUCKETS, Part, bucket_of
-from settleguard.application.ports import AddResult, Fact, FactStore
-from settleguard.domain.errors import FactConflict
-from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from settleguard.domain.refs import make_ref
+from application.parts import BUCKETS, Part, bucket_of
+from application.ports import AddResult, Fact, FactStore
+from domain.errors import FactConflict
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.refs import make_ref
 
 CAPTURE = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
 ROW = SettlementRow("r1", "w1", make_ref(1), 1000, 30, 970, "USD")
