@@ -42,7 +42,11 @@ _PASSING = {
     "RequestLimitExceeded",
     "RequestThrottled",
     "RequestTimeout",
+    "RequestTimeoutException",
+    "ThrottledException",
+    "Throttling",
     "ThrottlingException",
+    "TooManyRequestsException",
 }
 
 

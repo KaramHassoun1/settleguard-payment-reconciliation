@@ -35,6 +35,7 @@ from settleguard.domain.journal import Entry
 from settleguard.domain.matching import ReasonCode, ReconException
 from settleguard.domain.refs import is_valid_ref, make_ref
 from settleguard.entrypoints import aws_check, deployed_stack
+from settleguard.synthetic.generator import generate
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of
 from tests.simulated_aws import Pipeline
 
@@ -106,6 +107,8 @@ class ImitatedStack:
     ) -> None:
         self.table = table
         self.seconds = 0.0
+        # A check that is still not done by then is taken for one that does not end.
+        self.longest_seconds = 1000
         self.pipeline = Pipeline(facts, ledger, seed=1)
         # Whether the functions do their work, and what happens to a file on its way to them.
         self.works = True
@@ -206,7 +209,7 @@ class ImitatedStack:
 
     def sleep(self, seconds: float) -> None:
         self.seconds += seconds
-        if self.seconds > 1000:
+        if self.seconds > self.longest_seconds:
             raise RuntimeError("the check does not end")
         for object in self._s3.list_objects_v2(Bucket=INBOX).get("Contents", []):
             name = object["Key"]
@@ -387,12 +390,34 @@ def test_windows_made_at_almost_the_same_time_share_nothing() -> None:
         aws_check.new_window(40, 1, START + timedelta(milliseconds=number)) for number in range(2)
     )
 
-    assert first.close.window_id != second.close.window_id
-    refs = [{capture.payment_ref for capture in data.captures} for data in (first, second)]
+    assert first.data.close.window_id != second.data.close.window_id
+    refs = [{capture.payment_ref for capture in window.data.captures} for window in (first, second)]
     assert refs[0].isdisjoint(refs[1])
 
 
-def test_the_time_runs_from_the_first_upload_to_the_last_part(stack: ImitatedStack) -> None:
+def test_the_window_of_a_run_that_timed_out_can_be_made_again(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    said_before_the_upload: list[str] = []
+
+    def before_read(name: str) -> None:
+        if name == "PutObject":
+            said_before_the_upload.append(capsys.readouterr().err)
+
+    stack.before_read = before_read
+    stack.works = False
+
+    assert stack.check("--seed", "5", "--timeout-minutes", "2", measured=None) == 1
+
+    report = stack.report
+    again = generate(5, 40, report["window_id"], report["first_ref"])
+    assert set(again.events()) == set(stack.uploaded())
+    inputs = f"40 rows, seed 5, first reference {report['first_ref']}"
+    assert said_before_the_upload[0] == f"uploading window {report['window_id']}: {inputs}\n"
+    assert f"Window {report['window_id']}: {inputs}. " in capsys.readouterr().out
+
+
+def test_the_time_runs_from_the_start_of_the_run_to_the_last_part(stack: ImitatedStack) -> None:
     stack.works = False
     waited: list[float] = []
 
@@ -410,6 +435,41 @@ def test_the_time_runs_from_the_first_upload_to_the_last_part(stack: ImitatedSta
     assert stack.report["seconds_at_least"] == stack.report["seconds"] - 2
     # The metrics arrive late, so the check gives them three more minutes.
     assert stack.seconds == stack.report["seconds"] + 180
+
+
+def test_the_last_part_can_be_posted_while_the_check_still_looks(stack: ImitatedStack) -> None:
+    def before_read(name: str) -> None:
+        # A look asks for the parts and for three queues, so it takes 4 seconds.
+        if name in ("posted_parts", "GetQueueAttributes"):
+            stack.seconds += 1
+
+    looks: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        ImitatedStack.sleep(stack, seconds)
+        looks.append(stack.seconds)
+
+    stack.before_read = before_read
+    stack.sleep = sleep  # type: ignore[method-assign]
+
+    assert stack.check() == 0
+
+    # When the last look without the part began, and the one with it. The last sleep is another.
+    *_, without, with_it, _ = looks
+    assert stack.report["seconds_at_least"] == without
+    assert stack.report["seconds"] == with_it + 4
+
+
+def test_by_default_the_wait_ends_after_three_hours(
+    stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(aws_check, "POLL_SECONDS", 600)
+    stack.longest_seconds = 24 * 60 * 60
+    stack.works = False
+
+    assert stack.check(measured=None) == 1
+
+    assert stack.report["seconds"] == 3 * 60 * 60
 
 
 def unknown_payment(uploaded: Sequence[Event]) -> str:
@@ -570,7 +630,7 @@ def test_nothing_is_uploaded_beside_an_old_dead_letter(
 
 
 def out_of_order(
-    stack: ImitatedStack, error: Exception, start: float, end: float, read: str = ""
+    stack: ImitatedStack, error: BaseException, start: float, end: float, read: str = ""
 ) -> None:
     """Answer the check with an error for a time, whatever it reads or only for one read."""
 
@@ -738,7 +798,71 @@ def test_metrics_out_of_reach_until_the_timeout_leave_the_result_of_the_ledger(
 
     assert 300 <= stack.seconds < 310
     assert stack.report["passed"] is True
-    assert str(OUT_OF_REACH) in stack.report["writes"]["problem"]
+    problem = stack.report["writes"]["problem"]
+    assert str(OUT_OF_REACH) in problem
+    # How the window ended is known.
+    assert "so the writes of this run are not known:" in problem
+    assert stack.report["window_id"] not in problem
+
+
+@pytest.mark.parametrize(
+    ("wrong", "verdict"),
+    [
+        ("nothing", "ledger ok, trial balance ok, dead letters ok"),
+        ("ledger", "ledger FAILED, trial balance ok, dead letters ok"),
+        ("trial balance", "ledger ok, trial balance FAILED, dead letters ok"),
+        ("dead letters", "ledger ok, trial balance ok, dead letters FAILED"),
+    ],
+)
+def test_the_verdict_is_said_before_the_metrics_are_asked_for(
+    make_stack: MakeStack,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wrong: str,
+    verdict: str,
+) -> None:
+    ledger = InMemoryLedger()
+    stack = make_stack(ledger)
+    if wrong == "ledger":
+        monkeypatch.setattr(ledger, "exceptions", list)
+    elif wrong == "trial balance":
+        monkeypatch.setattr(aws_check, "balances_to_zero", lambda entries: False)
+
+    def sleep(seconds: float) -> None:
+        ImitatedStack.sleep(stack, seconds)
+        if seconds > 100 and wrong == "dead letters":
+            stack.set_aside("late")
+
+    stack.sleep = sleep  # type: ignore[method-assign]
+    # Somebody has no patience for the metrics.
+    out_of_order(stack, KeyboardInterrupt(), 200, 9999, "GetMetricData")
+    with pytest.raises(KeyboardInterrupt):
+        stack.check(measured=None)
+
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert printed.err.splitlines()[-1] == verdict
+
+
+@pytest.mark.parametrize(
+    ("code", "temporary"),
+    [
+        ("ProvisionedThroughputExceededException", True),
+        ("RequestLimitExceeded", True),
+        ("RequestThrottled", True),
+        ("RequestTimeout", True),
+        ("RequestTimeoutException", True),
+        ("ThrottledException", True),
+        ("Throttling", True),
+        ("ThrottlingException", True),
+        ("TooManyRequestsException", True),
+        ("AccessDenied", False),
+        ("ExpiredToken", False),
+        ("ValidationError", False),
+    ],
+)
+def test_only_an_answer_that_passes_with_time_is_temporary(code: str, temporary: bool) -> None:
+    assert deployed_stack.is_temporary(refusal(code)) is temporary
 
 
 @pytest.mark.parametrize("code", ["ExpiredTokenException", "AccessDeniedException"])

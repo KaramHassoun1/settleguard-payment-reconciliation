@@ -49,7 +49,9 @@ from settleguard.synthetic.generator import MIN_ROWS, Dataset, generate
 
 DEFAULT_ROWS = 1_000
 DEFAULT_STACK = "SettleGuard"
-DEFAULT_TIMEOUT_MINUTES = 60
+# A close event waits up to 15 minutes between two looks, and a part that failed for 30, so a large
+# window takes long even if all is well.
+DEFAULT_TIMEOUT_MINUTES = 180
 FILES = 4
 # One event in this many is uploaded a second time.
 REPEAT_ONE_IN = 20
@@ -76,6 +78,10 @@ class LedgerResult:
     exceptions: int
     trial_balance_ok: bool
 
+    @property
+    def digest_ok(self) -> bool:
+        return self.digest == self.expected_digest
+
 
 @dataclass(frozen=True)
 class Writes:
@@ -94,16 +100,19 @@ class Writes:
 
 @dataclass(frozen=True)
 class CheckReport:
+    # With the next three, all that it takes to generate the window again.
     window_id: str
     rows: int
     seed: int
+    first_ref: int
     # Repeats included. 0 if a dead-letter queue was not empty before the run.
     uploaded_events: int
     parts: int
     posted_parts: int
-    # From the first upload until the last part was seen as posted, or until the wait was given up.
+    # From the start of the check, shortly before the first upload, until the last part was seen as
+    # posted, or until the wait was given up.
     seconds: float
-    # The same until the look before that. The last part was posted between the two.
+    # The same until the look before that began. The last part was posted between the two.
     seconds_at_least: float
     # By the name of the queue.
     dead_letters: dict[str, int]
@@ -113,7 +122,7 @@ class CheckReport:
 
     @property
     def ledger_ok(self) -> bool:
-        return self.ledger is not None and self.ledger.digest == self.ledger.expected_digest
+        return self.ledger is not None and self.ledger.digest_ok
 
     @property
     def passed(self) -> bool:
@@ -166,46 +175,57 @@ class _Contents(NamedTuple):
     exceptions: Sequence[ReconException]
 
 
-def new_window(rows: int, seed: int, now: datetime) -> Dataset:
+class Window(NamedTuple):
+    """A generated window, and what it was generated from besides its size and its ID."""
+
+    data: Dataset
+    seed: int
+    first_ref: int
+
+
+def new_window(rows: int, seed: int, now: datetime) -> Window:
     """A window with an ID of its own, and payments that hardly any other run can have used."""
     # Out of ten billion references, of which a window uses fewer than 2 * rows.
     first_ref = secrets.randbelow(10**10 - 2 * rows)
-    return generate(seed, rows, f"check-{now:%Y%m%dT%H%M%S.%fZ}", first_ref)
+    data = generate(seed, rows, f"check-{now:%Y%m%dT%H%M%S.%fZ}", first_ref)
+    return Window(data, seed, first_ref)
 
 
 def check(
     deployment: Deployment,
-    data: Dataset,
-    seed: int,
+    window: Window,
     timeout: timedelta,
     now: Callable[[], datetime],
     sleep: Callable[[float], None],
 ) -> CheckReport:
     """Upload the window, wait until it is posted, and compare the ledger with the expected one."""
+    data = window.data
     window_id = data.close.window_id
     parts = set(split(data.close))
 
-    def look() -> tuple[dict[str, int], int]:
-        """The dead letters, and how many parts are posted."""
+    def look() -> tuple[datetime, dict[str, int], int]:
+        """When this look began, the dead letters, and how many parts are posted."""
+        began = now()
         posted = parts & deployment.facts.posted_parts(window_id)
-        return deployment.dead_letters(), len(posted)
+        return began, deployment.dead_letters(), len(posted)
 
     uploaded = 0
     started = now()
     # Asked while nothing is uploaded, because a refusal costs nothing yet.
     deployment.metrics(started - timedelta(minutes=1), started)
-    dead_letters, posted = look()
+    began, dead_letters, posted = look()
     patience = _Patience(window_id, started + timeout, now, sleep)
     if not dead_letters:
-        _say(f"uploading window {window_id}")
-        uploaded = _upload(deployment, data, seed, patience)
+        source = _describe(window_id, len(data.rows), window.seed, window.first_ref)
+        _say(f"uploading window {source}")
+        uploaded = _upload(deployment, window, patience)
 
     waited = waited_before = timedelta()
     said = None
     while not dead_letters and posted < len(parts) and waited < timeout:
-        waited_before = waited
+        waited_before = began - started
         sleep(POLL_SECONDS)
-        dead_letters, posted = patience.ask(look)
+        began, dead_letters, posted = patience.ask(look)
         waited = now() - started
         # A line for every change, and one a minute.
         progress = posted, waited // timedelta(minutes=1)
@@ -222,10 +242,19 @@ def check(
         # Only now, so that a message that arrived late cannot go unnoticed.
         dead_letters = patience.ask(deployment.dead_letters)
         ledger = patience.ask(lambda: _check_ledger(deployment.ledger, data))
+        # Before the metrics, because asking for them can take until the deadline.
+        _say(
+            f"ledger {verdict(ledger.digest_ok)}, "
+            f"trial balance {verdict(ledger.trial_balance_ok)}, "
+            f"dead letters {verdict(not dead_letters)}"
+        )
         metrics: Mapping[str, float] = {}
         problem = None
         try:
-            metrics = patience.ask(lambda: deployment.metrics(started, now()))
+            metrics = patience.ask(
+                lambda: deployment.metrics(started, now()),
+                at_deadline="so the writes of this run are not known",
+            )
         except (BotoCoreError, ClientError, CannotRun) as error:
             # The result for the ledger stands without them.
             problem = _one_line(error)
@@ -233,7 +262,8 @@ def check(
     return CheckReport(
         window_id=window_id,
         rows=len(data.rows),
-        seed=seed,
+        seed=window.seed,
+        first_ref=window.first_ref,
         uploaded_events=uploaded,
         parts=len(parts),
         posted_parts=posted,
@@ -245,11 +275,12 @@ def check(
     )
 
 
-def _upload(deployment: Deployment, data: Dataset, seed: int, patience: _Patience) -> int:
+def _upload(deployment: Deployment, window: Window, patience: _Patience) -> int:
     """Upload the events with some repeats, shuffled over a few files, and return how many."""
-    window_id = data.close.window_id
-    rng = random.Random(seed)  # noqa: S311 - not a secret, and a seed has to give the same order
-    events = data.events()
+    window_id = window.data.close.window_id
+    # The seed has to give the same order again.
+    rng = random.Random(window.seed)  # noqa: S311 - not a secret
+    events = window.data.events()
     events += rng.choices(events, k=len(events) // REPEAT_ONE_IN)
     rng.shuffle(events)
 
@@ -343,7 +374,13 @@ def _microdollars(write_units: int) -> int:
     return write_units * NANODOLLARS_PER_WRITE_UNIT // 1000
 
 
+def _describe(window_id: str, rows: int, seed: int, first_ref: int) -> str:
+    """All that it takes to generate a window again."""
+    return f"{window_id}: {rows:,} rows, seed {seed}, first reference {first_ref}"
+
+
 def _render(report: CheckReport) -> str:
+    window = _describe(report.window_id, report.rows, report.seed, report.first_ref)
     if report.uploaded_events:
         source = f"{report.uploaded_events:,} events uploaded in {FILES} files, repeats included."
     else:
@@ -354,7 +391,7 @@ def _render(report: CheckReport) -> str:
         seconds = f"{report.seconds_at_least:.0f} to {seconds}"
     queues = ", ".join(f"{count:,} in {name}" for name, count in report.dead_letters.items())
     lines = [
-        f"Window {report.window_id}: {report.rows:,} rows, seed {report.seed}. {source}",
+        f"Window {window}. {source}",
         "",
         f"parts posted    {verdict(parts_ok)} "
         f"({report.posted_parts} of {report.parts} after {seconds} s)",
@@ -481,9 +518,9 @@ def main(
             print(_render_leftovers(args.stack, found))
             return 1 if found else 0
         deployment = connect(args.stack)
-        data = new_window(args.rows, args.seed, now())
+        window = new_window(args.rows, args.seed, now())
         timeout = timedelta(minutes=args.timeout_minutes)
-        report = check(deployment, data, args.seed, timeout, now, sleep)
+        report = check(deployment, window, timeout, now, sleep)
     except (BotoCoreError, ClientError, CannotRun) as error:
         _say(f"aws_check: {_one_line(error)}")
         return 2
