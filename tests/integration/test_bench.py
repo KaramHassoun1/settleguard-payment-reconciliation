@@ -11,7 +11,9 @@ from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.client import create_table
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.ports import PostResult
+from settleguard.application.ports import FactStore, Ledger, MessageSender, PostResult
+from settleguard.application.windows import close_in_parts, close_window
+from settleguard.domain.events import WindowClosed
 from settleguard.domain.journal import Entry
 from settleguard.entrypoints import bench
 
@@ -46,15 +48,31 @@ def test_run_reports_every_stage_and_check() -> None:
 
 @pytest.mark.db
 def test_posting_in_parts_passes_every_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    def in_one_go(*args: object) -> bool:
-        raise AssertionError("a window was closed in one go")
+    closes: list[tuple[str, str]] = []
 
-    # Both windows, the repeated one too, have to go through the parts.
+    def in_one_go(facts: FactStore, ledger: Ledger, event: WindowClosed, workers: int = 8) -> bool:
+        closes.append(("in one go", event.window_id))
+        return close_window(facts, ledger, event, workers)
+
+    def in_parts(
+        facts: FactStore, parts: MessageSender, event: WindowClosed, facts_per_part: int
+    ) -> bool:
+        closes.append(("in parts", event.window_id))
+        return close_in_parts(facts, parts, event, facts_per_part)
+
     monkeypatch.setattr(bench, "close_window", in_one_go)
+    monkeypatch.setattr(bench, "close_in_parts", in_parts)
 
     report = bench.run(rows=400, post_rows=100, seed=1, facts_per_part=50)
 
+    assert closes == [
+        ("in parts", "repeat"),
+        ("in parts", "repeat"),
+        ("in one go", "repeat"),
+        ("in parts", "sample"),
+    ]
     assert report.passed
+    assert report.double_posts == 0
     assert (report.facts_per_part, report.parts) == (50, 4)
     assert 0 < report.slowest_part_seconds <= report.stages["post"].seconds
     assert report.posted_entries == report.expected_entries == report.stages["post"].count > 0
@@ -174,10 +192,13 @@ def test_an_entry_posted_twice_is_counted_and_fails_the_run(
 
 
 @pytest.mark.db
-def test_posting_without_conditions_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("facts_per_part", [None, 10])
+def test_posting_without_conditions_fails_the_run(
+    facts_per_part: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(bench, "DynamoLedger", PostsWithoutConditions)
 
-    report = bench.run(rows=100, post_rows=40, seed=1)
+    report = bench.run(rows=100, post_rows=40, seed=1, facts_per_part=facts_per_part)
 
     # Every entry of the repeat window is written again, over the first copy.
     assert report.double_posts > 40

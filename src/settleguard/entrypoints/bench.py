@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 
 DEFAULT_ROWS = 200_000
 DEFAULT_POST_ROWS = 20_000
-# Rows of the window that is closed twice.
+# Rows of the window that is closed again.
 REPEAT_ROWS = 1_000
 # Threads that write facts, and threads that post. Each of those writes is a transaction.
 WORKERS = 8
@@ -93,7 +93,7 @@ class BenchReport:
     # Of the sample window: how many parts, and the wall time of the slowest one.
     parts: int
     slowest_part_seconds: float
-    # Rows of the window that is closed twice, and how often matching is timed.
+    # Rows of the window that is closed again, and how often matching is timed.
     repeat_rows: int
     match_runs: int
     # The day the run started, in UTC.
@@ -103,7 +103,7 @@ class BenchReport:
     stages: dict[str, StageResult]
     answer_key_ok: bool
     trial_balance_ok: bool
-    # From the second close of the repeat window: the entries it wrote, or the entries it added to
+    # From closing the repeat window again: the entries this wrote, or the entries it added to
     # the ledger, whichever is more. An overwrite adds nothing, and a copy may bypass the hook.
     double_posts: int
     # Entries the matcher's result calls for on the sample, and entries the ledger holds for it.
@@ -188,14 +188,18 @@ def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None = None)
         # The hook runs once for each entry that is newly written.
         ledger = DynamoLedger(client, table, partial(_count_posted, posted))
 
-        # Closed twice first, while the table is small, so that counting the entries is quick.
+        # Closed again first, while the table is small, so that counting the entries is quick.
         # A window uses at most 2 * rows references, so starting above the sample's shares none.
         repeat = _record_window(facts, seed, repeat_rows, "repeat", first_ref=1 + 2 * post_rows)
-        with _stage("close the repeat window twice"):
+        with _stage("close the repeat window again"):
             _close(facts, ledger, repeat.close, facts_per_part)
             before = len(ledger.entries())
             posted.value = 0
             _close(facts, ledger, repeat.close, facts_per_part)
+            if facts_per_part is not None:
+                # Parts recorded as posted are not sent again, so only a close in one go makes
+                # the ledger refuse every entry a second time.
+                _close(facts, ledger, repeat.close, None)
             repeat_entries = len(ledger.entries())
             double_posts = max(posted.value, repeat_entries - before)
 
