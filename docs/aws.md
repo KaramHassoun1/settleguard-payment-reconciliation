@@ -1,0 +1,433 @@
+# Running SettleGuard on AWS
+
+**The stack has not run on AWS yet.** It has only been tested on one machine, against DynamoDB Local
+and imitations of S3, SQS and Lambda. Those do not show throttling, time limits, memory use, or
+whether the permissions are enough. Every AWS cost, time and rate on this page is an estimate.
+
+Deploying is the decision of the project owner, and so is every step of the first run. Nothing in
+the tests or in CI deploys.
+
+- [What it creates](#what-it-creates)
+- [What it costs](#what-it-costs)
+- [Before you start](#before-you-start)
+- [First run](#first-run)
+- [Upload your own file](#upload-your-own-file)
+- [Dead letters](#dead-letters)
+- [How long things take](#how-long-things-take)
+- [What stays after teardown](#what-stays-after-teardown)
+- [If something goes wrong](#if-something-goes-wrong)
+
+## What it creates
+
+The AWS CDK is a tool that turns code into CloudFormation stacks. A stack is a group of AWS
+resources that is created and deleted as one. The code is in `infra/cdk` and describes two:
+
+| Stack | Holds |
+|---|---|
+| `SettleGuard` | The system: an S3 bucket, three SQS queues with a dead-letter queue each, three Lambda functions, one DynamoDB table, alarms and logs |
+| `SettleGuardBudget` | A monthly budget that sends an email when the account spends more than expected |
+
+A dead-letter queue holds messages that could not be processed. The [README](../README.md#on-aws)
+shows how the parts work together.
+
+## What it costs
+
+Estimates from the [design](design/milestone-2-aws-ingestion.md#cost), before free allowances, at
+the prices of `us-east-1` in December 2026. **None of this has been measured.**
+
+| One window of | 1,000 rows | 200,000 rows |
+|---|---|---|
+| Recording facts | $0.005 | $1.00 |
+| Posting entries | $0.005 | $0.97 |
+| Write conflicts, which are retried | $0.001 | $0.20 |
+| Reads, Lambda, SQS and S3 | under $0.01 | about $0.35 |
+| **Total** | **about $0.02** | **about $2.50** |
+
+A stack that is deployed but idle costs under $2 a month: checking the queues for messages, three
+alarms and storage. It has no servers, and nothing in it has an hourly price.
+
+The budget is a warning, not a limit. AWS updates it a few times a day, so a cost can be there for
+hours before an email arrives.
+
+## Before you start
+
+You need:
+
+- an AWS account, and a user in it with administrator rights. `PowerUserAccess` is not enough,
+  because the CDK creates roles. Do not use the root user.
+- the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html),
+  version 2
+- [Node](https://nodejs.org) 22 or later, for the CDK command. CI uses 24.
+- [uv](https://docs.astral.sh/uv/)
+- an email address for the alerts. In the commands below, replace `<address>` with it. It is given
+  with every command and is never stored in the repository.
+
+### Sign in
+
+Set up a profile once. This asks for the start URL of
+[IAM Identity Center](https://docs.aws.amazon.com/singlesignon/latest/userguide/getting-started.html),
+the AWS service for signing in, and for a name for the profile:
+
+```sh
+aws configure sso
+```
+
+Then, in every new terminal window:
+
+```sh
+aws sso login --profile <profile>
+export AWS_PROFILE=<profile>
+export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+aws sts get-caller-identity
+```
+
+The last command should show the number of the account you want to use. If it shows another one,
+stop and correct the profile. Set both Region variables: the CDK looks at `AWS_REGION` first, while
+the AWS check knows only `AWS_DEFAULT_REGION` of the two.
+
+An access key set up with `aws configure` works too. A session from `aws login` does not: the AWS
+check then stops with `Missing Dependency`.
+
+### Check without AWS
+
+These commands create nothing and need no credentials. In the repository root:
+
+```sh
+uv sync
+```
+
+In `infra/cdk`:
+
+```sh
+npm ci
+npx cdk synth -q -c alert_email=<address>
+```
+
+This should say `Successfully synthesized to` and a folder. A line about feature flags is not an
+error. If it says `The address for alerts is missing`, the `-c alert_email=<address>` part was left
+out. Every `cdk` command below needs it, also the one that deletes.
+
+## First run
+
+Do the steps in order. **Costs can start with step 1**, and they are small until step 6.
+
+### 1. Prepare the account
+
+Once per account and Region. This creates the stack `CDKToolkit`, with a bucket and roles that the
+CDK uses to deploy. In `infra/cdk`:
+
+```sh
+npx cdk bootstrap -c alert_email=<address>
+```
+
+It should end with `Environment aws://<account>/us-east-1 bootstrapped`. If it reports that access
+is denied, the user has no administrator rights.
+
+### 2. Deploy the budget
+
+In `infra/cdk`:
+
+```sh
+npx cdk deploy SettleGuardBudget -c alert_email=<address>
+```
+
+It should end with `✅  SettleGuardBudget`. The budget is $10 a month, with an email at 25%, 50% and
+100%. It also counts what free credits pay for, which would otherwise hide the spending. For another
+amount add `-c monthly_usd=<whole dollars>`, now and whenever you deploy this stack again.
+
+**Confirm the address.** AWS sends budget emails only to
+[verified addresses](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-email-recipients.html).
+Open the link in the email from AWS within 12 hours, signed in to the same account. Then open the
+budget in the AWS console, under Billing and Cost Management, Budgets. It should show your address
+as `Active`. If it does not:
+
+| Status | Do this |
+|---|---|
+| `Pending` | Look in the spam folder, or choose **Resend verification** |
+| `Inactive` | Choose **Send Notification**, then confirm the email |
+| The address is wrong | Run the command again with the right one |
+
+Do not go on until it is `Active`.
+
+### 3. Deploy the system
+
+In `infra/cdk`:
+
+```sh
+npx cdk deploy SettleGuard -c alert_email=<address>
+```
+
+It lists the permissions it will create and asks whether to deploy. Answer `y`. It should end with
+`✅  SettleGuard` and seven outputs, from `EventsDeadLettersUrl` to `TableName`.
+
+If it asks whether the environment has been bootstrapped, do step 1 in this Region. If it fails for
+another reason, it names the resource and the cause. Delete what was created with step 5, and try
+again once the cause is fixed.
+
+**Confirm the alerts.** AWS sends a second email, to confirm the subscription to the alarms. Without
+that, no alarm reaches you. This is needed after every new deploy, and within 48 hours. To check:
+
+```sh
+aws sns list-subscriptions --query "Subscriptions[].[Endpoint,SubscriptionArn]" --output text
+```
+
+Next to your address there should be a long name that starts with `arn:`. `PendingConfirmation`
+means that it is still to be confirmed.
+
+### 4. Check it with 1,000 rows
+
+This uploads a generated window, shuffled and with repeats. It waits until the window is posted, and
+compares the ledger with the expected one. In the repository root:
+
+```sh
+uv run python -m settleguard.entrypoints.aws_check run --rows 1000 --json ~/settleguard-1000.json
+```
+
+Expect a few minutes, of which 3 are a fixed wait for the metrics. Progress is printed on the way.
+After a line that names the window, the report should look like this, with your own values for
+`...`:
+
+```
+parts posted    ok (1 of 1 after ... s)
+dead letters    ok (none)
+ledger          ok (1,930 entries of 1,930 expected, 91 exceptions of 91)
+digest          ...
+expected        ...
+trial balance   ok
+
+From CloudWatch, for the whole table during the run:
+conflicts       ...
+throttled       ...
+write units     ..., or $... for writes alone at the price of us-east-1
+
+Estimate, not measured: 15,692 write units, or $0.0098 at the same price. The figures of the design, without conflicts.
+
+Result: passed
+```
+
+The two digests must be equal. `echo $?` right after the command shows its exit status:
+
+| Status | Meaning | Do this |
+|---|---|---|
+| 0 | Passed | Go on |
+| 1 | Failed: a wrong ledger, a dead letter, or not posted before the timeout | Read the line that says `FAILED`. For a dead letter, see [Dead letters](#dead-letters) |
+| 2 | Could not run, or lost AWS on the way | Read the last line. After an upload, the window may still be posted: see [Watch a window](#watch-a-window) |
+
+Run one check at a time on a stack, because the write units are counted for the whole table. The
+check refuses to start while a dead-letter queue is not empty.
+
+### 5. Delete the system and look for leftovers
+
+**This deletes the bucket with its files, the table, the queues and the logs.** In `infra/cdk`:
+
+```sh
+npx cdk destroy SettleGuard -c alert_email=<address>
+```
+
+Answer `y`. It should end with `✅  SettleGuard: destroyed`. If it says `not deployed, nothing to
+destroy`, the account or the Region is not the one you deployed to, and the stack is still there. If
+it fails, run it again. It names the resource that could not be deleted.
+
+Then, in the repository root:
+
+```sh
+uv run python -m settleguard.entrypoints.aws_check leftovers
+```
+
+It should say `Nothing is left of SettleGuard in us-east-1.` Otherwise it lists what it found:
+
+| Line | Do this |
+|---|---|
+| `stack` | The stack is still there. Run `cdk destroy` again. |
+| `tagged` | AWS can list a deleted resource for a while. Look again later. If it stays, delete it in the console. |
+| `log group` | `aws logs delete-log-group --log-group-name <name>` |
+
+### 6. Repeat with 200,000 rows
+
+**This is the step that costs money, about $2.50.** Do it only if step 4 passed and its write units
+are close to the estimate. The design expects conflicts to add up to about a tenth.
+
+Do step 3 again, including the confirmation of the alerts. Then, in the repository root:
+
+```sh
+uv run python -m settleguard.entrypoints.aws_check run --rows 200000 --json ~/settleguard-200000.json
+```
+
+How long this takes is not known. It can be over an hour even if all is well, so the check waits up
+to 180 minutes. Change that with `--timeout-minutes <minutes>`. Keep the computer awake. If the
+check stops, the stack still finishes the window.
+
+Then do step 5 again. The results of both runs belong in
+[docs/benchmarks/milestone-2.md](benchmarks/milestone-2.md), next to the local ones.
+
+## Upload your own file
+
+The commands from here on use two helpers. Paste them into the terminal first:
+
+```sh
+stack_output() {
+  aws cloudformation describe-stacks --stack-name SettleGuard \
+    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
+}
+queue_arn() {
+  aws sqs get-queue-attributes --queue-url "$(stack_output "$1")" \
+    --attribute-names QueueArn --query Attributes.QueueArn --output text
+}
+```
+
+A file holds one event per line. This one is a complete window with one payment. Save it as
+`demo-1.jsonl`:
+
+```json
+{"type": "payment_captured", "event_id": "demo-1-capture", "window_id": "demo-1", "payment_ref": "PAY-0000000001-95", "amount_minor": 1250, "currency": "EUR", "expected_fee_minor": 66}
+{"type": "settlement_row", "event_id": "demo-1-row", "window_id": "demo-1", "payment_ref": "PAY-0000000001-95", "gross_minor": 1250, "fee_minor": 66, "net_minor": 1184, "currency": "EUR"}
+{"type": "window_closed", "event_id": "demo-1-close", "window_id": "demo-1", "expected_captures": 1, "expected_rows": 1}
+```
+
+In the folder of the file:
+
+```sh
+aws s3 cp demo-1.jsonl "s3://$(stack_output InboxName)/inbox/demo-1.jsonl"
+```
+
+It should say `upload:` and the two names. Rules for files:
+
+- The name starts with `inbox/` and ends with `.jsonl`, in lower case. **Any other file is ignored
+  without a message.**
+- **Every file needs a new name.** If a file is replaced before it was read, its old events are
+  lost.
+- A window can be split over any number of files, in any order. Repeated events do no harm.
+- A file has to be read within 5 minutes, estimated at about a million lines. Use several files for
+  more.
+- A line over 1,000,000 bytes goes to a dead-letter queue. This is a little stricter than SQS
+  itself.
+
+### Watch a window
+
+```sh
+aws dynamodb query --table-name "$(stack_output TableName)" \
+  --key-condition-expression "pk = :pk" \
+  --expression-attribute-values '{":pk": {"S": "WINDOW#demo-1"}}' \
+  --query "Items[].sk.S" --output text
+```
+
+| Output | Meaning |
+|---|---|
+| Nothing | The window still waits for events |
+| `WINDOW` | All events have arrived, and the window is closed |
+| `PART#00001#00000` | A part is posted. The first number is how many parts there are, and the second one counts from 0. The window is done when all of them are listed. |
+
+The status of one payment should be `SETTLED` in the end:
+
+```sh
+aws dynamodb get-item --table-name "$(stack_output TableName)" \
+  --key '{"pk": {"S": "PAYMENT#PAY-0000000001-95"}, "sk": {"S": "PAYMENT"}}' \
+  --query Item.status.S --output text
+```
+
+Each function writes one line per call to its log, with the number of messages that were done,
+waiting, set aside or failed. List the logs, then read one:
+
+```sh
+aws logs describe-log-groups --log-group-name-prefix SettleGuard- \
+  --query "logGroups[].logGroupName" --output text
+aws logs tail <log group> --since 1h
+```
+
+## Dead letters
+
+An alarm email means that a dead-letter queue is no longer empty. No further email comes until the
+queue has been emptied. Messages are kept for up to 14 days.
+
+**1. Read them.** Use `FilesDeadLettersUrl`, `EventsDeadLettersUrl` or `PartsDeadLettersUrl`:
+
+```sh
+aws sqs receive-message --queue-url "$(stack_output EventsDeadLettersUrl)" \
+  --max-number-of-messages 10 --message-attribute-names All
+```
+
+This shows up to 10 messages and hides them for 30 seconds. There are two kinds:
+
+- With an attribute `reason`: our code set the message aside, and the reason says why. If it starts
+  with `still waiting for facts`, the window misses events. For any other reason, trying again does
+  not help. A line that could not be sent also has the `file` and the `line`.
+- Without `reason`: the function failed 5 times, and SQS moved the message. The cause is in the log
+  of the function.
+
+**2. Remove the cause.** For a window that misses events, upload them in a new file. For a bad line,
+upload the corrected line in a new file.
+
+**3. Send them back.** This moves every message of the queue. Those that can never succeed end up in
+the dead-letter queue again. SQS does not know where a message came from if our code put it there,
+so name the destination:
+
+```sh
+aws sqs start-message-move-task \
+  --source-arn "$(queue_arn EventsDeadLettersUrl)" \
+  --destination-arn "$(queue_arn EventsQueueUrl)"
+```
+
+For parts, use `PartsDeadLettersUrl` and `PartsQueueUrl`. Only SQS puts messages in the queue for
+files, so there the destination can be left out:
+
+```sh
+aws sqs start-message-move-task --source-arn "$(queue_arn FilesDeadLettersUrl)"
+```
+
+Each command should show a `TaskHandle`. To see whether the move is `COMPLETED`:
+
+```sh
+aws sqs list-message-move-tasks --source-arn "$(queue_arn EventsDeadLettersUrl)"
+```
+
+Sending a message twice does no harm. **To delete all messages of a queue instead**, for example so
+that the AWS check can run again:
+
+```sh
+aws sqs purge-queue --queue-url "$(stack_output EventsDeadLettersUrl)"
+```
+
+## How long things take
+
+These times follow from the settings of the stack. A window can be healthy and still look stuck.
+
+| What | Time |
+|---|---|
+| A close event that finds events missing looks again | After 30 seconds, then twice as long each time, up to 15 minutes |
+| So a window closes after its last event | Within about 15 minutes |
+| A window that stays incomplete goes to the dead-letter queue | After about 24 hours |
+| A failed event is tried again | After 6 minutes |
+| A failed file or part is tried again | After 30 minutes |
+| A message that keeps failing goes to the dead-letter queue | After 5 attempts: about 30 minutes for events, 2.5 hours for files and parts |
+
+## What stays after teardown
+
+Two stacks stay on purpose. Neither is listed by `leftovers`.
+
+**`SettleGuardBudget`** keeps watching the account. To delete it, in `infra/cdk`:
+
+```sh
+npx cdk destroy SettleGuardBudget -c alert_email=<address>
+```
+
+**`CDKToolkit`** holds the uploaded code of the functions, which costs next to nothing. Keep it if
+you will deploy again, or if anything else in the account uses the CDK. Otherwise:
+
+```sh
+aws cloudformation delete-stack --stack-name CDKToolkit
+```
+
+This leaves its bucket behind. Empty and delete it in the S3 console. Its name starts with `cdk-`
+and ends with the account number and the Region.
+
+## If something goes wrong
+
+| What you see | Cause | Do this |
+|---|---|---|
+| `You must specify a region.` | `AWS_DEFAULT_REGION` is not set | [Sign in](#sign-in) again in this terminal |
+| `Unable to locate credentials` | `AWS_PROFILE` is not set | The same |
+| `there is no stack SettleGuard in ...` | It is not deployed, or in another Region | Compare the Region with the one of step 1 |
+| A file was uploaded and nothing happens | Its name breaks a rule | See the rules for [files](#upload-your-own-file) |
+| `AccessDenied` for a file in the log of `SplitFiles` | The file no longer exists. The function may not list the bucket, so S3 does not say that it is missing. | Upload it under a new name |
+| No alarm email, although a dead-letter queue is not empty | The subscription was not confirmed, or an email was already sent for this queue | See step 3 of the [first run](#3-deploy-the-system) |
+| The check says that a dead-letter queue was not empty | Messages of an earlier run | See [Dead letters](#dead-letters) |
