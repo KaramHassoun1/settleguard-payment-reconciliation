@@ -141,6 +141,19 @@ def test_the_benchmark_compares_with_the_time_limits_of_the_functions(
     assert limits["post_parts"] == bench.POST_PARTS_TIMEOUT_SECONDS
 
 
+def test_every_event_source_has_these_settings_and_no_others(system: SynthesizedStack) -> None:
+    # A filter would delete messages unseen, and a disabled source would never take any.
+    for source in system.resources("AWS::Lambda::EventSourceMapping").values():
+        assert set(source) == {
+            "BatchSize",
+            "EventSourceArn",
+            "FunctionName",
+            "FunctionResponseTypes",
+            "ScalingConfig",
+            "Tags",
+        }
+
+
 def test_only_record_events_may_run_in_a_loop(system: SynthesizedStack) -> None:
     allowed = {
         id

@@ -3,7 +3,7 @@
 import json
 import logging
 from collections.abc import Iterable
-from threading import Barrier
+from threading import Barrier, Event, Lock
 
 import pytest
 
@@ -147,20 +147,36 @@ def test_an_event_that_can_never_work_is_a_dead_letter_and_acknowledged() -> Non
     assert [message.body for message in function.dead_letters.messages] == ["not json"]
 
 
-def test_four_events_are_recorded_at_the_same_time() -> None:
-    class Meeting(InMemoryFactStore):
-        """Every fact waits until four are being added."""
+class Meeting(InMemoryFactStore):
+    """Every fact waits until four are being added, and then a moment for a fifth."""
 
-        barrier = Barrier(4)
+    def __init__(self) -> None:
+        super().__init__()
+        self.most = 0
+        self._adding = 0
+        self._counting = Lock()
+        self._four, self._fifth = Barrier(4), Event()
 
-        def add(self, fact: Fact) -> AddResult:
-            self.barrier.wait(timeout=5)
-            return super().add(fact)
+    def add(self, fact: Fact) -> AddResult:
+        with self._counting:
+            self._adding += 1
+            self.most = max(self.most, self._adding)
+            if self._adding > 4:
+                self._fifth.set()
+        self._four.wait(timeout=5)
+        self._fifth.wait(timeout=0.1)
+        with self._counting:
+            self._adding -= 1
+        return super().add(fact)
 
-    function = Function(Meeting())
 
-    assert function.record(*records(map(to_json, CAPTURES[:8]))) == failed()
-    assert function.facts.counts("w1") == (8, 0)
+def test_four_events_are_recorded_at_the_same_time_and_no_more() -> None:
+    facts = Meeting()
+
+    assert Function(facts).record(*records(map(to_json, CAPTURES[:8]))) == failed()
+
+    assert facts.most == 4
+    assert facts.counts("w1") == (8, 0)
 
 
 # Files

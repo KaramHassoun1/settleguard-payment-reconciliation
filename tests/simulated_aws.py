@@ -107,6 +107,8 @@ class StandardQueue:
 
     It is kinder than SQS where
     - a send that SQS would accept never fails, unless `failing_sends` names it,
+    - a send that fails has delivered the first of its messages or none, never any other subset, and
+      never all of them with only the answer lost,
     - a batch is settled before the next one is received, so no message is with two functions at
       once,
     - a message is repeated only once, and never within the batch that holds it,
@@ -255,6 +257,8 @@ class Pipeline:
     With one worker, a seed always gives the same run. With more, the order in which threads finish
     also counts, so the same seed can give another run.
     One function runs at a time. Writers that compete are the subject of the contention tests.
+    It is kinder than Lambda in that a function has no time limit and no memory limit, and is never
+    killed. The crash tests kill one.
     """
 
     def __init__(

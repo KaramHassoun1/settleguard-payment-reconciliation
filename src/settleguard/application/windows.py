@@ -98,7 +98,7 @@ def post_part(facts: FactStore, ledger: Ledger, part: Part, workers: int = 8) ->
 
 
 def _freeze(facts: FactStore, event: WindowClosed) -> bool:
-    """Close the window. False, with the window still open, while facts are missing."""
+    """Close the window. False, without closing it, while facts are missing."""
     counts = facts.counts(event.window_id)
     if counts != event.expected_counts:
         # First, because a closed window is frozen: waiting for more facts would never end.

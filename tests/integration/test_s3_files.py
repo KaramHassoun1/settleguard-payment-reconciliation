@@ -1,4 +1,9 @@
+from io import BytesIO
+
 import pytest
+from botocore.exceptions import IncompleteReadError
+from botocore.response import StreamingBody
+from botocore.stub import Stubber
 from mypy_boto3_s3 import S3Client
 
 from settleguard.adapters.aws import s3_client
@@ -81,6 +86,19 @@ def test_a_long_line_is_joined_across_chunks(client: S3Client) -> None:
     client.put_object(Bucket=BUCKET, Key="inbox/f.jsonl", Body=content)
 
     assert list(S3Files(client, BUCKET).lines("inbox/f.jsonl")) == lines
+
+
+def test_a_download_that_breaks_off_does_not_pass_for_a_whole_file(client: S3Client) -> None:
+    content = b"{a}\n{b}\n{c"
+    # S3 announced one byte more than arrives.
+    body = StreamingBody(BytesIO(content), content_length=len(content) + 1)
+    with Stubber(client) as stub:
+        stub.add_response("get_object", {"Body": body}, {"Bucket": BUCKET, "Key": "inbox/f.jsonl"})
+        lines = S3Files(client, BUCKET).lines("inbox/f.jsonl")
+
+        assert [next(lines), next(lines)] == [b"{a}", b"{b}"]
+        with pytest.raises(IncompleteReadError):
+            next(lines)
 
 
 def test_a_file_from_windows_in_the_bucket_is_read_whole(client: S3Client) -> None:

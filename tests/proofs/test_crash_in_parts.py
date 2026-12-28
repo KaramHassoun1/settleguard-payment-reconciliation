@@ -169,7 +169,7 @@ def test_a_part_killed_before_it_is_recorded_is_posted_once(
     posted = crash.facts.posted_parts(DATA.close.window_id)
     assert len(posted) == call - 1
     assert_killed_while_posting(crash)
-    # Everything in the part is written, although it is not recorded.
+    # Every entry of the part is written, although the part is not recorded.
     written = sum(map(crash.entries_of, [*posted, crash.part_in_flight()]))
     assert len(crash.ledger.entries()) == written
     crash.finish_and_check()

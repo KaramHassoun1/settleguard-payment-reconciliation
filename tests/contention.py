@@ -24,6 +24,8 @@ class ContendedClient:
     `hold_seconds` more. AWS holds them for less time, so this is stricter. A transaction that
     shares an item with one in progress is cancelled and counted in `conflicts`. A single write
     to a held item is refused. This follows the AWS documentation and was not checked on AWS.
+
+    It is kinder than AWS in that it never throttles.
     """
 
     def __init__(self, client: DynamoDBClient, hold_seconds: float = 0.002) -> None:
