@@ -5,7 +5,8 @@
 
 Matching runs on every row. Recording facts and closing the window run against DynamoDB Local on
 `--post-rows` rows. With `--facts-per-part`, a window is closed in parts that are posted one after
-another, and the slowest part is reported. The exit status is 1 if any check fails.
+another, and the times of the close and of the slowest part are reported. The exit status is 1 if
+any check fails.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from datetime import UTC, datetime
 from functools import partial
 from itertools import batched, chain
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 from settleguard.adapters.dynamodb.client import create_table, make_client
@@ -53,7 +54,9 @@ REPEAT_ROWS = 1_000
 WORKERS = 8
 MATCH_RUNS = 3
 PROGRESS_SECONDS = 10
-# The time limit of the function that posts a part.
+# The time limits of the functions that close a window and that post a part. A test compares them
+# with the stack.
+RECORD_EVENTS_TIMEOUT_SECONDS = 60
 POST_PARTS_TIMEOUT_SECONDS = 300
 ENDPOINT_PORT = 18000
 DISCLAIMER = "Local results. Not a measure of AWS throughput."
@@ -87,9 +90,11 @@ class BenchReport:
     post_rows: int
     seed: int
     workers: int
-    # None if each window was closed in one go, and then the next two are 0.
+    # None if each window was closed in one go, and then the next three are 0.
     facts_per_part: int | None
-    # Of the sample window: how many parts, and the wall time of the slowest one.
+    # Of the sample window: the wall time of `close_in_parts`, with nothing sent to SQS, how many
+    # parts it gave, and the wall time of the slowest one.
+    close_in_parts_seconds: float
     parts: int
     slowest_part_seconds: float
     # Rows of the window that is closed again, and how often matching is timed.
@@ -205,7 +210,7 @@ def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None = None)
         sample = _record_window(facts, seed, post_rows, "sample", first_ref=1)
         posted.value = 0
         with _stage("post", posted) as timer:
-            part_seconds = _close(facts, ledger, sample.close, facts_per_part)
+            times = _close(facts, ledger, sample.close, facts_per_part)
         post = StageResult(post_rows, posted.value, "entries", timer.seconds)
 
         with _stage("check the ledger"):
@@ -219,8 +224,9 @@ def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None = None)
         seed=seed,
         workers=WORKERS,
         facts_per_part=facts_per_part,
-        parts=len(part_seconds),
-        slowest_part_seconds=max(part_seconds, default=0.0),
+        close_in_parts_seconds=times.close,
+        parts=len(times.parts),
+        slowest_part_seconds=max(times.parts, default=0.0),
         repeat_rows=repeat_rows,
         match_runs=MATCH_RUNS,
         run_date=run_date,
@@ -318,18 +324,29 @@ class _Outbox:
         self.messages.extend(messages)
 
 
+class _Times(NamedTuple):
+    """The seconds of each step that a function on AWS does in one call."""
+
+    # Closing the window, up to the messages for its parts.
+    close: float
+    parts: list[float]
+
+
 def _close(
     facts: FactStore, ledger: DynamoLedger, event: WindowClosed, facts_per_part: int | None
-) -> list[float]:
-    """Reconcile the window, and return the seconds that each part took, if it went in parts.
+) -> _Times:
+    """Reconcile the window, and return what each step took, if it went in parts.
 
     A part that is already posted is not sent again, so a second close may post nothing.
     """
     outbox = _Outbox()
+    close_seconds = 0.0
     if facts_per_part is None:
         closed = close_window(facts, ledger, event, WORKERS)
     else:
+        start = time.perf_counter()
         closed = close_in_parts(facts, outbox, event, facts_per_part)
+        close_seconds = time.perf_counter() - start
     if not closed:
         raise RuntimeError(f"window {event.window_id} is missing facts that were recorded")
     seconds = []
@@ -339,7 +356,7 @@ def _close(
         start = time.perf_counter()
         post_part(facts, ledger, part, WORKERS)
         seconds.append(time.perf_counter() - start)
-    return seconds
+    return _Times(close_seconds, seconds)
 
 
 def _environment() -> Environment:
@@ -374,10 +391,13 @@ def _render(report: BenchReport) -> str:
     ]
     parts = []
     if report.parts:
-        parts.append(
+        parts += [
+            f"close           {report.close_in_parts_seconds:.1f} s "
+            f"of the {RECORD_EVENTS_TIMEOUT_SECONDS} s a function has, "
+            "without sending the parts to SQS",
             f"parts           {report.parts}, the slowest took {report.slowest_part_seconds:.1f} s "
-            f"of the {POST_PARTS_TIMEOUT_SECONDS} s a function has"
-        )
+            f"of the {POST_PARTS_TIMEOUT_SECONDS} s a function has",
+        ]
     return "\n".join(
         [
             f"Matching ran on {report.rows:,} rows, median of {report.match_runs} runs. "

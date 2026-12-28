@@ -1,9 +1,11 @@
 import json
+import time
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,8 +13,9 @@ from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.client import create_table
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.application.parts import Part
 from settleguard.application.ports import FactStore, Ledger, MessageSender, PostResult
-from settleguard.application.windows import close_in_parts, close_window
+from settleguard.application.windows import close_in_parts, close_window, post_part
 from settleguard.domain.events import WindowClosed
 from settleguard.domain.journal import Entry
 from settleguard.entrypoints import bench
@@ -33,7 +36,8 @@ def test_run_reports_every_stage_and_check() -> None:
     assert report.posted_entries == report.expected_entries == report.stages["post"].count > 0
     assert (report.repeat_rows, report.match_runs) == (100, 3)
     assert report.run_date == datetime.now(UTC).date().isoformat()
-    assert (report.facts_per_part, report.parts, report.slowest_part_seconds) == (None, 0, 0.0)
+    assert (report.facts_per_part, report.parts) == (None, 0)
+    assert (report.close_in_parts_seconds, report.slowest_part_seconds) == (0.0, 0.0)
     assert report.total_seconds > sum(stage.seconds for stage in report.stages.values()) / 3
     assert {name: stage.rows for name, stage in report.stages.items()} == {
         "generate": 400,
@@ -75,7 +79,40 @@ def test_posting_in_parts_passes_every_check(monkeypatch: pytest.MonkeyPatch) ->
     assert report.double_posts == 0
     assert (report.facts_per_part, report.parts) == (50, 4)
     assert 0 < report.slowest_part_seconds <= report.stages["post"].seconds
+    assert 0 < report.close_in_parts_seconds <= report.stages["post"].seconds
     assert report.posted_entries == report.expected_entries == report.stages["post"].count > 0
+
+
+@pytest.mark.db
+def test_the_close_and_the_slowest_part_of_the_sample_are_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a clock that jumps by known times, far longer than the work itself takes."""
+    jumped = 0.0
+    for_parts = {0: 200.0, 1: 500.0, 2: 100.0, 3: 300.0}
+
+    def in_parts(
+        facts: FactStore, parts: MessageSender, event: WindowClosed, facts_per_part: int
+    ) -> bool:
+        nonlocal jumped
+        jumped += 50 if event.window_id == "sample" else 5000
+        return close_in_parts(facts, parts, event, facts_per_part)
+
+    def post(facts: FactStore, ledger: Ledger, part: Part, workers: int = 8) -> None:
+        nonlocal jumped
+        jumped += for_parts[part.index] if part.window_id == "sample" else 5000
+        post_part(facts, ledger, part, workers)
+
+    clock = SimpleNamespace(perf_counter=lambda: time.perf_counter() + jumped)
+    monkeypatch.setattr(bench, "time", clock)
+    monkeypatch.setattr(bench, "close_in_parts", in_parts)
+    monkeypatch.setattr(bench, "post_part", post)
+
+    report = bench.run(rows=100, post_rows=40, seed=1, facts_per_part=20)
+
+    assert report.parts == len(for_parts)
+    assert 50 <= report.close_in_parts_seconds < 60
+    assert 500 <= report.slowest_part_seconds < 510
 
 
 @pytest.mark.parametrize("facts_per_part", [0, -1])
@@ -214,6 +251,7 @@ PASSING = bench.BenchReport(
     seed=1,
     workers=8,
     facts_per_part=None,
+    close_in_parts_seconds=0.0,
     parts=0,
     slowest_part_seconds=0.0,
     repeat_rows=100,
@@ -268,17 +306,24 @@ def test_the_command_writes_json_and_fails_on_a_failed_check(
     assert (written["run_date"], written["total_seconds"]) == ("2026-12-27", 3.5)
     assert (written["repeat_rows"], written["match_runs"]) == (100, 3)
     printed = capsys.readouterr().out
+    assert "\nclose " not in printed
     assert "\nparts " not in printed
     assert "Local results. Not a measure of AWS throughput." in printed
     verdict = "ok" if report.all_entries_posted else "FAILED"
     assert f"entries posted  {verdict} ({report.posted_entries} of 196 expected)" in printed
 
 
-def test_the_command_reports_the_slowest_part(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_the_command_reports_the_close_and_the_slowest_part(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     asked: list[int | None] = []
-    report = replace(PASSING, facts_per_part=10_000, parts=40, slowest_part_seconds=6.08)
+    report = replace(
+        PASSING,
+        facts_per_part=10_000,
+        close_in_parts_seconds=4.26,
+        parts=40,
+        slowest_part_seconds=6.08,
+    )
 
     def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None) -> bench.BenchReport:
         asked.append(facts_per_part)
@@ -286,8 +331,14 @@ def test_the_command_reports_the_slowest_part(
 
     monkeypatch.setattr(bench, "run", run)
 
-    assert bench.main(["--facts-per-part", "10000"]) == 0
+    path = tmp_path / "report.json"
+
+    assert bench.main(["--facts-per-part", "10000", "--json", str(path)]) == 0
 
     assert asked == [10_000]
-    line = "parts           40, the slowest took 6.1 s of the 300 s a function has"
-    assert line in capsys.readouterr().out.splitlines()
+    written = json.loads(path.read_text())
+    assert (written["close_in_parts_seconds"], written["slowest_part_seconds"]) == (4.26, 6.08)
+    printed = capsys.readouterr().out.splitlines()
+    close = "close           4.3 s of the 60 s a function has, without sending the parts to SQS"
+    assert close in printed
+    assert "parts           40, the slowest took 6.1 s of the 300 s a function has" in printed

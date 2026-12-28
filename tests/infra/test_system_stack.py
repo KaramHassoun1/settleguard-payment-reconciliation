@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from settleguard.entrypoints import lambdas
+from settleguard.entrypoints import bench, lambdas
 from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack, arn, as_list, key, names_in, ref
 
 SRC = Path(__file__).parents[2] / "src"
@@ -131,6 +131,14 @@ def test_functions_have_the_settings_of_the_design(system: SynthesizedStack) -> 
         "record_events": (10, 5, 60),
         "post_parts": (1, 3, 300),
     }
+
+
+def test_the_benchmark_compares_with_the_time_limits_of_the_functions(
+    system: SynthesizedStack,
+) -> None:
+    limits = {name: function["Timeout"] for name, (_, function) in system.functions().items()}
+    assert limits["record_events"] == bench.RECORD_EVENTS_TIMEOUT_SECONDS
+    assert limits["post_parts"] == bench.POST_PARTS_TIMEOUT_SECONDS
 
 
 def test_only_record_events_may_run_in_a_loop(system: SynthesizedStack) -> None:
