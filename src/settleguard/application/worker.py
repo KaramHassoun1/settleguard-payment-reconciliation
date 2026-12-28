@@ -34,9 +34,8 @@ class DrainReport:
 def handle_message(body: str, facts: FactStore, close: Callable[[WindowClosed], bool]) -> bool:
     """Act on one event. True when it is done, so the message can be acknowledged.
 
-    `close` acts on a close event, and returns False while facts are missing.
-
-    False for a close event that has to wait for more facts, to be delivered again later.
+    False for a close event that has to wait for more facts, to be delivered again later. `close`
+    acts on a close event and decides that.
     Raises one of PERMANENT_ERRORS if the message can never succeed. After any other error it must
     stay unacknowledged; handling it again is safe.
     """
