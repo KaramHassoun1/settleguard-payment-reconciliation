@@ -1,6 +1,6 @@
 """What the use cases need from the outside world."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from typing import Protocol
@@ -107,9 +107,18 @@ class OutgoingMessage:
 
 class MessageSender(Protocol):
     def send(self, messages: Iterable[OutgoingMessage]) -> None:
-        """Send the messages, in no particular order.
+        """Send the messages, in no particular order. Nothing to send is not an error.
 
         Raises if any of them could not be sent. Others may have been sent.
+        """
+        ...
+
+
+class FileStore(Protocol):
+    def lines(self, name: str) -> Iterator[bytes]:
+        """The lines of the file without the newline, read as they are asked for.
+
+        Only a newline ends a line, and the last line needs none.
         """
         ...
 

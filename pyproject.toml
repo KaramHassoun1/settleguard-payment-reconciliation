@@ -89,9 +89,10 @@ forbidden_modules = ["settleguard.application"]
 
 [dependency-groups]
 dev = [
-    "boto3-stubs[dynamodb]>=1.45.8",
+    "boto3-stubs[cloudformation,cloudwatch,dynamodb,logs,resourcegroupstaggingapi,s3,sqs]>=1.45.8",
     "hypothesis>=6.179.0",
     "import-linter>=2.18",
+    "moto[s3,sqs]>=5.2.7",
     "mypy>=2.5.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
