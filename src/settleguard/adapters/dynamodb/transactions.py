@@ -1,4 +1,4 @@
-"""Conditional transactions that are retried while they compete with others."""
+"""Conditional transactions that are retried while they compete with others or are throttled."""
 
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 
 MAX_ATTEMPTS = 8
 FIRST_DELAY_SECONDS = 0.02
+
+# Reasons that pass with time. The AWS SDK does not retry a transaction cancelled for any of them.
+_TEMPORARY_REASONS = {"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"}
 
 type Item = Mapping[str, Any]
 
@@ -48,8 +51,8 @@ def transact(
             codes = [reason["Code"] for reason in reasons]
             if codes and codes[0] == "ConditionalCheckFailed":
                 return Refusal(0, reasons[0]["Item"])
-            # Checked before the other conditions, because a conflict can hide a repeated write.
-            if not _is_contention(error, codes):
+            # Checked before the other conditions, because these can hide a repeated write.
+            if not _is_temporary(error, codes):
                 if "ConditionalCheckFailed" in codes and codes[0] == "None":
                     action = codes.index("ConditionalCheckFailed")
                     return Refusal(action, reasons[action].get("Item", {}))
@@ -62,7 +65,7 @@ def transact(
         attempt += 1
 
 
-def _is_contention(error: ClientError, codes: list[str]) -> bool:
+def _is_temporary(error: ClientError, codes: list[str]) -> bool:
     if error.response["Error"]["Code"] == "TransactionInProgressException":
         return True
-    return "TransactionConflict" in codes
+    return not _TEMPORARY_REASONS.isdisjoint(codes)

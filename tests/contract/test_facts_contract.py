@@ -35,7 +35,7 @@ def test_a_closed_window_stores_no_new_fact(facts: FactStore) -> None:
     facts.add(CAPTURE)
     facts.add(ROW)
     facts.mark_closed(CLOSE)
-    # Enough facts to reach every shard of a store that has them.
+    # Enough facts to meet many different gates of a store that has them.
     late = [replace(CAPTURE, event_id=f"late{n}") for n in range(100)]
     assert {facts.add(fact) for fact in late} == {AddResult.WINDOW_CLOSED}
     assert facts.counts("w1") == (1, 1)

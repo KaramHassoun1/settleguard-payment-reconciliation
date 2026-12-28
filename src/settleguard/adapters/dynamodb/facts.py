@@ -1,8 +1,9 @@
 """Facts and window state in DynamoDB.
 
-Closing a window also writes a gate item into each of its shards, and a fact is only written while
-its shard has no gate. Both are transactions, so every fact is either in before the close or
-refused. There is a gate per shard so that parallel writers do not contend on a single item.
+Closing a window writes all of its gate items, and a fact is only written while its own gate is
+absent. Both are transactions, so every fact is either in before the close or refused. Two
+transactions that include the same gate at the same time conflict, even if both only check it, so
+the facts of a window are spread over many gates.
 """
 
 from __future__ import annotations
@@ -25,6 +26,9 @@ if TYPE_CHECKING:
 # Spreads the facts of one window over several partitions, so that none of them is hot.
 SHARDS = 16
 
+# The most that fit in the transaction that closes a window: 100 actions, one for the window itself.
+GATES = 99
+
 
 class DynamoFactStore:
     """Implements the FactStore port."""
@@ -41,24 +45,26 @@ class DynamoFactStore:
         self._sleep = sleep
 
     def add(self, fact: Fact) -> AddResult:
-        shard = _shard(fact.event_id)
+        # Looked up first, because closing a window needs all of its gates at once, and repeated
+        # facts that kept checking them would hold it up.
+        stored = self._get(_fact_key(fact))
+        if stored is not None:
+            return _check_repeat(stored, fact)
         gate_is_absent: TransactWriteItemTypeDef = {
             "ConditionCheck": {
                 "TableName": self._table,
-                "Key": _gate_key(fact.window_id, shard),
+                "Key": _gate_key(fact.window_id, _gate(fact.event_id)),
                 "ConditionExpression": "attribute_not_exists(pk)",
             }
         }
-        # The fact first, so that a redelivery is recognised even after the close.
-        actions = [self._put_if_absent(_from_fact(fact, shard)), gate_is_absent]
+        # The fact first, so that one stored since the lookup is recognised even after the close.
+        actions = [self._put_if_absent(_from_fact(fact)), gate_is_absent]
         refusal = transact(self._client, actions, self._sleep)
         if refusal is None:
             return AddResult.ADDED
         if refusal.action != 0:
             return AddResult.WINDOW_CLOSED
-        if _to_fact(refusal.stored) != fact:
-            raise FactConflict(f"{fact.event_id} is already recorded with other content")
-        return AddResult.EXISTS
+        return _check_repeat(refusal.stored, fact)
 
     def counts(self, window_id: str) -> tuple[int, int]:
         kinds = {"capture": 0, "row": 0}
@@ -78,16 +84,13 @@ class DynamoFactStore:
         return captures, rows
 
     def closed_window(self, window_id: str) -> WindowClosed | None:
-        response = self._client.get_item(
-            TableName=self._table, Key=_window_key(window_id), ConsistentRead=True
-        )
-        item = response.get("Item")
+        item = self._get(_window_key(window_id))
         return None if item is None else _to_window(item)
 
     def mark_closed(self, event: WindowClosed) -> None:
         gates: list[TransactWriteItemTypeDef] = [
-            {"Put": {"TableName": self._table, "Item": _gate_key(event.window_id, shard)}}
-            for shard in range(SHARDS)
+            {"Put": {"TableName": self._table, "Item": _gate_key(event.window_id, gate)}}
+            for gate in range(GATES)
         ]
         actions = [self._put_if_absent(_from_window(event)), *gates]
         refusal = transact(self._client, actions, self._sleep)
@@ -96,6 +99,10 @@ class DynamoFactStore:
         closed = _to_window(refusal.stored)
         if closed.expected_counts != event.expected_counts:
             raise FactConflict(f"window {event.window_id} is already closed with other counts")
+
+    def _get(self, key: dict[str, Any]) -> Item | None:
+        response = self._client.get_item(TableName=self._table, Key=key, ConsistentRead=True)
+        return response.get("Item")
 
     def _put_if_absent(self, item: Item) -> TransactWriteItemTypeDef:
         return {
@@ -125,27 +132,44 @@ class DynamoFactStore:
                 yield from page["Items"]
 
 
+def _check_repeat(stored: Item, fact: Fact) -> AddResult:
+    if _to_fact(stored) != fact:
+        raise FactConflict(f"{fact.event_id} is already recorded with other content")
+    return AddResult.EXISTS
+
+
 def _shard(event_id: str) -> int:
     return hashlib.sha256(event_id.encode()).digest()[0] % SHARDS
+
+
+def _gate(event_id: str) -> int:
+    # Other bytes than the shard uses, so that the two are independent.
+    return int.from_bytes(hashlib.sha256(event_id.encode()).digest()[1:3]) % GATES
 
 
 def _partition(window_id: str, shard: int) -> str:
     return f"FACT#{window_id}#{shard:02}"
 
 
-def _gate_key(window_id: str, shard: int) -> dict[str, Any]:
-    return {"pk": {"S": _partition(window_id, shard)}, "sk": {"S": "GATE"}}
+def _gate_key(window_id: str, gate: int) -> dict[str, Any]:
+    return {"pk": {"S": f"GATE#{window_id}#{gate:02}"}, "sk": {"S": "GATE"}}
 
 
 def _window_key(window_id: str) -> dict[str, Any]:
     return {"pk": {"S": f"WINDOW#{window_id}"}, "sk": {"S": "WINDOW"}}
 
 
-def _from_fact(fact: Fact, shard: int) -> Item:
+def _fact_key(fact: Fact) -> dict[str, Any]:
     return {
-        "pk": {"S": _partition(fact.window_id, shard)},
+        "pk": {"S": _partition(fact.window_id, _shard(fact.event_id))},
         # The same key for both kinds, so that a capture and a row cannot share an event ID.
         "sk": {"S": f"FACT#{fact.event_id}"},
+    }
+
+
+def _from_fact(fact: Fact) -> Item:
+    return {
+        **_fact_key(fact),
         "kind": {"S": "capture" if isinstance(fact, PaymentCaptured) else "row"},
         **_from_fields(fact),
     }

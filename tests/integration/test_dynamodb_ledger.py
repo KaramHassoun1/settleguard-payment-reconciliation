@@ -45,6 +45,8 @@ def test_retry_after_a_lost_response_finds_the_entry(
         pytest.param(cancelled("TransactionConflict", "None"), id="entry"),
         pytest.param(cancelled("None", "TransactionConflict"), id="payment"),
         pytest.param(client_error("TransactionInProgressException"), id="in progress"),
+        pytest.param(cancelled("ThrottlingError", "None"), id="throttled"),
+        pytest.param(cancelled("None", "ProvisionedThroughputExceeded"), id="over capacity"),
     ],
 )
 def test_contention_is_retried_with_growing_delays(
@@ -122,7 +124,7 @@ def test_contention_that_never_ends_is_raised_after_eight_attempts(
     [
         pytest.param(cancelled("ValidationError", "None"), id="other reason"),
         pytest.param(
-            cancelled("ThrottlingError", "ConditionalCheckFailed"), id="entry state unknown"
+            cancelled("ValidationError", "ConditionalCheckFailed"), id="entry state unknown"
         ),
         pytest.param(client_error("ResourceNotFoundException"), id="other error"),
     ],
