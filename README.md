@@ -212,7 +212,7 @@ Details and method:
 | 4 | LLM evaluation, failure drills, dashboards | Not built |
 
 The design for milestone 1 is in
-[docs/superpowers/specs](docs/superpowers/specs/2026-12-27-milestone-1-local-core-design.md).
+[docs/design/milestone-1-local-core.md](docs/design/milestone-1-local-core.md).
 
 ## License
 

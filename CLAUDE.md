@@ -3,8 +3,9 @@
 Reconciles payment provider settlement files against a double-entry ledger. The goal is proof that
 it never double-posts.
 
-- Spec: `docs/superpowers/specs/2026-12-27-milestone-1-local-core-design.md`
-- Plan: `docs/superpowers/plans/2026-12-27-milestone-1-local-core.md`
+Each milestone has a design document in `docs/design/`, named after the milestone. It is the authority
+on what to build. Implementation plans are working notes: keep them in `.superpowers/`, which git
+ignores.
 
 ## Rules
 
