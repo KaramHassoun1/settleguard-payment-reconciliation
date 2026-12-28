@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from settleguard.adapters.sqlite.queue import SqliteQueue
 from settleguard.application.codec import to_json
 from settleguard.application.ports import PostResult
+from settleguard.application.windows import close_window
 from settleguard.application.worker import (
     PERMANENT_ERRORS,
     DrainReport,
@@ -254,16 +256,17 @@ def test_the_hook_runs_before_each_acknowledgement() -> None:
 
 def test_one_message_can_be_handled_without_the_loop() -> None:
     facts, ledger = InMemoryFactStore(), InMemoryLedger()
+    close_action = partial(close_window, facts, ledger)
     capture = to_json(PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30))
     close = to_json(WindowClosed("close", "w1", 1, 0))
 
-    assert handle_message(close, facts, ledger) is False
-    assert handle_message(capture, facts, ledger) is True
-    assert handle_message(close, facts, ledger) is True
+    assert handle_message(close, facts, close_action) is False
+    assert handle_message(capture, facts, close_action) is True
+    assert handle_message(close, facts, close_action) is True
     assert len(ledger.entries()) == 1
     with pytest.raises(PERMANENT_ERRORS) as unreadable:
-        handle_message("not json", facts, ledger)
+        handle_message("not json", facts, close_action)
     assert dead_letter_reason(unreadable.value).startswith("JSONDecodeError: ")
     with pytest.raises(PERMANENT_ERRORS) as late:
-        handle_message(capture.replace("c1", "c2"), facts, ledger)
+        handle_message(capture.replace("c1", "c2"), facts, close_action)
     assert dead_letter_reason(late.value).startswith("LateFact: ")
