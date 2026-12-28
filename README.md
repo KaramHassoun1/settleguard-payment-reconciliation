@@ -6,8 +6,8 @@
 SettleGuard reconciles a payment provider's settlement rows against a double-entry ledger. It is
 built so that redelivered, reordered and interrupted processing does not post a payment twice.
 
-It is a portfolio project. Milestone 1 runs on one machine, against DynamoDB Local, with no AWS
-account and no LLM. The data is synthetic.
+Milestone 1 runs on one machine, against DynamoDB Local, with no AWS account and no LLM. The data is
+synthetic.
 
 ## What it does
 
@@ -212,7 +212,7 @@ Details and method:
 | 4 | LLM evaluation, failure drills, dashboards | Not built |
 
 The design for milestone 1 is in
-[docs/superpowers/specs](docs/superpowers/specs/2026-12-27-milestone-1-local-core-design.md).
+[docs/design/milestone-1-local-core.md](docs/design/milestone-1-local-core.md).
 
 ## License
 

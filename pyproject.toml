@@ -30,7 +30,7 @@ skip_covered = true
 
 [tool.ruff]
 line-length = 100
-# Specs and plans hold illustrative snippets; keep the formatter out of them.
+# Design documents may hold illustrative snippets; keep the formatter out of them.
 extend-exclude = ["docs"]
 
 [tool.ruff.lint]
