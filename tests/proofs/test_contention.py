@@ -18,13 +18,14 @@ from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.application.parts import split
 from settleguard.application.ports import FactStore, Ledger, PostResult
-from settleguard.application.windows import close_window, record_fact
+from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
 from settleguard.domain.errors import PostingConflict
 from settleguard.domain.journal import Entry
 from settleguard.synthetic.generator import Dataset, generate
 from tests.contention import ContendedClient
-from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of, facts_of
+from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, digest_of, facts_of
 
 WRITERS = 20
 
@@ -91,6 +92,33 @@ def test_a_window_closes_while_its_facts_are_redelivered_without_a_pause(
             stop.set()
         assert [redelivery.result() for redelivery in redeliveries] == [0] * (WRITERS - 1)
 
+    assert digest_of(ledger) == digest_of_a_quiet_run(data)
+
+
+@pytest.mark.db
+def test_two_workers_that_post_the_same_part_at_once_give_the_ledger_of_a_quiet_run(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    data = generate(8, 100)
+    contended = ContendedClient(client)
+    facts, ledger = stores_on(contended, table_name)
+    with ThreadPoolExecutor(WRITERS) as pool:
+        assert all(pool.map(partial(record_fact, facts), facts_of(data)))
+    assert close_in_parts(facts, RecordingSender(), data.close)
+    [part] = split(data.close)
+    contended.conflicts = 0
+    start = Barrier(2)
+
+    def post() -> None:
+        start.wait()
+        post_part(facts, ledger, part)
+
+    with ThreadPoolExecutor(2) as pool:
+        for posting in [pool.submit(post) for _ in range(2)]:
+            posting.result()
+
+    assert contended.conflicts > 0
+    assert facts.posted_parts("w1") == {part}
     assert digest_of(ledger) == digest_of_a_quiet_run(data)
 
 

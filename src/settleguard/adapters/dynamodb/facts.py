@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from settleguard.adapters.dynamodb.transactions import Item, transact
+from settleguard.application.parts import Part, bucket_of
 from settleguard.application.ports import AddResult, Fact
 from settleguard.domain.errors import FactConflict
 from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
@@ -68,20 +69,22 @@ class DynamoFactStore:
 
     def counts(self, window_id: str) -> tuple[int, int]:
         kinds = {"capture": 0, "row": 0}
-        for item in self._query(window_id, ProjectionExpression="kind"):
+        for item in self._query_facts(window_id, ProjectionExpression="kind"):
             kinds[item["kind"]["S"]] += 1
         return kinds["capture"], kinds["row"]
 
     def load(self, window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
-        captures: list[PaymentCaptured] = []
-        rows: list[SettlementRow] = []
-        for item in self._query(window_id):
-            fact = _to_fact(item)
-            if isinstance(fact, PaymentCaptured):
-                captures.append(fact)
-            else:
-                rows.append(fact)
-        return captures, rows
+        return _by_kind(self._query_facts(window_id))
+
+    def load_part(self, part: Part) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
+        first, last = part.buckets
+        # A filter: the rest of the window is read and paid for, but not received.
+        items = self._query_facts(
+            part.window_id,
+            {":first": {"N": str(first)}, ":last": {"N": str(last)}},
+            FilterExpression="ref_bucket BETWEEN :first AND :last",
+        )
+        return _by_kind(items)
 
     def closed_window(self, window_id: str) -> WindowClosed | None:
         item = self._get(_window_key(window_id))
@@ -100,6 +103,14 @@ class DynamoFactStore:
         if closed.expected_counts != event.expected_counts:
             raise FactConflict(f"window {event.window_id} is already closed with other counts")
 
+    def mark_posted(self, part: Part) -> None:
+        # The item is derived from the part alone, so writing again replaces like with like.
+        self._client.put_item(TableName=self._table, Item=_from_part(part))
+
+    def posted_parts(self, window_id: str) -> set[Part]:
+        items = self._query(_window_partition(window_id), "PART#")
+        return {_to_part(window_id, item) for item in items}
+
     def _get(self, key: dict[str, Any]) -> Item | None:
         response = self._client.get_item(TableName=self._table, Key=key, ConsistentRead=True)
         return response.get("Item")
@@ -114,22 +125,30 @@ class DynamoFactStore:
             }
         }
 
-    def _query(self, window_id: str, **options: Any) -> Iterator[Item]:
-        """Every fact of the window, from every page of every shard."""
-        paginator = self._client.get_paginator("query")
+    def _query_facts(
+        self, window_id: str, values: Item | None = None, **options: Any
+    ) -> Iterator[Item]:
+        """Every fact of the window that the options let through, from every shard."""
         for shard in range(SHARDS):
-            pages = paginator.paginate(
-                TableName=self._table,
-                KeyConditionExpression="pk = :pk AND begins_with(sk, :fact)",
-                ExpressionAttributeValues={
-                    ":pk": {"S": _partition(window_id, shard)},
-                    ":fact": {"S": "FACT#"},
-                },
-                ConsistentRead=True,
-                **options,
-            )
-            for page in pages:
-                yield from page["Items"]
+            yield from self._query(_partition(window_id, shard), "FACT#", values, **options)
+
+    def _query(
+        self, partition: str, prefix: str, values: Item | None = None, **options: Any
+    ) -> Iterator[Item]:
+        """The items of a partition whose sort key starts with the prefix, from every page."""
+        pages = self._client.get_paginator("query").paginate(
+            TableName=self._table,
+            KeyConditionExpression="pk = :pk AND begins_with(sk, :prefix)",
+            ExpressionAttributeValues={
+                ":pk": {"S": partition},
+                ":prefix": {"S": prefix},
+                **(values or {}),
+            },
+            ConsistentRead=True,
+            **options,
+        )
+        for page in pages:
+            yield from page["Items"]
 
 
 def _check_repeat(stored: Item, fact: Fact) -> AddResult:
@@ -155,8 +174,12 @@ def _gate_key(window_id: str, gate: int) -> dict[str, Any]:
     return {"pk": {"S": f"GATE#{window_id}#{gate:02}"}, "sk": {"S": "GATE"}}
 
 
+def _window_partition(window_id: str) -> str:
+    return f"WINDOW#{window_id}"
+
+
 def _window_key(window_id: str) -> dict[str, Any]:
-    return {"pk": {"S": f"WINDOW#{window_id}"}, "sk": {"S": "WINDOW"}}
+    return {"pk": {"S": _window_partition(window_id)}, "sk": {"S": "WINDOW"}}
 
 
 def _fact_key(fact: Fact) -> dict[str, Any]:
@@ -171,6 +194,8 @@ def _from_fact(fact: Fact) -> Item:
     return {
         **_fact_key(fact),
         "kind": {"S": "capture" if isinstance(fact, PaymentCaptured) else "row"},
+        # What a part of a window is selected by. The name `bucket` is reserved in DynamoDB.
+        "ref_bucket": {"N": str(bucket_of(fact.payment_ref))},
         **_from_fields(fact),
     }
 
@@ -196,6 +221,17 @@ def _to_fact(item: Item) -> Fact:
     )
 
 
+def _by_kind(items: Iterable[Item]) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
+    captures: list[PaymentCaptured] = []
+    rows: list[SettlementRow] = []
+    for fact in map(_to_fact, items):
+        if isinstance(fact, PaymentCaptured):
+            captures.append(fact)
+        else:
+            rows.append(fact)
+    return captures, rows
+
+
 def _from_window(event: WindowClosed) -> Item:
     return {**_window_key(event.window_id), **_from_fields(event)}
 
@@ -207,6 +243,19 @@ def _to_window(item: Item) -> WindowClosed:
         expected_captures=int(item["expected_captures"]["N"]),
         expected_rows=int(item["expected_rows"]["N"]),
     )
+
+
+def _from_part(part: Part) -> Item:
+    return {
+        "pk": {"S": _window_partition(part.window_id)},
+        "sk": {"S": f"PART#{part.count:05}#{part.index:05}"},
+        "part_index": {"N": str(part.index)},
+        "part_count": {"N": str(part.count)},
+    }
+
+
+def _to_part(window_id: str, item: Item) -> Part:
+    return Part(window_id, int(item["part_index"]["N"]), int(item["part_count"]["N"]))
 
 
 def _from_fields(event: Fact | WindowClosed) -> Item:

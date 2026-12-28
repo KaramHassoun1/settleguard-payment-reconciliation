@@ -2,61 +2,34 @@
 
 import threading
 import time
-from collections.abc import Iterable
 from dataclasses import replace
 
 import pytest
 
-from settleguard.application.ports import Fact, Ledger, PostResult
+from settleguard.application.ports import Fact, PostResult
 from settleguard.application.windows import close_window, record_fact
 from settleguard.domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
-from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from settleguard.domain.events import PaymentCaptured, WindowClosed
 from settleguard.domain.journal import Entry, trial_balance
-from settleguard.domain.matching import ReconException, match
+from settleguard.domain.matching import match
 from settleguard.domain.refs import make_ref
 from settleguard.synthetic.generator import generate
-from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of, facts_of
+from tests.fakes import (
+    AddsBeforeClosing,
+    InMemoryFactStore,
+    InMemoryLedger,
+    Interrupted,
+    InterruptedLedger,
+    LosesFacts,
+    digest_of,
+    facts_of,
+    is_empty,
+    stored,
+)
 
 DATA = generate(1, 100)
 SMALL = generate(2, 20)
 LATE = PaymentCaptured("late", "w1", make_ref(9999), 500, "USD", 10)
-
-
-class Interrupted(Exception):
-    """Stands for a process that stops part way."""
-
-
-class InterruptedLedger(InMemoryLedger):
-    """Stops at the given write, counting entries and exceptions."""
-
-    def __init__(self, stop_at: int) -> None:
-        super().__init__()
-        self.stop_at = stop_at
-        self.writes = 0
-
-    def _count(self) -> None:
-        self.writes += 1
-        if self.writes == self.stop_at:
-            raise Interrupted
-
-    def post(self, entry: Entry) -> PostResult:
-        self._count()
-        return super().post(entry)
-
-    def put_exception(self, e: ReconException) -> None:
-        self._count()
-        super().put_exception(e)
-
-
-def stored(facts: Iterable[Fact]) -> InMemoryFactStore:
-    store = InMemoryFactStore()
-    for fact in facts:
-        assert record_fact(store, fact)
-    return store
-
-
-def is_empty(ledger: Ledger) -> bool:
-    return not (ledger.entries() or ledger.payment_statuses() or ledger.exceptions())
 
 
 # Closing
@@ -155,20 +128,11 @@ def test_a_close_that_another_worker_overtakes_is_not_a_conflict() -> None:
     assert close_window(facts, ledger, close) is True
 
 
-class LosesFacts(InMemoryFactStore):
-    """Breaks its contract: a stored fact is missing when the window is loaded."""
-
-    def load(self, window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
-        return [], []
-
-    def counts(self, window_id: str) -> tuple[int, int]:
-        return 1, 0
-
-
 def test_facts_lost_after_closing_are_an_error_and_not_a_reason_to_wait() -> None:
-    ledger = InMemoryLedger()
+    facts, ledger = LosesFacts(), InMemoryLedger()
+    record_fact(facts, LATE)
     with pytest.raises(RuntimeError):
-        close_window(LosesFacts(), ledger, WindowClosed("close", "w1", 1, 0))
+        close_window(facts, ledger, WindowClosed("close", "w1", 1, 0))
     assert is_empty(ledger)
 
 
@@ -236,16 +200,8 @@ def test_a_reused_id_is_a_conflict_before_and_after_close() -> None:
         record_fact(facts, reused)
 
 
-class AddsBeforeClosing(InMemoryFactStore):
-    """Another worker records one more fact between the count and the close."""
-
-    def mark_closed(self, event: WindowClosed) -> None:
-        self.add(LATE)
-        super().mark_closed(event)
-
-
 def test_an_extra_fact_accepted_just_before_the_close_is_an_overflow() -> None:
-    facts, ledger = AddsBeforeClosing(), InMemoryLedger()
+    facts, ledger = AddsBeforeClosing(LATE), InMemoryLedger()
     for fact in facts_of(DATA):
         record_fact(facts, fact)
     for _ in range(2):

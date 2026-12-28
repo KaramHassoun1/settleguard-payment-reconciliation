@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from threading import Barrier
 from typing import Any, cast
 
@@ -15,9 +16,10 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from settleguard.adapters.dynamodb.client import make_client
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.codec import to_json
+from settleguard.application.codec import part_from_json, to_json
+from settleguard.application.parts import Part
 from settleguard.application.ports import AddResult, Fact, FactStore, Ledger
-from settleguard.application.windows import close_window, record_fact
+from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
 from settleguard.application.worker import DrainReport, drain
 from settleguard.domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
 from settleguard.domain.events import (
@@ -33,7 +35,15 @@ from settleguard.domain.journal import capture_entry, settlement_entry
 from settleguard.domain.matching import Match, ReasonCode, ReconException
 from settleguard.domain.refs import make_ref
 from settleguard.synthetic.generator import Dataset, generate
-from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of, facts_of
+from tests.fakes import (
+    InMemoryFactStore,
+    InMemoryLedger,
+    InMemoryQueue,
+    RecordingSender,
+    digest_of,
+    facts_of,
+    stored,
+)
 from tests.faults import FaultyClient, cancelled
 
 pytestmark = pytest.mark.db
@@ -100,12 +110,41 @@ def test_a_payment_captured_in_two_windows_stops_the_second(
     assert digest_of(ledger) == before
 
 
-def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None:
+def test_thousands_of_rows_that_share_a_reference_are_posted_in_parts(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    shared = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    other = PaymentCaptured("c2", "w1", make_ref(2), 1000, "USD", 30)
+    rows = [
+        SettlementRow(f"r{n:04}".ljust(MAX_ID_BYTES, "x"), "w1", shared.payment_ref, n, 0, n, "USD")
+        for n in range(5000)
+    ]
+    everything: list[Fact] = [shared, other, *rows]
+    close = WindowClosed("close", "w1", 2, len(rows))
+    facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
+    with ThreadPoolExecutor(8) as pool:
+        assert all(pool.map(partial(record_fact, facts), everything))
+
+    sender = RecordingSender()
+    assert close_in_parts(facts, sender, close, facts_per_part=1000)
+    parts = [part_from_json(message.body) for message in sender.messages]
+    assert len(parts) == 6
+    for part in parts:
+        post_part(facts, ledger, part)
+
+    in_memory = InMemoryLedger()
+    assert close_window(stored(everything), in_memory, close, workers=1)
+    assert digest_of(ledger) == digest_of(in_memory)
+    assert facts.posted_parts("w1") == set(parts)
+
+
+def client_that_reads_one_item_per_page() -> tuple[DynamoDBClient, list[tuple[str, bool]]]:
+    """Also returns a list that collects each read: its name, and whether it is consistent."""
     client = make_client()
     reads: list[tuple[str, bool]] = []
 
     def one_item_per_page(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
-        if model.name == "TransactWriteItems":
+        if model.name in ("TransactWriteItems", "PutItem"):
             return
         # DynamoDB Local always returns the latest data, so the requests are checked instead.
         reads.append((model.name, params.get("ConsistentRead", False)))
@@ -113,6 +152,11 @@ def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None
             params["Limit"] = 1
 
     client.meta.events.register("before-parameter-build.dynamodb", one_item_per_page)
+    return client, reads
+
+
+def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None:
+    client, reads = client_that_reads_one_item_per_page()
     facts = DynamoFactStore(client, table_name)
     data = generate(1, 30)
     for fact in facts_of(data):
@@ -130,6 +174,33 @@ def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None
     assert (len(rows), set(rows)) == (len(data.rows), set(data.rows))
     # Two reads of every fact, one fact at a time.
     assert len(reads) >= 2 * (len(data.captures) + len(data.rows))
+    assert set(reads) == {("Query", True)}
+
+
+def test_part_reads_are_consistent_and_cover_every_page(table_name: str) -> None:
+    client, reads = client_that_reads_one_item_per_page()
+    facts = DynamoFactStore(client, table_name)
+    data = generate(1, 30)
+    for fact in facts_of(data):
+        facts.add(fact)
+    parts = [Part("w1", index, 3) for index in range(3)]
+    for part in parts:
+        facts.mark_posted(part)
+
+    for part in parts:
+        reads.clear()
+        captures, rows = facts.load_part(part)
+        expected_captures = {c for c in data.captures if part.holds(c.payment_ref)}
+        expected_rows = {r for r in data.rows if part.holds(r.payment_ref)}
+        assert (len(captures), set(captures)) == (len(expected_captures), expected_captures)
+        assert (len(rows), set(rows)) == (len(expected_rows), expected_rows)
+        # A page is counted before it is filtered, so every fact of the window takes one read.
+        assert len(reads) >= len(data.captures) + len(data.rows)
+        assert set(reads) == {("Query", True)}
+
+    reads.clear()
+    assert facts.posted_parts("w1") == set(parts)
+    assert len(reads) >= len(parts)
     assert set(reads) == {("Query", True)}
 
 

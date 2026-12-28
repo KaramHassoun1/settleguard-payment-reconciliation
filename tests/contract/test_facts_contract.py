@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 
+from settleguard.application.parts import BUCKETS, Part, bucket_of
 from settleguard.application.ports import AddResult, Fact, FactStore
 from settleguard.domain.errors import FactConflict
 from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
@@ -128,3 +129,75 @@ def test_closing_with_other_counts_is_a_conflict(facts: FactStore, other: Window
     with pytest.raises(FactConflict):
         facts.mark_closed(other)
     assert facts.closed_window("w1") == CLOSE
+
+
+def test_the_parts_of_a_window_hold_every_fact_once(facts: FactStore) -> None:
+    captures = [replace(CAPTURE, event_id=f"c{n}", payment_ref=make_ref(n)) for n in range(80)]
+    claims = [make_ref(1), "", "Zahlung-ü", "支払い-1", "PAY-garbled"]
+    rows = [
+        replace(ROW, event_id=f"r{n}", payment_ref=claims[n % 5] if n < 40 else make_ref(n))
+        for n in range(120)
+    ]
+    elsewhere = replace(CAPTURE, window_id="w2")
+    everything: list[Fact] = [*captures, *rows, elsewhere]
+    with ThreadPoolExecutor(8) as pool:
+        assert set(pool.map(facts.add, everything)) == {AddResult.ADDED}
+
+    for count in (1, 5):
+        parts = [Part("w1", index, count) for index in range(count)]
+        loaded = [facts.load_part(part) for part in parts]
+        for part, (part_captures, part_rows) in zip(parts, loaded, strict=True):
+            assert part_captures
+            assert part_rows
+            refs = [c.payment_ref for c in part_captures] + [r.payment_ref for r in part_rows]
+            assert all(map(part.holds, refs))
+        loaded_captures = [capture for part_captures, _ in loaded for capture in part_captures]
+        loaded_rows = [row for _, part_rows in loaded for row in part_rows]
+        assert (len(loaded_captures), set(loaded_captures)) == (80, set(captures))
+        assert (len(loaded_rows), set(loaded_rows)) == (120, set(rows))
+    assert facts.load_part(Part("w2", 0, 1)) == ([elsewhere], [])
+    assert facts.load_part(Part("w3", 0, 1)) == ([], [])
+
+
+def test_a_part_includes_its_first_and_its_last_bucket(facts: FactStore) -> None:
+    facts.add(CAPTURE)
+    facts.add(ROW)
+    # With as many parts as buckets, a part is one bucket, which is both its first and its last.
+    bucket = bucket_of(CAPTURE.payment_ref)
+    assert facts.load_part(Part("w1", bucket, BUCKETS)) == ([CAPTURE], [ROW])
+    for neighbour in (bucket - 1, bucket + 1):
+        assert facts.load_part(Part("w1", neighbour, BUCKETS)) == ([], [])
+
+
+def test_posted_parts_are_remembered_per_window(facts: FactStore) -> None:
+    assert facts.posted_parts("w1") == set()
+    first, last = Part("w1", 0, 2), Part("w1", BUCKETS - 1, BUCKETS)
+    facts.mark_posted(first)
+    facts.mark_posted(first)
+    assert facts.posted_parts("w1") == {first}
+    # The same number of another split is another part.
+    facts.mark_posted(Part("w1", 0, 3))
+    facts.mark_posted(last)
+    facts.mark_posted(Part("w2", 1, 2))
+    assert facts.posted_parts("w1") == {first, Part("w1", 0, 3), last}
+    assert facts.posted_parts("w2") == {Part("w2", 1, 2)}
+    assert facts.posted_parts("w3") == set()
+
+
+def test_recording_a_part_changes_neither_facts_nor_the_closed_window(facts: FactStore) -> None:
+    facts.add(CAPTURE)
+    facts.add(ROW)
+    facts.mark_posted(Part("w1", 0, 2))
+    # The window is still open, as far as facts are concerned.
+    assert facts.closed_window("w1") is None
+    late = replace(ROW, event_id="r2")
+    assert facts.add(late) is AddResult.ADDED
+
+    close = replace(CLOSE, expected_rows=2)
+    facts.mark_closed(close)
+    facts.mark_posted(Part("w1", 1, 2))
+    assert facts.closed_window("w1") == close
+    assert facts.counts("w1") == (1, 2)
+    captures, rows = facts.load("w1")
+    assert (captures, set(rows)) == ([CAPTURE], {ROW, late})
+    assert facts.posted_parts("w1") == {Part("w1", 0, 2), Part("w1", 1, 2)}
