@@ -106,7 +106,7 @@ def test_a_known_entry_decides_even_if_the_payment_is_contended(
     assert ledger.entries() == [cap]
 
 
-def test_contention_that_never_ends_is_raised_after_eight_attempts(
+def test_contention_that_never_ends_is_raised_after_twelve_attempts(
     client: DynamoDBClient, table_name: str, cap: Entry
 ) -> None:
     fault = cancelled("TransactionConflict", "None")
@@ -115,8 +115,14 @@ def test_contention_that_never_ends_is_raised_after_eight_attempts(
     with pytest.raises(ClientError) as raised:
         ledger.post(cap)
     assert raised.value is fault
-    assert (faulty.calls, len(sleeps)) == (8, 7)
+    assert (faulty.calls, len(sleeps)) == (12, 11)
     assert ledger.entries() == []
+    # The delays double up to 1.28 s, and each is then made up to twice as long.
+    shortest = [0.02, 0.04, 0.08, 0.16, 0.32, 0.64, *[1.28] * 5]
+    for delay, least in zip(sleeps, shortest, strict=True):
+        assert least <= delay <= 2 * least
+    # Also the longest ones differ, so that competing writers do not meet again.
+    assert len(set(sleeps)) == len(sleeps)
 
 
 @pytest.mark.parametrize(

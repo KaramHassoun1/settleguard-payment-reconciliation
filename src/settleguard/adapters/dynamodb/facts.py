@@ -22,7 +22,7 @@ from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClos
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient
-    from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
+    from mypy_boto3_dynamodb.type_defs import QueryOutputTypeDef, TransactWriteItemTypeDef
 
 # Spreads the facts of one window over several partitions, so that none of them is hot.
 SHARDS = 16
@@ -68,23 +68,31 @@ class DynamoFactStore:
         return _check_repeat(refusal.stored, fact)
 
     def counts(self, window_id: str) -> tuple[int, int]:
-        kinds = {"capture": 0, "row": 0}
-        for item in self._query_facts(window_id, ProjectionExpression="kind"):
-            kinds[item["kind"]["S"]] += 1
-        return kinds["capture"], kinds["row"]
+        # DynamoDB counts, because the function that closes a window has only a minute.
+        captures = facts = 0
+        for page in self._fact_pages(
+            window_id,
+            {":capture": {"S": "capture"}},
+            FilterExpression="kind = :capture",
+            Select="COUNT",
+        ):
+            captures += page["Count"]
+            # Counted before the filter, so rows are in it too.
+            facts += page["ScannedCount"]
+        return captures, facts - captures
 
     def load(self, window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
-        return _by_kind(self._query_facts(window_id))
+        return _by_kind(_items(self._fact_pages(window_id)))
 
     def load_part(self, part: Part) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
         first, last = part.buckets
         # A filter: the rest of the window is read and paid for, but not received.
-        items = self._query_facts(
+        pages = self._fact_pages(
             part.window_id,
             {":first": {"N": str(first)}, ":last": {"N": str(last)}},
             FilterExpression="ref_bucket BETWEEN :first AND :last",
         )
-        return _by_kind(items)
+        return _by_kind(_items(pages))
 
     def closed_window(self, window_id: str) -> WindowClosed | None:
         item = self._get(_window_key(window_id))
@@ -108,8 +116,8 @@ class DynamoFactStore:
         self._client.put_item(TableName=self._table, Item=_from_part(part))
 
     def posted_parts(self, window_id: str) -> set[Part]:
-        items = self._query(_window_partition(window_id), "PART#")
-        return {_to_part(window_id, item) for item in items}
+        pages = self._pages(_window_partition(window_id), "PART#")
+        return {_to_part(window_id, item) for item in _items(pages)}
 
     def _get(self, key: dict[str, Any]) -> Item | None:
         response = self._client.get_item(TableName=self._table, Key=key, ConsistentRead=True)
@@ -125,18 +133,18 @@ class DynamoFactStore:
             }
         }
 
-    def _query_facts(
+    def _fact_pages(
         self, window_id: str, values: Item | None = None, **options: Any
-    ) -> Iterator[Item]:
-        """Every fact of the window that the options let through, from every shard."""
+    ) -> Iterator[QueryOutputTypeDef]:
+        """Every page of the window's facts that the options let through, from every shard."""
         for shard in range(SHARDS):
-            yield from self._query(_partition(window_id, shard), "FACT#", values, **options)
+            yield from self._pages(_partition(window_id, shard), "FACT#", values, **options)
 
-    def _query(
+    def _pages(
         self, partition: str, prefix: str, values: Item | None = None, **options: Any
-    ) -> Iterator[Item]:
-        """The items of a partition whose sort key starts with the prefix, from every page."""
-        pages = self._client.get_paginator("query").paginate(
+    ) -> Iterable[QueryOutputTypeDef]:
+        """Every page of the items of a partition whose sort key starts with the prefix."""
+        return self._client.get_paginator("query").paginate(
             TableName=self._table,
             KeyConditionExpression="pk = :pk AND begins_with(sk, :prefix)",
             ExpressionAttributeValues={
@@ -147,8 +155,11 @@ class DynamoFactStore:
             ConsistentRead=True,
             **options,
         )
-        for page in pages:
-            yield from page["Items"]
+
+
+def _items(pages: Iterable[QueryOutputTypeDef]) -> Iterator[Item]:
+    for page in pages:
+        yield from page["Items"]
 
 
 def _check_repeat(stored: Item, fact: Fact) -> AddResult:

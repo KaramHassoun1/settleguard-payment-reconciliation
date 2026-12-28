@@ -162,19 +162,43 @@ def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None
     for fact in facts_of(data):
         facts.add(fact)
     facts.closed_window("w1")
+    total = len(data.captures) + len(data.rows)
     # One lookup before each fact is written, and one of the window.
-    assert reads == [("GetItem", True)] * (len(data.captures) + len(data.rows) + 1)
-    # So that the gates are there to be ignored.
+    assert reads == [("GetItem", True)] * (total + 1)
+    # A close counts and loads the facts of a window that is already closed.
     facts.mark_closed(data.close)
-    reads.clear()
 
+    reads.clear()
     assert facts.counts("w1") == (len(data.captures), len(data.rows))
+    # Every fact once, one at a time. Each of the 16 shards can end with an empty page.
+    assert total <= len(reads) <= total + 16
+    assert set(reads) == {("Query", True)}
+
+    reads.clear()
     captures, rows = facts.load("w1")
     assert (len(captures), set(captures)) == (len(data.captures), set(data.captures))
     assert (len(rows), set(rows)) == (len(data.rows), set(data.rows))
-    # Two reads of every fact, one fact at a time.
-    assert len(reads) >= 2 * (len(data.captures) + len(data.rows))
+    assert total <= len(reads) <= total + 16
     assert set(reads) == {("Query", True)}
+
+
+def test_counting_receives_no_facts(table_name: str) -> None:
+    client = make_client()
+    received: list[int] = []
+
+    def see(parsed: dict[str, Any], **_: Any) -> None:
+        received.append(len(parsed.get("Items", [])))
+
+    client.meta.events.register("after-call.dynamodb.Query", see)
+    facts = DynamoFactStore(client, table_name)
+    data = generate(1, 30)
+    for fact in facts_of(data):
+        facts.add(fact)
+
+    assert facts.counts("w1") == (len(data.captures), len(data.rows))
+
+    # One page for each shard, and nothing on any of them.
+    assert received == [0] * 16
 
 
 def test_part_reads_are_consistent_and_cover_every_page(table_name: str) -> None:
@@ -244,6 +268,33 @@ def test_closing_writes_every_gate_in_one_transaction(table_name: str) -> None:
     for gate in range(99):
         key = {"pk": {"S": f"GATE#w1#{gate:02}"}, "sk": {"S": "GATE"}}
         assert "Item" in client.get_item(TableName=table_name, Key=key)
+
+
+class EmptyTable:
+    """Stands in for DynamoDB. Holds nothing, and keeps the gates of every transaction."""
+
+    def __init__(self) -> None:
+        self.gates: set[str] = set()
+
+    def get_item(self, **_: Any) -> Any:
+        return {}
+
+    def transact_write_items(self, **request: Any) -> None:
+        for action in request["TransactItems"]:
+            [details] = action.values()
+            partition = details.get("Key", details.get("Item"))["pk"]["S"]
+            if partition.startswith("GATE#"):
+                self.gates.add(partition)
+
+
+def test_facts_spread_over_every_gate() -> None:
+    writing, closing = EmptyTable(), EmptyTable()
+    facts = DynamoFactStore(cast(DynamoDBClient, writing), "table")
+    for number in range(3000):
+        facts.add(replace(FACT, event_id=f"c{number}"))
+    DynamoFactStore(cast(DynamoDBClient, closing), "table").mark_closed(CLOSE)
+
+    assert writing.gates == closing.gates == {f"GATE#w1#{gate:02}" for gate in range(99)}
 
 
 @pytest.mark.parametrize("closed", [False, True])

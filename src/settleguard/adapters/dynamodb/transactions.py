@@ -13,8 +13,12 @@ if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient
     from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
 
-MAX_ATTEMPTS = 8
+# With the delays below, about 15 seconds of waiting at most. Throttling can last that long, and a
+# message that fails comes back only after minutes.
+MAX_ATTEMPTS = 12
 FIRST_DELAY_SECONDS = 0.02
+# Before the jitter, which can double it.
+MAX_DELAY_SECONDS = 1.28
 
 # Reasons that pass with time. The AWS SDK does not retry a transaction cancelled for any of them.
 _TEMPORARY_REASONS = {"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"}
@@ -61,7 +65,7 @@ def transact(
                 raise
         # The jitter keeps competing writers from meeting again.
         jitter = random.uniform(1, 2)  # noqa: S311 - not a secret
-        sleep(FIRST_DELAY_SECONDS * 2 ** (attempt - 1) * jitter)
+        sleep(min(MAX_DELAY_SECONDS, FIRST_DELAY_SECONDS * 2 ** (attempt - 1)) * jitter)
         attempt += 1
 
 
