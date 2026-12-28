@@ -2,6 +2,9 @@
 name = "settleguard"
 version = "0.1.0"
 description = "Payment reconciliation engine that never double-posts"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "boto3>=1.45.8",
@@ -17,13 +20,43 @@ pythonpath = ["."]
 addopts = ["--strict-markers", "--strict-config"]
 markers = ["db: needs DynamoDB Local"]
 
+[tool.coverage.run]
+source = ["settleguard"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 95
+skip_covered = true
+
 [tool.ruff]
 line-length = 100
 # Specs and plans hold illustrative snippets; keep the formatter out of them.
 extend-exclude = ["docs"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+select = [
+    "E", "F", "W", "I", "UP", "B", "SIM", "RUF",
+    "BLE",  # no blind except
+    "C4",   # comprehensions
+    "DTZ",  # no naive datetimes
+    "FURB", # modern idioms
+    "PERF", # needless work in loops
+    "PGH",  # no blanket type: ignore or noqa
+    "PIE",  # needless code
+    "PT",   # pytest style
+    "PTH",  # pathlib over os.path
+    "RET",  # clear returns
+    "S",    # security
+]
+ignore = [
+    "PT011", # many tests check that a value is refused, not how the message is worded
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert, shuffle with seeded randomness, and start their own worker processes.
+"tests/**" = ["S101", "S311", "S603"]
+# The generator must be repeatable, so it uses seeded randomness.
+"src/settleguard/synthetic/**" = ["S311"]
 
 [tool.mypy]
 strict = true
@@ -61,6 +94,8 @@ dev = [
     "import-linter>=2.18",
     "mypy>=2.5.0",
     "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "pytest-xdist>=3.9.0",
     "ruff>=0.17.8",
+    "zizmor>=1.33.1",
 ]
