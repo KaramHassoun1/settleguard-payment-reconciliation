@@ -14,6 +14,7 @@ import pytest
 
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.adapters.sqs.sender import SendFailed
 from settleguard.application.codec import to_json
 from settleguard.application.deliveries import REASON
 from settleguard.application.parts import split
@@ -195,6 +196,28 @@ def test_a_ledger_that_fails_now_and_then_gives_the_same_ledger(run: Run) -> Non
     check(run, pipeline, DATA)
 
 
+@runs(memory=10, dynamodb=1)
+def test_sends_that_fail_now_and_then_give_the_same_ledger(run: Run) -> None:
+    # Everything once and without repeats, so that nothing makes up for a message that is lost.
+    pipeline = run.pipeline(repeats=0)
+    facts = facts_of(DATA)
+    random.Random(run.seed).shuffle(facts)
+    # What fails is the copy of the close, which has to wait for the second file, then the lines of
+    # that file, and then the parts. The seed decides how much of each send still goes through.
+    pipeline.events.failing_sends = {2, 4}
+    pipeline.parts.failing_sends = {1}
+
+    pipeline.upload("inbox/a.jsonl", jsonl([*facts[:60], DATA.close]))
+    pipeline.run(until=0)
+    assert pipeline.events.failed_sends == 1
+    assert [message.body for message in pipeline.events.messages()] == [to_json(DATA.close)]
+    pipeline.upload("inbox/b.jsonl", jsonl(facts[60:]))
+    pipeline.run()
+
+    assert (pipeline.events.failed_sends, pipeline.parts.failed_sends) == (2, 1)
+    check(run, pipeline, DATA)
+
+
 @runs(memory=3)
 def test_a_window_that_misses_a_fact_ends_as_a_dead_letter_and_can_be_sent_back(run: Run) -> None:
     # Without repeats, as each copy of a waiting close would wait and be repeated by itself.
@@ -351,6 +374,23 @@ def test_a_message_that_keeps_failing_moves_to_the_dead_letters_of_the_imitated_
 
     assert len(queue) == 0
     assert dead_letters.messages() == [message]
+
+
+def test_a_failing_send_to_the_imitated_queue_loses_at_least_one_message() -> None:
+    messages = [OutgoingMessage(str(number)) for number in range(5)]
+    accepted = set()
+    for seed in range(50):
+        queue = new_queue(seed=seed)
+        queue.failing_sends = {2}
+        queue.send(messages)
+        queue.send([])
+        with pytest.raises(SendFailed):
+            queue.send(messages)
+        accepted.add(len(queue) - 5)
+        queue.send(messages)
+        assert queue.failed_sends == 1
+
+    assert accepted == {0, 1, 2, 3, 4}
 
 
 def test_a_delayed_message_cannot_be_received_early() -> None:

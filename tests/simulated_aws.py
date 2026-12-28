@@ -12,6 +12,7 @@ from threading import Lock
 from typing import NamedTuple, cast
 from urllib.parse import quote_plus
 
+from settleguard.adapters.sqs.sender import SendFailed
 from settleguard.application.parts import FACTS_PER_PART
 from settleguard.application.ports import FactStore, Ledger, OutgoingMessage
 from settleguard.entrypoints.lambdas import (
@@ -105,6 +106,7 @@ class StandardQueue:
     follows the AWS documentation and was not checked on AWS.
 
     It is kinder than SQS where
+    - a send that SQS would accept never fails, unless `failing_sends` names it,
     - a batch is settled before the next one is received, so no message is with two functions at
       once,
     - a message is repeated only once, and never within the batch that holds it,
@@ -131,25 +133,36 @@ class StandardQueue:
         self._lock = Lock()
         # How many messages were ever sent to it.
         self.sent = 0
+        # The sends that fail for a passing reason, numbered from 1. A send of nothing has no
+        # number, as SqsSender makes no request for it.
+        self.failing_sends: Collection[int] = ()
+        self._sends = 0
+        # How many of them have failed so far.
+        self.failed_sends = 0
 
     def __len__(self) -> int:
         """How many messages it holds, delayed ones included."""
         return len(self._messages)
 
     def send(self, messages: Iterable[OutgoingMessage]) -> None:
-        """Raises Refused at the first message that SQS does not take. Those before it are sent."""
-        for message in messages:
-            _refuse_if_invalid(message)
-            with self._lock:
-                self.sent += 1
-                self._add(
-                    QueuedMessage(
-                        id=f"{self._name}-{self.sent}",
-                        body=message.body,
-                        attributes=dict(message.attributes),
-                        visible_at=self._clock.now + message.delay_seconds,
-                    )
-                )
+        """Raises Refused at the first message that SQS does not take. Those before it are sent.
+
+        Raises SendFailed for a send that is to fail, after some of its messages were sent, or
+        none, but never all.
+        """
+        outgoing = list(messages)
+        if not outgoing:
+            return
+        with self._lock:
+            self._sends += 1
+            fails = self._sends in self.failing_sends
+            accepted = self._rng.randrange(len(outgoing)) if fails else len(outgoing)
+            for message in outgoing[:accepted]:
+                _refuse_if_invalid(message)
+                self._accept(message)
+            if fails:
+                self.failed_sends += 1
+                raise SendFailed(f"{len(outgoing) - accepted} messages were not sent")
 
     def next_visible_at(self) -> int:
         """When the first of its messages can be received, which may be in the past."""
@@ -172,9 +185,10 @@ class StandardQueue:
                     continue
                 message.repeated = True
             if message.receives >= MAX_RECEIVES and self._dead_letters is not None:
-                self._dead_letters.send([_outgoing(message)])
+                # SQS moves it by itself, so this is not a send that could fail.
+                self._dead_letters._accept(_outgoing(message))
             else:
-                self._add(message)
+                self._messages[message.id] = message
 
     def messages(self) -> list[OutgoingMessage]:
         """What it holds, without receiving it."""
@@ -185,8 +199,11 @@ class StandardQueue:
         queue.send(self.messages())
         self._messages.clear()
 
-    def _add(self, message: QueuedMessage) -> None:
-        self._messages[message.id] = message
+    def _accept(self, message: OutgoingMessage) -> None:
+        self.sent += 1
+        id = f"{self._name}-{self.sent}"
+        visible_at = self._clock.now + message.delay_seconds
+        self._messages[id] = QueuedMessage(id, message.body, dict(message.attributes), visible_at)
 
 
 def _outgoing(message: QueuedMessage) -> OutgoingMessage:
@@ -297,15 +314,18 @@ class Pipeline:
         self._inbox.put(name, content)
         self.files.send([OutgoingMessage(notification(name))])
 
-    def run(self) -> None:
+    def run(self, until: int | None = None) -> None:
         """Deliver messages until the three queues are empty. Dead letters stay where they are.
 
-        Raises if that takes longer than SQS keeps a message by default, as a message that comes
-        back for ever would.
+        With `until`, a time of the clock, messages delayed beyond it are left in their queues.
+        Raises if the run takes longer than SQS keeps a message by default, as a message that
+        comes back for ever would.
         """
         while waiting := [function for function in self._functions if len(function.queue)]:
             # Moves on only if nothing can be received now.
             earliest = min(function.queue.next_visible_at() for function in waiting)
+            if until is not None and earliest > until:
+                return
             self.clock.now = max(self.clock.now, earliest)
             if self.clock.now > _RETENTION_SECONDS:
                 raise RuntimeError("messages are left after 4 days")

@@ -7,6 +7,7 @@ from threading import Barrier
 
 import pytest
 
+from settleguard.adapters.sqs.sender import SendFailed
 from settleguard.application.codec import part_to_json, to_json
 from settleguard.application.deliveries import WAITS, wait_seconds
 from settleguard.application.parts import Part
@@ -41,6 +42,14 @@ class Unreachable(InMemoryFactStore):
         if fact.event_id == self._event_id:
             raise ConnectionError("no answer from the table")
         return super().add(fact)
+
+
+class FailingSender(RecordingSender):
+    """Raises as SqsSender does when SQS keeps refusing messages. Sending nothing works."""
+
+    def send(self, messages: Iterable[OutgoingMessage]) -> None:
+        if list(messages):
+            raise SendFailed("1 messages were not sent in 5 attempts: InternalError")
 
 
 class Function:
@@ -227,6 +236,52 @@ def test_a_part_whose_ledger_fails_is_reported() -> None:
     assert function.post(part_to_json(PART)) == failed("m0")
 
     assert function.facts.posted_parts("w1") == set()
+
+
+# A message whose replacement cannot be sent has to come back, or what it asks for is lost.
+
+
+def test_a_waiting_close_comes_back_if_its_copy_cannot_be_sent() -> None:
+    function = Function()
+    function.events = FailingSender()
+
+    assert function.record(*records([to_json(CLOSE), to_json(CAPTURES[0])])) == failed("m0")
+
+
+def test_a_close_comes_back_if_its_parts_cannot_be_sent() -> None:
+    function = Function(stored(CAPTURES))
+    function.parts = FailingSender()
+    close = sqs_record("m0", to_json(CLOSE))
+
+    assert function.record(close) == failed("m0")
+
+    # The window is closed by now, and the parts are still sent.
+    function.parts = RecordingSender()
+    assert function.record(close) == failed()
+    assert function.parts.messages == [OutgoingMessage(part_to_json(PART))]
+
+
+def test_a_bad_event_comes_back_if_it_cannot_be_set_aside() -> None:
+    function = Function()
+    function.dead_letters = FailingSender()
+
+    assert function.record(*records(["not json", to_json(CAPTURES[0])])) == failed("m0")
+
+
+def test_a_bad_part_comes_back_if_it_cannot_be_set_aside() -> None:
+    function = Function()
+    function.dead_letters = FailingSender()
+
+    assert function.post("not json") == failed("m0")
+
+
+@pytest.mark.parametrize("queue", ["events", "dead_letters"])
+def test_a_file_comes_back_if_its_lines_cannot_be_sent(queue: str) -> None:
+    function = Function()
+    setattr(function, queue, FailingSender())
+    function.files.put("inbox/a.jsonl", b"{a}\n{\x00}\n")
+
+    assert function.split(notification("inbox/a.jsonl")) == failed("m0")
 
 
 # The log
