@@ -18,7 +18,7 @@ def make_client(
         endpoint_url=endpoint,
         region_name="us-east-1",
         aws_access_key_id="local",
-        aws_secret_access_key="local",
+        aws_secret_access_key="local",  # noqa: S106 - a dummy; DynamoDB Local accepts any key
         config=Config(max_pool_connections=max_connections, retries={"mode": "standard"}),
     )
 

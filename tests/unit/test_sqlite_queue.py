@@ -34,7 +34,8 @@ def test_acknowledged_and_dead_lettered_messages_stay_gone(path: Path) -> None:
     with closing(SqliteQueue(path)) as queue:
         queue.send(["a", "b", "c"])
         first, second = queue.receive(), queue.receive()
-        assert first is not None and second is not None
+        assert first is not None
+        assert second is not None
         queue.ack(first.id)
         queue.dead_letter(second.id, "broken")
 
@@ -64,7 +65,8 @@ def test_the_id_of_an_acknowledged_message_is_not_reused(path: Path) -> None:
         queue.send(["b"])
         second = queue.receive()
 
-    assert second is not None and second.id != first.id
+    assert second is not None
+    assert second.id != first.id
 
 
 def test_a_send_that_fails_part_way_stores_nothing(path: Path) -> None:

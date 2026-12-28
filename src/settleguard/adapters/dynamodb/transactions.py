@@ -57,7 +57,8 @@ def transact(
             if attempt == MAX_ATTEMPTS:
                 raise
         # The jitter keeps competing writers from meeting again.
-        sleep(FIRST_DELAY_SECONDS * 2 ** (attempt - 1) * random.uniform(1, 2))
+        jitter = random.uniform(1, 2)  # noqa: S311 - not a secret
+        sleep(FIRST_DELAY_SECONDS * 2 ** (attempt - 1) * jitter)
         attempt += 1
 
 

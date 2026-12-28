@@ -100,8 +100,10 @@ def test_facts_are_read_back_for_their_own_window_only(facts: FactStore) -> None
 
     assert facts.counts("w1") == (40, 30)
     loaded_captures, loaded_rows = facts.load("w1")
-    assert len(loaded_captures) == 40 and set(loaded_captures) == set(captures)
-    assert len(loaded_rows) == 30 and set(loaded_rows) == set(rows)
+    assert len(loaded_captures) == 40
+    assert set(loaded_captures) == set(captures)
+    assert len(loaded_rows) == 30
+    assert set(loaded_rows) == set(rows)
     assert facts.counts("w2") == (1, 0)
     assert facts.load("w2") == ([elsewhere], [])
     assert facts.counts("w3") == (0, 0)

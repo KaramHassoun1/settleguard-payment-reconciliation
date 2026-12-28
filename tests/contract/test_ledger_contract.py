@@ -34,7 +34,8 @@ def test_second_post_is_a_no_op(ledger: Ledger, cap: Entry, stl: Entry) -> None:
     before = digest_of(ledger)
     assert ledger.post(stl) is PostResult.ALREADY_POSTED
     assert ledger.post(cap) is PostResult.ALREADY_POSTED
-    assert digest_of(ledger) == before and len(ledger.entries()) == 2
+    assert digest_of(ledger) == before
+    assert len(ledger.entries()) == 2
 
 
 def test_eight_racing_posts_write_once(ledger: Ledger, cap: Entry) -> None:
