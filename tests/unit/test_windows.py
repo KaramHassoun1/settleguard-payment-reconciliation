@@ -6,14 +6,14 @@ from dataclasses import replace
 
 import pytest
 
-from settleguard.application.ports import Fact, PostResult
-from settleguard.application.windows import close_window, record_fact
-from settleguard.domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
-from settleguard.domain.events import PaymentCaptured, WindowClosed
-from settleguard.domain.journal import Entry, trial_balance
-from settleguard.domain.matching import match
-from settleguard.domain.refs import make_ref
-from settleguard.synthetic.generator import generate
+from application.ports import Fact, PostResult
+from application.windows import close_window, record_fact
+from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
+from domain.events import PaymentCaptured, WindowClosed
+from domain.journal import Entry, trial_balance
+from domain.matching import match
+from domain.refs import make_ref
+from synthetic.generator import generate
 from tests.fakes import (
     AddsBeforeClosing,
     InMemoryFactStore,

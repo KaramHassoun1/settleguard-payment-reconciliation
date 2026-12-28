@@ -8,18 +8,18 @@ passes through leaves the message unacknowledged.
 from collections.abc import Callable
 from enum import StrEnum, auto
 
-from settleguard.application.codec import part_from_json
-from settleguard.application.messages import REASON as REASON
-from settleguard.application.messages import dead_letter
-from settleguard.application.ports import FactStore, Ledger, MessageSender, OutgoingMessage
-from settleguard.application.windows import post_part
-from settleguard.application.worker import (
+from application.codec import part_from_json
+from application.messages import REASON as REASON
+from application.messages import dead_letter
+from application.ports import FactStore, Ledger, MessageSender, OutgoingMessage
+from application.windows import post_part
+from application.worker import (
     PERMANENT_ERRORS,
     dead_letter_reason,
     handle_message,
     read_body,
 )
-from settleguard.domain.events import WindowClosed
+from domain.events import WindowClosed
 
 # With the delays of `wait_seconds`, about 24 hours.
 MAX_WAITS = 100

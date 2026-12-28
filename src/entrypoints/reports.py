@@ -3,7 +3,7 @@
 from collections import defaultdict
 from collections.abc import Iterable
 
-from settleguard.domain.journal import Entry, trial_balance
+from domain.journal import Entry, trial_balance
 
 
 def balances_to_zero(entries: Iterable[Entry]) -> bool:

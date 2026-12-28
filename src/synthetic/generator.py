@@ -7,15 +7,15 @@ two can be checked against each other.
 import random
 from dataclasses import dataclass, replace
 
-from settleguard.domain.events import (
+from domain.events import (
     CURRENCIES,
     Event,
     PaymentCaptured,
     SettlementRow,
     WindowClosed,
 )
-from settleguard.domain.matching import ReasonCode, ReconException
-from settleguard.domain.refs import make_ref
+from domain.matching import ReasonCode, ReconException
+from domain.refs import make_ref
 
 MIN_ROWS = 20
 

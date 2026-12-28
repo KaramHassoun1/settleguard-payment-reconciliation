@@ -2,7 +2,7 @@
 
 import re
 
-from settleguard.application.ports import OutgoingMessage
+from application.ports import OutgoingMessage
 
 # Below the 1 MiB of SQS, to leave room for attributes.
 MAX_BODY_BYTES = 1_000_000

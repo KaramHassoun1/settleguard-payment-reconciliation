@@ -1,8 +1,8 @@
 """Check a deployed stack with a generated window, or list what is left after deleting one.
 
-    python -m settleguard.entrypoints.aws_check run [--rows N] [--seed N] [--stack NAME]
+    python -m entrypoints.aws_check run [--rows N] [--seed N] [--stack NAME]
         [--timeout-minutes N] [--json PATH]
-    python -m settleguard.entrypoints.aws_check leftovers [--stack NAME]
+    python -m entrypoints.aws_check leftovers [--stack NAME]
 
 This calls AWS, with the credentials and the Region of the environment. `run` uploads files to the
 stack, waits until every part of the window is posted, and compares the ledger with the expected
@@ -29,13 +29,13 @@ from typing import NamedTuple
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from settleguard.application.codec import to_json
-from settleguard.application.parts import split
-from settleguard.application.ports import Fact, Ledger
-from settleguard.domain.digest import ledger_digest
-from settleguard.domain.journal import STATUS_CHANGES, Entry, capture_entry, settlement_entry
-from settleguard.domain.matching import ReconException, match
-from settleguard.entrypoints.deployed_stack import (
+from application.codec import to_json
+from application.parts import split
+from application.ports import Fact, Ledger
+from domain.digest import ledger_digest
+from domain.journal import STATUS_CHANGES, Entry, capture_entry, settlement_entry
+from domain.matching import ReconException, match
+from entrypoints.deployed_stack import (
     METRICS,
     CannotRun,
     Deployment,
@@ -44,8 +44,8 @@ from settleguard.entrypoints.deployed_stack import (
     find_leftovers,
     is_temporary,
 )
-from settleguard.entrypoints.reports import balances_to_zero, verdict
-from settleguard.synthetic.generator import MIN_ROWS, Dataset, generate
+from entrypoints.reports import balances_to_zero, verdict
+from synthetic.generator import MIN_ROWS, Dataset, generate
 
 DEFAULT_ROWS = 1_000
 DEFAULT_STACK = "SettleGuard"
@@ -467,7 +467,7 @@ def _utc_now() -> datetime:
 
 
 def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="python -m settleguard.entrypoints.aws_check")
+    parser = argparse.ArgumentParser(prog="python -m entrypoints.aws_check")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="post a generated window and check the ledger")
     run.add_argument("--rows", type=int, default=DEFAULT_ROWS, help="settlement rows to upload")

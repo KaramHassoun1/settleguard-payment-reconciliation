@@ -3,7 +3,7 @@ from typing import Any
 
 import pytest
 
-from settleguard.domain.events import (
+from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
@@ -11,7 +11,7 @@ from settleguard.domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from settleguard.domain.refs import make_ref
+from domain.refs import make_ref
 
 REF = make_ref(1)
 

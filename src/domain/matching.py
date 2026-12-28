@@ -6,8 +6,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
-from settleguard.domain.events import PaymentCaptured, SettlementRow
-from settleguard.domain.refs import is_valid_ref
+from domain.events import PaymentCaptured, SettlementRow
+from domain.refs import is_valid_ref
 
 
 class ReasonCode(StrEnum):

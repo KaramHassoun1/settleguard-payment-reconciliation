@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from settleguard.adapters.sqlite.queue import SqliteQueue
+from adapters.sqlite.queue import SqliteQueue
 
 
 @pytest.fixture

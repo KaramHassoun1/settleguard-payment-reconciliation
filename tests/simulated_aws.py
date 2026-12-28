@@ -12,10 +12,10 @@ from threading import Lock
 from typing import NamedTuple, cast
 from urllib.parse import quote_plus
 
-from settleguard.adapters.sqs.sender import SendFailed
-from settleguard.application.parts import FACTS_PER_PART
-from settleguard.application.ports import FactStore, Ledger, OutgoingMessage
-from settleguard.entrypoints.lambdas import (
+from adapters.sqs.sender import SendFailed
+from application.parts import FACTS_PER_PART
+from application.ports import FactStore, Ledger, OutgoingMessage
+from entrypoints.lambdas import (
     BatchResponse,
     SqsEvent,
     SqsRecord,

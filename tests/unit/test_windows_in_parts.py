@@ -6,15 +6,15 @@ from dataclasses import replace
 
 import pytest
 
-from settleguard.application.codec import part_from_json, part_to_json
-from settleguard.application.parts import Part, split
-from settleguard.application.ports import Fact, FactStore, OutgoingMessage
-from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
-from settleguard.domain.errors import FactConflict, PostingConflict, WindowOverflow
-from settleguard.domain.events import PaymentCaptured, WindowClosed
-from settleguard.domain.journal import capture_entry
-from settleguard.domain.refs import make_ref
-from settleguard.synthetic.generator import Dataset, generate
+from application.codec import part_from_json, part_to_json
+from application.parts import Part, split
+from application.ports import Fact, FactStore, OutgoingMessage
+from application.windows import close_in_parts, close_window, post_part, record_fact
+from domain.errors import FactConflict, PostingConflict, WindowOverflow
+from domain.events import PaymentCaptured, WindowClosed
+from domain.journal import capture_entry
+from domain.refs import make_ref
+from synthetic.generator import Dataset, generate
 from tests.fakes import (
     AddsBeforeClosing,
     InMemoryFactStore,

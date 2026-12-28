@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from settleguard.adapters.sqlite.queue import SqliteQueue
-from settleguard.application.ports import Message, MessageQueue
+from adapters.sqlite.queue import SqliteQueue
+from application.ports import Message, MessageQueue
 from tests.fakes import InMemoryQueue
 
 

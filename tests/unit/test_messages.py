@@ -4,14 +4,14 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from settleguard.application.messages import (
+from application.messages import (
     MAX_ATTRIBUTE_CHARS,
     MAX_BODY_BYTES,
     can_carry,
     dead_letter,
     escape,
 )
-from settleguard.application.ports import OutgoingMessage
+from application.ports import OutgoingMessage
 
 # Surrogates too, which `st.text()` leaves out and which a JSON body can hold.
 ANY_TEXT = st.text(st.characters(exclude_categories=()))

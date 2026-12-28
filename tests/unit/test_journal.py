@@ -4,17 +4,17 @@ from typing import Any
 
 import pytest
 
-from settleguard.domain.digest import ledger_digest
-from settleguard.domain.events import PaymentCaptured, SettlementRow
-from settleguard.domain.journal import (
+from domain.digest import ledger_digest
+from domain.events import PaymentCaptured, SettlementRow
+from domain.journal import (
     Entry,
     Line,
     capture_entry,
     settlement_entry,
     trial_balance,
 )
-from settleguard.domain.matching import Match, ReasonCode, ReconException
-from settleguard.domain.refs import make_ref
+from domain.matching import Match, ReasonCode, ReconException
+from domain.refs import make_ref
 
 REF = make_ref(1)
 CAPTURE = PaymentCaptured("c1", "w1", REF, 1000, "USD", 30)

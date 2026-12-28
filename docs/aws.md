@@ -221,7 +221,7 @@ This uploads a generated window, shuffled and with repeats. It waits until the w
 compares the ledger with the expected one. In the repository root:
 
 ```sh
-uv run python -m settleguard.entrypoints.aws_check run --rows 1000 --json ~/settleguard-1000.json
+uv run python -m entrypoints.aws_check run --rows 1000 --json ~/settleguard-1000.json
 ```
 
 Expect a few minutes, of which 3 are a fixed wait for the metrics. Progress is printed on the way.
@@ -281,7 +281,7 @@ echo $AWS_REGION $AWS_DEFAULT_REGION
 Then, in the repository root:
 
 ```sh
-uv run python -m settleguard.entrypoints.aws_check leftovers
+uv run python -m entrypoints.aws_check leftovers
 ```
 
 It should say `Nothing is left of SettleGuard in us-east-1.` Otherwise it lists what it found:
@@ -300,7 +300,7 @@ are close to the estimate. The design expects conflicts to add up to about a ten
 Do step 3 again, including the confirmation of the alerts. Then, in the repository root:
 
 ```sh
-uv run python -m settleguard.entrypoints.aws_check run --rows 200000 --json ~/settleguard-200000.json
+uv run python -m entrypoints.aws_check run --rows 200000 --json ~/settleguard-200000.json
 ```
 
 How long this takes is not known. It can be over an hour even if all is well, so the check waits up

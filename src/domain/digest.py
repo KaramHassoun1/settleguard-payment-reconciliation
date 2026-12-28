@@ -5,8 +5,8 @@ import json
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 
-from settleguard.domain.journal import Entry
-from settleguard.domain.matching import ReconException
+from domain.journal import Entry
+from domain.matching import ReconException
 
 
 def ledger_digest(

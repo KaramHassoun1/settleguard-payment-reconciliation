@@ -21,7 +21,7 @@ from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
-from settleguard.entrypoints import lambdas
+from entrypoints import lambdas
 
 _SRC = Path(__file__).resolve().parents[3] / "src"
 

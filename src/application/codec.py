@@ -8,8 +8,8 @@ import json
 from dataclasses import asdict
 from typing import Any
 
-from settleguard.application.parts import Part
-from settleguard.domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from application.parts import Part
+from domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
 
 _TYPES: dict[str, type[Event]] = {
     "payment_captured": PaymentCaptured,

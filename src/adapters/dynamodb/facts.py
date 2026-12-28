@@ -14,11 +14,11 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
-from settleguard.adapters.dynamodb.transactions import Item, transact
-from settleguard.application.parts import Part, bucket_of
-from settleguard.application.ports import AddResult, Fact
-from settleguard.domain.errors import FactConflict
-from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from adapters.dynamodb.transactions import Item, transact
+from application.parts import Part, bucket_of
+from application.ports import AddResult, Fact
+from domain.errors import FactConflict
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient

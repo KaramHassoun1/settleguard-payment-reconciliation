@@ -5,7 +5,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from settleguard.application.ports import Message
+from application.ports import Message
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (

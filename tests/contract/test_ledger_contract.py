@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from settleguard.application.ports import Ledger, PostResult
-from settleguard.domain.errors import PostingConflict
-from settleguard.domain.journal import Entry, Line
-from settleguard.domain.matching import ReasonCode, ReconException
+from application.ports import Ledger, PostResult
+from domain.errors import PostingConflict
+from domain.journal import Entry, Line
+from domain.matching import ReasonCode, ReconException
 from tests.fakes import digest_of
 
 

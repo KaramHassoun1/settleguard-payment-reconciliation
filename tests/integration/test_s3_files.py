@@ -6,9 +6,9 @@ from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from mypy_boto3_s3 import S3Client
 
-from settleguard.adapters.aws import s3_client
-from settleguard.adapters.s3.files import S3Files, created_names
-from settleguard.application.files import SplitReport, split_file
+from adapters.aws import s3_client
+from adapters.s3.files import S3Files, created_names
+from application.files import SplitReport, split_file
 from tests.fakes import RecordingSender
 from tests.simulated_aws import S3_TEST_MESSAGE, notification
 

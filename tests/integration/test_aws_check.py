@@ -24,18 +24,18 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
-from settleguard.adapters import aws as clients
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.s3.files import S3Files
-from settleguard.application.codec import from_json
-from settleguard.application.ports import FactStore, Ledger
-from settleguard.domain.events import Event, PaymentCaptured, SettlementRow
-from settleguard.domain.journal import Entry
-from settleguard.domain.matching import ReasonCode, ReconException
-from settleguard.domain.refs import is_valid_ref, make_ref
-from settleguard.entrypoints import aws_check, deployed_stack
-from settleguard.synthetic.generator import generate
+from adapters import aws as clients
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.s3.files import S3Files
+from application.codec import from_json
+from application.ports import FactStore, Ledger
+from domain.events import Event, PaymentCaptured, SettlementRow
+from domain.journal import Entry
+from domain.matching import ReasonCode, ReconException
+from domain.refs import is_valid_ref, make_ref
+from entrypoints import aws_check, deployed_stack
+from synthetic.generator import generate
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of
 from tests.simulated_aws import Pipeline
 
@@ -1115,7 +1115,7 @@ def test_leftovers_of_a_stack_with_another_name(
 @pytest.mark.parametrize("command", ["run", "leftovers"])
 def test_without_credentials_it_says_so(no_credentials: None, command: str) -> None:
     done = subprocess.run(
-        [sys.executable, "-m", "settleguard.entrypoints.aws_check", command],
+        [sys.executable, "-m", "entrypoints.aws_check", command],
         env=os.environ,
         capture_output=True,
         text=True,

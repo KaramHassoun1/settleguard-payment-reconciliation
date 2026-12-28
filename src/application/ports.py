@@ -5,10 +5,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from typing import Protocol
 
-from settleguard.application.parts import Part
-from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from settleguard.domain.journal import Entry
-from settleguard.domain.matching import ReconException
+from application.parts import Part
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.journal import Entry
+from domain.matching import ReconException
 
 Fact = PaymentCaptured | SettlementRow
 

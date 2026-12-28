@@ -7,15 +7,15 @@ from threading import Barrier, Event, Lock
 
 import pytest
 
-from settleguard.adapters.sqs.sender import SendFailed
-from settleguard.application.codec import part_to_json, to_json
-from settleguard.application.deliveries import WAITS, wait_seconds
-from settleguard.application.parts import Part
-from settleguard.application.ports import AddResult, Fact, OutgoingMessage, PostResult
-from settleguard.domain.events import PaymentCaptured, WindowClosed
-from settleguard.domain.journal import Entry
-from settleguard.domain.refs import make_ref
-from settleguard.entrypoints.lambdas import (
+from adapters.sqs.sender import SendFailed
+from application.codec import part_to_json, to_json
+from application.deliveries import WAITS, wait_seconds
+from application.parts import Part
+from application.ports import AddResult, Fact, OutgoingMessage, PostResult
+from domain.events import PaymentCaptured, WindowClosed
+from domain.journal import Entry
+from domain.refs import make_ref
+from entrypoints.lambdas import (
     BatchResponse,
     SqsEvent,
     SqsRecord,

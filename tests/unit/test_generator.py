@@ -4,10 +4,10 @@ import sys
 
 import pytest
 
-from settleguard.domain.events import PaymentCaptured, SettlementRow
-from settleguard.domain.matching import ReasonCode, match
-from settleguard.domain.refs import is_valid_ref, make_ref
-from settleguard.synthetic.generator import Dataset, generate
+from domain.events import PaymentCaptured, SettlementRow
+from domain.matching import ReasonCode, match
+from domain.refs import is_valid_ref, make_ref
+from synthetic.generator import Dataset, generate
 
 
 def facts(data: Dataset) -> list[PaymentCaptured | SettlementRow]:
@@ -25,9 +25,7 @@ def test_same_seed_same_data() -> None:
 
 def test_same_seed_same_data_in_another_process() -> None:
     # String hashing differs between processes, so iterating a set would show up here.
-    script = (
-        "from settleguard.synthetic.generator import generate; print(repr(generate(7, 500).rows))"
-    )
+    script = "from synthetic.generator import generate; print(repr(generate(7, 500).rows))"
     outputs = {
         subprocess.check_output(
             [sys.executable, "-c", script], env={**os.environ, "PYTHONHASHSEED": hash_seed}

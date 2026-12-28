@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from settleguard.application.codec import part_to_json, to_json
-from settleguard.application.deliveries import (
+from application.codec import part_to_json, to_json
+from application.deliveries import (
     MAX_WAITS,
     REASON,
     WAITS,
@@ -14,14 +14,14 @@ from settleguard.application.deliveries import (
     deliver_part,
     wait_seconds,
 )
-from settleguard.application.messages import MAX_ATTRIBUTE_CHARS, can_carry
-from settleguard.application.parts import Part
-from settleguard.application.ports import OutgoingMessage, PostResult
-from settleguard.application.windows import close_window
-from settleguard.application.worker import PERMANENT_ERRORS
-from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from settleguard.domain.journal import Entry
-from settleguard.domain.refs import make_ref
+from application.messages import MAX_ATTRIBUTE_CHARS, can_carry
+from application.parts import Part
+from application.ports import OutgoingMessage, PostResult
+from application.windows import close_window
+from application.worker import PERMANENT_ERRORS
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.journal import Entry
+from domain.refs import make_ref
 from tests.fakes import (
     InMemoryFactStore,
     InMemoryLedger,

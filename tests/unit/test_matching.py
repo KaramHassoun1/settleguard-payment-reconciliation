@@ -6,9 +6,9 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from settleguard.domain.events import PaymentCaptured, SettlementRow
-from settleguard.domain.matching import Match, MatchResult, ReasonCode, ReconException, match
-from settleguard.domain.refs import make_ref
+from domain.events import PaymentCaptured, SettlementRow
+from domain.matching import Match, MatchResult, ReasonCode, ReconException, match
+from domain.refs import make_ref
 
 Expected = list[tuple[ReasonCode, tuple[str, ...]]]
 

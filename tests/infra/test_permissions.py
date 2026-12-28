@@ -6,12 +6,12 @@ from typing import Any
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from settleguard.adapters.dynamodb.client import make_client
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.codec import to_json
-from settleguard.entrypoints.lambdas import SqsEvent, handle_events, handle_parts
-from settleguard.synthetic.generator import generate
+from adapters.dynamodb.client import make_client
+from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.ledger import DynamoLedger
+from application.codec import to_json
+from entrypoints.lambdas import SqsEvent, handle_events, handle_parts
+from synthetic.generator import generate
 from tests.fakes import RecordingSender, facts_of
 from tests.infra.synthesized import SynthesizedStack
 from tests.simulated_aws import sqs_record

@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from settleguard.entrypoints import bench, lambdas
+from entrypoints import bench, lambdas
 from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack, arn, as_list, key, names_in, ref
 
 SRC = Path(__file__).parents[2] / "src"
@@ -436,7 +436,7 @@ def test_functions_get_the_environment_the_handlers_read(
 
 def test_every_handler_name_is_a_real_function(system: SynthesizedStack) -> None:
     for name, (_, properties) in system.functions().items():
-        assert properties["Handler"] == f"settleguard.entrypoints.lambdas.{name}"
+        assert properties["Handler"] == f"entrypoints.lambdas.{name}"
         module, _, attribute = properties["Handler"].rpartition(".")
         assert inspect.isfunction(getattr(importlib.import_module(module), attribute))
 

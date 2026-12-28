@@ -5,8 +5,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-from settleguard.domain.events import PaymentCaptured
-from settleguard.domain.matching import Match
+from domain.events import PaymentCaptured
+from domain.matching import Match
 
 type Side = Literal["D", "C"]
 type EntryKind = Literal["capture", "settlement"]
