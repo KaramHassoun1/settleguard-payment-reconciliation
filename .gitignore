@@ -9,4 +9,6 @@ __pycache__/
 .import_linter_cache/
 .claude/
 dist/
+node_modules/
+cdk.out/
 .coverage*

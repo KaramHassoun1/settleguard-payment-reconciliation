@@ -1,4 +1,4 @@
-"""Conditional transactions that are retried while they compete with others."""
+"""Conditional transactions that are retried while they compete with others or are throttled."""
 
 from __future__ import annotations
 
@@ -13,8 +13,15 @@ if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient
     from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
 
-MAX_ATTEMPTS = 8
+# With the delays below, about 15 seconds of waiting at most. Throttling can last that long, and a
+# message that fails comes back only after minutes.
+MAX_ATTEMPTS = 12
 FIRST_DELAY_SECONDS = 0.02
+# Before the jitter, which can double it.
+MAX_DELAY_SECONDS = 1.28
+
+# Reasons that pass with time. The AWS SDK does not retry a transaction cancelled for any of them.
+_TEMPORARY_REASONS = {"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"}
 
 type Item = Mapping[str, Any]
 
@@ -48,8 +55,8 @@ def transact(
             codes = [reason["Code"] for reason in reasons]
             if codes and codes[0] == "ConditionalCheckFailed":
                 return Refusal(0, reasons[0]["Item"])
-            # Checked before the other conditions, because a conflict can hide a repeated write.
-            if not _is_contention(error, codes):
+            # Checked before the other conditions, because these can hide a repeated write.
+            if not _is_temporary(error, codes):
                 if "ConditionalCheckFailed" in codes and codes[0] == "None":
                     action = codes.index("ConditionalCheckFailed")
                     return Refusal(action, reasons[action].get("Item", {}))
@@ -58,11 +65,11 @@ def transact(
                 raise
         # The jitter keeps competing writers from meeting again.
         jitter = random.uniform(1, 2)  # noqa: S311 - not a secret
-        sleep(FIRST_DELAY_SECONDS * 2 ** (attempt - 1) * jitter)
+        sleep(min(MAX_DELAY_SECONDS, FIRST_DELAY_SECONDS * 2 ** (attempt - 1)) * jitter)
         attempt += 1
 
 
-def _is_contention(error: ClientError, codes: list[str]) -> bool:
+def _is_temporary(error: ClientError, codes: list[str]) -> bool:
     if error.response["Error"]["Code"] == "TransactionInProgressException":
         return True
-    return "TransactionConflict" in codes
+    return not _TEMPORARY_REASONS.isdisjoint(codes)

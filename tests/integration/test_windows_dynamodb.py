@@ -2,24 +2,26 @@
 
 import random
 import time
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from threading import Barrier
 from typing import Any, cast
 
 import pytest
-from botocore.exceptions import ClientError
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.client import make_client
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.codec import to_json
+from settleguard.application.codec import part_from_json, to_json
+from settleguard.application.parts import Part
 from settleguard.application.ports import AddResult, Fact, FactStore, Ledger
-from settleguard.application.windows import close_window, record_fact
+from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
 from settleguard.application.worker import DrainReport, drain
-from settleguard.domain.errors import LateFact, PostingConflict, WindowOverflow
+from settleguard.domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
 from settleguard.domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
@@ -33,7 +35,15 @@ from settleguard.domain.journal import capture_entry, settlement_entry
 from settleguard.domain.matching import Match, ReasonCode, ReconException
 from settleguard.domain.refs import make_ref
 from settleguard.synthetic.generator import Dataset, generate
-from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of, facts_of
+from tests.fakes import (
+    InMemoryFactStore,
+    InMemoryLedger,
+    InMemoryQueue,
+    RecordingSender,
+    digest_of,
+    facts_of,
+    stored,
+)
 from tests.faults import FaultyClient, cancelled
 
 pytestmark = pytest.mark.db
@@ -100,12 +110,41 @@ def test_a_payment_captured_in_two_windows_stops_the_second(
     assert digest_of(ledger) == before
 
 
-def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None:
+def test_thousands_of_rows_that_share_a_reference_are_posted_in_parts(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    shared = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    other = PaymentCaptured("c2", "w1", make_ref(2), 1000, "USD", 30)
+    rows = [
+        SettlementRow(f"r{n:04}".ljust(MAX_ID_BYTES, "x"), "w1", shared.payment_ref, n, 0, n, "USD")
+        for n in range(5000)
+    ]
+    everything: list[Fact] = [shared, other, *rows]
+    close = WindowClosed("close", "w1", 2, len(rows))
+    facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
+    with ThreadPoolExecutor(8) as pool:
+        assert all(pool.map(partial(record_fact, facts), everything))
+
+    sender = RecordingSender()
+    assert close_in_parts(facts, sender, close, facts_per_part=1000)
+    parts = [part_from_json(message.body) for message in sender.messages]
+    assert len(parts) == 6
+    for part in parts:
+        post_part(facts, ledger, part)
+
+    in_memory = InMemoryLedger()
+    assert close_window(stored(everything), in_memory, close, workers=1)
+    assert digest_of(ledger) == digest_of(in_memory)
+    assert facts.posted_parts("w1") == set(parts)
+
+
+def client_that_reads_one_item_per_page() -> tuple[DynamoDBClient, list[tuple[str, bool]]]:
+    """Also returns a list that collects each read: its name, and whether it is consistent."""
     client = make_client()
     reads: list[tuple[str, bool]] = []
 
     def one_item_per_page(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
-        if model.name == "TransactWriteItems":
+        if model.name in ("TransactWriteItems", "PutItem"):
             return
         # DynamoDB Local always returns the latest data, so the requests are checked instead.
         reads.append((model.name, params.get("ConsistentRead", False)))
@@ -113,22 +152,79 @@ def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None
             params["Limit"] = 1
 
     client.meta.events.register("before-parameter-build.dynamodb", one_item_per_page)
+    return client, reads
+
+
+def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None:
+    client, reads = client_that_reads_one_item_per_page()
     facts = DynamoFactStore(client, table_name)
     data = generate(1, 30)
     for fact in facts_of(data):
         facts.add(fact)
     facts.closed_window("w1")
-    assert reads == [("GetItem", True)]
-    # So that the gates are there to be ignored.
+    total = len(data.captures) + len(data.rows)
+    # One lookup before each fact is written, and one of the window.
+    assert reads == [("GetItem", True)] * (total + 1)
+    # A close counts and loads the facts of a window that is already closed.
     facts.mark_closed(data.close)
-    reads.clear()
 
+    reads.clear()
     assert facts.counts("w1") == (len(data.captures), len(data.rows))
+    # Every fact once, one at a time. Each of the 16 shards can end with an empty page.
+    assert total <= len(reads) <= total + 16
+    assert set(reads) == {("Query", True)}
+
+    reads.clear()
     captures, rows = facts.load("w1")
     assert (len(captures), set(captures)) == (len(data.captures), set(data.captures))
     assert (len(rows), set(rows)) == (len(data.rows), set(data.rows))
-    # Two reads of every fact, one fact at a time.
-    assert len(reads) >= 2 * (len(data.captures) + len(data.rows))
+    assert total <= len(reads) <= total + 16
+    assert set(reads) == {("Query", True)}
+
+
+def test_counting_receives_no_facts(table_name: str) -> None:
+    client = make_client()
+    received: list[int] = []
+
+    def see(parsed: dict[str, Any], **_: Any) -> None:
+        received.append(len(parsed.get("Items", [])))
+
+    client.meta.events.register("after-call.dynamodb.Query", see)
+    facts = DynamoFactStore(client, table_name)
+    data = generate(1, 30)
+    for fact in facts_of(data):
+        facts.add(fact)
+
+    assert facts.counts("w1") == (len(data.captures), len(data.rows))
+
+    # One page for each shard, and nothing on any of them.
+    assert received == [0] * 16
+
+
+def test_part_reads_are_consistent_and_cover_every_page(table_name: str) -> None:
+    client, reads = client_that_reads_one_item_per_page()
+    facts = DynamoFactStore(client, table_name)
+    data = generate(1, 30)
+    for fact in facts_of(data):
+        facts.add(fact)
+    parts = [Part("w1", index, 3) for index in range(3)]
+    for part in parts:
+        facts.mark_posted(part)
+
+    for part in parts:
+        reads.clear()
+        captures, rows = facts.load_part(part)
+        expected_captures = {c for c in data.captures if part.holds(c.payment_ref)}
+        expected_rows = {r for r in data.rows if part.holds(r.payment_ref)}
+        assert (len(captures), set(captures)) == (len(expected_captures), expected_captures)
+        assert (len(rows), set(rows)) == (len(expected_rows), expected_rows)
+        # A page is counted before it is filtered, so every fact of the window takes one read.
+        assert len(reads) >= len(data.captures) + len(data.rows)
+        assert set(reads) == {("Query", True)}
+
+    reads.clear()
+    assert facts.posted_parts("w1") == set(parts)
+    assert len(reads) >= len(parts)
     assert set(reads) == {("Query", True)}
 
 
@@ -140,15 +236,116 @@ def store_on(faulty: FaultyClient, table: str) -> DynamoFactStore:
     return DynamoFactStore(cast(DynamoDBClient, faulty), table, sleep=lambda _: None)
 
 
+class ActsFirst(FaultyClient):
+    """Another worker acts just before each write is sent, and so after the lookup."""
+
+    def __init__(
+        self,
+        client: DynamoDBClient,
+        action: Callable[[], object],
+        faults: Iterable[Exception] = (),
+    ) -> None:
+        super().__init__(client, faults)
+        self._action = action
+
+    def transact_write_items(self, **request: Any) -> Any:
+        self._action()
+        return super().transact_write_items(**request)
+
+
+def test_closing_writes_every_gate_in_one_transaction(table_name: str) -> None:
+    transactions: list[int] = []
+
+    def count_actions(params: dict[str, Any], **_: Any) -> None:
+        transactions.append(len(params["TransactItems"]))
+
+    client = make_client()
+    client.meta.events.register("before-parameter-build.dynamodb.TransactWriteItems", count_actions)
+    DynamoFactStore(client, table_name).mark_closed(CLOSE)
+
+    # The window and its gates, which is as many as one transaction can hold.
+    assert transactions == [100]
+    for gate in range(99):
+        key = {"pk": {"S": f"GATE#w1#{gate:02}"}, "sk": {"S": "GATE"}}
+        assert "Item" in client.get_item(TableName=table_name, Key=key)
+
+
+class EmptyTable:
+    """Stands in for DynamoDB. Holds nothing, and keeps the gates of every transaction."""
+
+    def __init__(self) -> None:
+        self.gates: set[str] = set()
+
+    def get_item(self, **_: Any) -> Any:
+        return {}
+
+    def transact_write_items(self, **request: Any) -> None:
+        for action in request["TransactItems"]:
+            [details] = action.values()
+            partition = details.get("Key", details.get("Item"))["pk"]["S"]
+            if partition.startswith("GATE#"):
+                self.gates.add(partition)
+
+
+def test_facts_spread_over_every_gate() -> None:
+    writing, closing = EmptyTable(), EmptyTable()
+    facts = DynamoFactStore(cast(DynamoDBClient, writing), "table")
+    for number in range(3000):
+        facts.add(replace(FACT, event_id=f"c{number}"))
+    DynamoFactStore(cast(DynamoDBClient, closing), "table").mark_closed(CLOSE)
+
+    assert writing.gates == closing.gates == {f"GATE#w1#{gate:02}" for gate in range(99)}
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_repeated_fact_is_answered_without_a_transaction(
+    client: DynamoDBClient, table_name: str, closed: bool
+) -> None:
+    facts = DynamoFactStore(client, table_name)
+    facts.add(FACT)
+    if closed:
+        facts.mark_closed(CLOSE)
+    faulty = FaultyClient(client, [])
+    assert store_on(faulty, table_name).add(FACT) is AddResult.EXISTS
+    with pytest.raises(FactConflict):
+        store_on(faulty, table_name).add(replace(FACT, amount_minor=1001))
+    assert faulty.calls == 0
+
+
+def test_a_fact_stored_between_the_lookup_and_the_write_exists(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    facts = DynamoFactStore(client, table_name)
+    faulty = ActsFirst(client, lambda: facts.add(FACT))
+    assert store_on(faulty, table_name).add(FACT) is AddResult.EXISTS
+    assert faulty.calls == 1
+    assert facts.counts("w1") == (1, 0)
+
+
+def test_other_content_stored_between_the_lookup_and_the_write_is_a_conflict(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    facts = DynamoFactStore(client, table_name)
+    faulty = ActsFirst(client, lambda: facts.add(FACT))
+    with pytest.raises(FactConflict):
+        store_on(faulty, table_name).add(replace(FACT, amount_minor=1001))
+    assert faulty.calls == 1
+    assert facts.load("w1") == ([FACT], [])
+
+
 @pytest.mark.parametrize("stored", [False, True])
 def test_a_conflict_that_hides_the_state_of_a_fact_is_retried(
     client: DynamoDBClient, table_name: str, stored: bool
 ) -> None:
     facts = DynamoFactStore(client, table_name)
-    if stored:
-        facts.add(FACT)
-    facts.mark_closed(CLOSE)
-    faulty = FaultyClient(client, [cancelled("TransactionConflict", "ConditionalCheckFailed")])
+
+    def finish_the_window() -> None:
+        if stored:
+            facts.add(FACT)
+        facts.mark_closed(CLOSE)
+
+    fault = cancelled("TransactionConflict", "ConditionalCheckFailed")
+    faulty = ActsFirst(client, finish_the_window, [fault])
     expected = AddResult.EXISTS if stored else AddResult.WINDOW_CLOSED
     assert store_on(faulty, table_name).add(FACT) is expected
     assert faulty.calls == 2
@@ -158,10 +355,9 @@ def test_a_conflict_that_hides_the_state_of_a_fact_is_retried(
 def test_a_fact_in_an_unknown_state_is_not_called_late(
     client: DynamoDBClient, table_name: str
 ) -> None:
-    fault = cancelled("ThrottlingError", "ConditionalCheckFailed")
-    with pytest.raises(ClientError) as raised:
-        store_on(FaultyClient(client, [fault]), table_name).add(FACT)
-    assert raised.value is fault
+    faulty = FaultyClient(client, [cancelled("ThrottlingError", "ConditionalCheckFailed")])
+    assert store_on(faulty, table_name).add(FACT) is AddResult.ADDED
+    assert faulty.calls == 2
 
 
 def test_a_close_that_competes_with_a_fact_is_retried(
@@ -175,21 +371,10 @@ def test_a_close_that_competes_with_a_fact_is_retried(
     assert facts.add(FACT) is AddResult.WINDOW_CLOSED
 
 
-class ClosesFirst(FaultyClient):
-    """Another worker closes the window just before each write is sent."""
-
-    def __init__(self, client: DynamoDBClient, other: DynamoFactStore) -> None:
-        super().__init__(client, [])
-        self._other = other
-
-    def transact_write_items(self, **request: Any) -> Any:
-        self._other.mark_closed(CLOSE)
-        return super().transact_write_items(**request)
-
-
 def test_the_gate_is_checked_by_the_write_itself(client: DynamoDBClient, table_name: str) -> None:
     facts = DynamoFactStore(client, table_name)
-    assert store_on(ClosesFirst(client, facts), table_name).add(FACT) is AddResult.WINDOW_CLOSED
+    faulty = ActsFirst(client, lambda: facts.mark_closed(CLOSE))
+    assert store_on(faulty, table_name).add(FACT) is AddResult.WINDOW_CLOSED
     assert facts.counts("w1") == (0, 0)
 
 

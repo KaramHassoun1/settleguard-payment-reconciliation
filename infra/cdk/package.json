@@ -1,0 +1,9 @@
+{
+  "name": "settleguard-infra",
+  "private": true,
+  "description": "Pins the CDK command. The stacks are written in Python.",
+  "license": "MIT",
+  "devDependencies": {
+    "aws-cdk": "2.1152.0"
+  }
+}

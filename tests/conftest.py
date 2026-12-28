@@ -1,9 +1,12 @@
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from uuid import uuid4
 
+import boto3
 import pytest
 from botocore.exceptions import BotoCoreError
+from moto import mock_aws
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.client import create_table, make_client
@@ -73,3 +76,30 @@ def cap(captured: PaymentCaptured) -> Entry:
 def stl(captured: PaymentCaptured) -> Entry:
     row = SettlementRow("r1", "w1", captured.payment_ref, 1000, 30, 970, "USD")
     return settlement_entry(Match(captured, row))
+
+
+@pytest.fixture
+def no_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Region, but no credentials, wherever the machine keeps real ones."""
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            monkeypatch.delenv(name)
+    for name in ("AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "BOTO_CONFIG"):
+        monkeypatch.setenv(name, os.devnull)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    # Nothing listens there. A request that is sent by mistake does not leave the machine.
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    # A session made earlier would keep the credentials and Region it found then.
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
+
+
+@pytest.fixture
+def aws(no_credentials: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """S3 and SQS imitated inside this process, with dummy credentials that reach nothing."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    # The imitation answers for the real addresses only.
+    monkeypatch.delenv("AWS_ENDPOINT_URL")
+    with mock_aws():
+        yield

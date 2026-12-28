@@ -6,8 +6,10 @@
 SettleGuard reconciles a payment provider's settlement rows against a double-entry ledger. It is
 built so that redelivered, reordered and interrupted processing does not post a payment twice.
 
-Milestone 1 runs on one machine, against DynamoDB Local, with no AWS account and no LLM. The data is
-synthetic.
+The same core runs in two ways: as a worker on one machine, and as a stack on AWS that takes files
+from S3 and posts them with Lambda. **The stack has not run on AWS yet.** So far it has only been
+tested on one machine. The tests and the benchmark need no AWS account, because they use DynamoDB
+Local. The data is synthetic, and there is no LLM yet.
 
 ## What it does
 
@@ -27,25 +29,33 @@ constructed.
 
 ## Quick start
 
-Needs [uv](https://docs.astral.sh/uv/) and Docker. Run from the repository root.
+Needs [uv](https://docs.astral.sh/uv/), Docker, and [Node](https://nodejs.org) 22 or later. The
+tests of the AWS stack use the CDK, which runs on Node. Run from the repository root.
 
 ```sh
 uv sync
 docker compose -f infra/local/compose.yaml up -d   # DynamoDB Local on 127.0.0.1:18000
 uv run pytest -n 4
-uv run python -m settleguard.entrypoints.bench     # about 70 seconds on an M3 Max
+uv run python -m settleguard.entrypoints.bench     # about 80 seconds on an M3 Max
 ```
 
-The credentials in the code are dummies and the endpoint is local. Without Docker,
-`uv run pytest -m "not db"` runs the tests that need no database.
+The credentials in these commands are dummies and the endpoint is local. Without Docker,
+`uv run pytest -m "not db"` runs the tests that need no database. Without Node, add
+`--ignore tests/infra`.
 
-## Three proofs
+To deploy the stack on AWS, follow [docs/aws.md](docs/aws.md). It costs money.
+
+## Proofs
 
 | Claim | Rerun it |
 |---|---|
 | The same events, reordered and redelivered, give the same ledger | `uv run pytest tests/proofs/test_replay.py` |
+| Files that go through the Lambda handlers give that ledger too | `uv run pytest tests/proofs/test_pipeline.py` |
 | A worker killed with SIGKILL and restarted gives the same ledger | `uv run pytest tests/proofs/test_crash.py` |
-| Matching handles 200,000 rows and agrees with an answer key | `uv run python -m settleguard.entrypoints.bench` |
+| So does a Lambda handler that is killed and gets its message again | `uv run pytest tests/proofs/test_crash_in_parts.py` |
+| Many writers that get in each other's way give the same ledger | `uv run pytest tests/proofs/test_contention.py` |
+| The template of the AWS stack keeps the rules on cost, safety and teardown | `uv run pytest tests/infra` |
+| 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m settleguard.entrypoints.bench --post-rows 200000 --facts-per-part 10000` |
 
 "Same ledger" means an equal hash over every journal entry, payment status and exception.
 
@@ -56,12 +66,24 @@ hash, and ten replays into a single ledger leave its hash unchanged. Hypothesis 
 for two orderings of small, awkward windows that disagree: 300 examples in memory and 25 on DynamoDB
 Local.
 
+**Pipeline.** A 60-row window, with a quarter of its events repeated, goes through the three real
+Lambda handlers as three files. A simulated queue between them reorders, repeats and redelivers
+messages. Ten random runs in memory and three on DynamoDB Local give the hash of a window closed in
+one go. The hash also stays the same if writes to the ledger or messages to a queue fail now and
+then.
+
 **Crash.** A real worker process is killed with SIGKILL before a ledger write, after a ledger write,
 and before acknowledging a message, at the first, seventh and last occurrence of each, and also
 three times in a row. No exception handler or cleanup runs. After a restart the hash equals that of
-a run that was never killed. These runs use a 30-row window and one posting thread, so that the
-kill lands at the same place every time. The database and the queue file stay up: this is a crash
-of the worker, not of the storage.
+a run that was never killed. The Lambda handlers are killed in the same way: around ledger writes,
+before a part is recorded as posted, and while a close event is sending its parts. These runs use a
+30-row window and one posting thread, so that the kill lands at the same place every time. The
+database and the queue files stay up: this is a crash of the worker, not of the storage.
+
+**Contention.** On AWS, two transactions that touch the same item at the same time conflict, and one
+is cancelled. DynamoDB Local never does that, so the tests put a client in front of it that imitates
+the rule. Twenty threads then record one window, a window closes while its facts are redelivered
+without a pause, and two workers post the same part at once.
 
 **Benchmark.** See [Measured results](#measured-results).
 
@@ -82,8 +104,9 @@ flowchart TD
     W -->|"message that can never succeed"| D["Dead-letter list"]
 ```
 
-Facts, ledger and exceptions share one DynamoDB table. The tests feed the worker through the queue.
-The benchmark calls the same use cases directly, without the queue.
+This is the local worker. [On AWS](#on-aws) the same steps are spread over three functions. Facts,
+ledger and exceptions share one DynamoDB table. The tests feed the worker through the queue. The
+benchmark calls the same use cases directly, without the queue.
 
 **Record first, match at close.** Matching as events arrive would make the journal depend on their
 order. Here nothing posts until the set of facts is complete and frozen, and the matcher's result
@@ -101,28 +124,69 @@ can simply run again.
 after a longer outage would count as a new request. SettleGuard does not rely on the token: the
 conditions above check stored data, which does not expire.
 
+### On AWS
+
+```mermaid
+flowchart TD
+    I["S3 inbox: files with one event per line"] --> FQ["Files queue"]
+    FQ --> S["SplitFiles"]
+    S -->|"one message per line"| EQ["Events queue"]
+    EQ --> R["RecordEvents"]
+    R -->|"capture or row"| F[("Facts")]
+    R -->|"close event, facts missing: wait"| EQ
+    R -->|"close event, all facts stored: freeze the window, one message per part"| PQ["Parts queue"]
+    PQ --> P["PostParts"]
+    F --> P
+    P -->|"captures and clean matches"| L[("Ledger")]
+    P -->|"everything else"| E[("Exceptions")]
+```
+
+`SplitFiles`, `RecordEvents` and `PostParts` are Lambda functions: code that AWS runs when a message
+arrives. S3 stores the files, and SQS queues carry the messages. No function runs while there is no
+work.
+
+**Posting in parts.** One call of `PostParts` may take 5 minutes, so a window is posted in parts of
+about 10,000 facts. A payment belongs to a part by a hash of its reference. The matcher decides each
+payment from the events with its reference and nothing else, so matching the parts gives the same
+result as matching the window. A part that is interrupted or delivered twice finds its earlier
+entries and continues.
+
+**Many writers.** Every new fact checks one of 99 gate items of its window, and closing the window
+writes all of them. More gates mean fewer conflicts between facts that arrive together. Conflicts
+and throttling are retried with growing, random delays. At most 10 functions run at once.
+
+**Messages that fail.** Every queue has a dead-letter queue, where a message goes that can never
+succeed or has failed 5 times, and an alarm that sends an email. One bad message does not hold up
+the others, except that its window waits if a fact is missing.
+
+The reasons behind these choices are in the
+[design of milestone 2](docs/design/milestone-2-aws-ingestion.md). For deployment, cost and
+operation see [docs/aws.md](docs/aws.md).
+
 ## Layers
 
 | Path | Holds | May depend on |
 |---|---|---|
 | `src/settleguard/domain` | Events, matcher, journal rules, errors | Standard library |
 | `src/settleguard/application` | Use cases, ports, event encoding | `domain` |
-| `src/settleguard/adapters` | DynamoDB and SQLite implementations of the ports | `application`, `domain` |
+| `src/settleguard/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
 | `src/settleguard/synthetic` | Seeded data generator with an answer key | `domain` |
-| `src/settleguard/entrypoints` | The benchmark command | All of the above |
+| `src/settleguard/entrypoints` | The Lambda handlers, the benchmark and the check of a deployed stack | All of the above |
+| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints`, for the names of the handlers |
 | `infra/local` | Docker Compose file for DynamoDB Local | |
 
 `uv run lint-imports` fails if an import points outwards, or if `domain` or `application` imports
 `boto3`, `botocore` or `sqlite3`.
 
-The use cases see three interfaces, `Ledger`, `FactStore` and `MessageQueue`, defined in
-`application/ports.py`. Rules such as "a late fact is rejected" live in the use cases, not in the
-database code. The tests in `tests/contract` run against each implementation of an interface,
-including the in-memory ones used by fast tests. A replacement adapter has to pass the same tests,
-and the existing use cases do not change. Milestone 2 adds two things beside them: an SQS handler,
-because the local worker loop assumes a first-in, first-out queue, and a use case that posts a
-window in parts. The rules for a single message are already separate from the loop, in
-`handle_message`.
+The use cases see five interfaces, defined in `application/ports.py`: `Ledger`, `FactStore`,
+`MessageQueue`, `MessageSender` and `FileStore`. Rules such as "a late fact is rejected" live in the
+use cases, not in the database code. The tests in `tests/contract` run against each implementation
+of the first three, including the in-memory ones used by fast tests. A replacement adapter has to
+pass the same tests. The SQS and S3 adapters are tested against `moto`, which imitates both inside
+the test process.
+
+The local worker and the Lambda handlers share the rules for a single message, in `handle_message`.
+The loops around them differ, because the local queue is first in, first out, and SQS is not.
 
 ## Automated checks
 
@@ -131,46 +195,51 @@ GitHub Actions runs these on every pull request and on `main`:
 | Check | What it covers |
 |---|---|
 | Lint, types and layers | Ruff with its security rules, formatting, strict mypy, import rules |
-| Tests and proofs | Every test, including the replay and crash proofs, against DynamoDB Local. Fails below 95% coverage, branches included |
+| Tests and proofs | Every test and every proof except the benchmark, against DynamoDB Local. Fails below 95% coverage, branches included |
+| Infrastructure synthesizes | The CDK turns both stacks into templates, without AWS credentials |
 | Package installs without dev tools | The built wheel imports in a clean environment |
 | Dependencies and workflows | Known vulnerabilities in locked packages, and unsafe workflow settings |
 | CodeQL | Static security analysis of the Python code and the workflows |
 
-The security checks also run weekly. The benchmark is not run there, because shared machines give
-unreliable timings.
+CI has no AWS credentials and deploys nothing. The security checks also run weekly. The benchmark is
+not run there, because shared machines give unreliable timings.
 
 ## Measured results
 
-Local results. Not a measure of AWS throughput. One run of the default command on an Apple M3 Max
-(14 CPUs), Python 3.13.18, DynamoDB Local 3.3.2:
+Local results. Not a measure of AWS throughput. One run with 200,000 rows, posted in parts, on an
+Apple M3 Max (14 CPUs), Python 3.13.18, DynamoDB Local 3.3.2:
 
 | Stage | Rows | Handled | Seconds | Rate |
 |---|---|---|---|---|
-| Generate | 200,000 | 200,000 rows | 1.28 | 156,109 rows/s |
-| Match, median of 3 | 200,000 | 200,000 rows | 1.24 | 161,134 rows/s |
-| Record facts | 20,000 | 39,802 facts | 21.07 | 1,889 facts/s |
-| Close and post | 20,000 | 38,590 entries | 24.12 | 1,600 entries/s |
+| Generate | 200,000 | 200,000 rows | 1.15 | 174,614 rows/s |
+| Match, median of 3 | 200,000 | 200,000 rows | 1.10 | 181,885 rows/s |
+| Record facts | 200,000 | 397,966 facts | 375.87 | 1,059 facts/s |
+| Close and post | 200,000 | 385,944 entries | 310.19 | 1,244 entries/s |
+
+| Step that one function does on AWS | Took here | Time limit on AWS |
+|---|---|---|
+| Close the window | 5.4 s | 60 s |
+| Post the slowest of 40 parts | 8.0 s | 300 s |
 
 Matching agreed with the answer key, the trial balance was zero in every currency, the ledger held
-every entry the matcher's result calls for (38,590 of 38,590), and closing a 1,000-row window a
-second time wrote 0 entries and added 0.
+385,944 of the 385,944 entries the matcher's result calls for, and closing a 1,000-row window again
+posted 0 entries twice.
 
-Matching is in memory. Recording and posting use a separate 20,000-row sample by default. A
-separate run recorded and posted all 200,000 rows, and every check passed:
-
-| Stage | Rows | Handled | Seconds | Rate |
-|---|---|---|---|---|
-| Record facts | 200,000 | 397,966 facts | 217.07 | 1,833 facts/s |
-| Close and post | 200,000 | 385,944 entries | 267.54 | 1,443 entries/s |
-
-Details and method:
+Details and method: [docs/benchmarks/milestone-2.md](docs/benchmarks/milestone-2.md). The results of
+the first version, which posted a window in one go, are in
 [docs/benchmarks/milestone-1.md](docs/benchmarks/milestone-1.md).
 
-### What DynamoDB Local cannot show
+### What the local tests cannot show
 
-- It never raises transaction conflicts. The retry code is tested by injecting them into the client,
-  not by real contention.
-- Its speed says nothing about AWS throughput, latency, throttling or cost.
+- **Speed, throttling and cost on AWS.** The speed of DynamoDB Local says nothing about them.
+- **Real conflicts.** DynamoDB Local never raises them. The imitation follows the AWS documentation
+  and was not compared with AWS.
+- **Time limits, memory and permissions.** No test runs a handler inside Lambda. The tests check
+  what the role of each function allows, but nothing enforces it.
+
+`python -m settleguard.entrypoints.aws_check` sends a window through a deployed stack, compares the
+ledger with the expected one, and reports the time, conflicts, throttling and write units. It has
+not been used on AWS yet.
 
 ## Known limits
 
@@ -180,25 +249,31 @@ Details and method:
 - **Cross-window settlement** is not handled. A payment captured in one window and settled in
   another is an exception in both.
 - **Completion relies on declared counts.** If a close event declares too few facts, whichever
-  arrives after the window closes is rejected to the dead-letter list, so which one is left out
-  depends on arrival order. If it declares too many, the window never closes. More stored facts than
-  declared stops the window with nothing posted.
-- **A payment reference reused across windows** for a different payment stops the second window
-  when it tries to post it. Entries already posted for that window stay, its exceptions are not
-  stored, its close event goes to the dead-letter list, and which window wins depends on which
-  closed first.
+  arrives after the window closes is dead-lettered, so which one is left out depends on arrival
+  order. If it declares too many, the window never closes. On AWS its close event is dead-lettered
+  after about 24 hours. More stored facts than declared stops the window with nothing posted.
+- **A payment reference reused across windows** for a different payment stops the second window when
+  it tries to post it. Entries already posted for that window stay, its exceptions are not stored,
+  its close event is dead-lettered, and which window wins depends on which closed first. On AWS only
+  the part that holds the payment stops and is dead-lettered. The other parts are posted.
 - **Reused event IDs.** The order guarantee covers identical redeliveries. If two different facts
   in one window share an event ID, the first to arrive is kept and the second is dead-lettered.
   Event IDs are not checked across windows.
 - **Size limits.** An amount beyond 10^15 minor units, an event or window ID over 128 bytes, a row
-  reference over 256 bytes, or text that is not valid UTF-8 sends the message to the dead-letter
-  list. Its window then waits for a fact that is not coming.
-- **Unknown errors stop the worker.** A message is dead-lettered only for a listed permanent error,
-  and only transaction conflicts and the AWS client's own temporary errors are retried. Anything
-  else stops the worker until someone acts, because the local queue has no receive limit. One known
-  case is a payment reference shared by thousands of rows in one window: the exception that lists
-  them would exceed DynamoDB's 400 KB item limit.
+  reference over 256 bytes, text that is not valid UTF-8, or on AWS a line over 1,000,000 bytes
+  sends the message to the dead letters. Its window then waits for a fact that is not coming.
+- **Unknown errors stop the local worker.** Conflicts, throttling and the AWS client's own temporary
+  errors are retried, and listed permanent errors are dead-lettered. Anything else stops the worker
+  until someone acts, because the local queue has no receive limit. On AWS, SQS dead-letters a
+  message after 5 attempts.
 - **The local queue** supports one consumer process at a time.
+- **Files on AWS.** Only names under `inbox/` that end in `.jsonl`, in lower case, are processed,
+  and any other file is ignored silently. Every file needs a new name. It has to be split within 5
+  minutes, estimated at about a million lines.
+- **Window size.** Designed for 200,000 rows, and tested at that size only on DynamoDB Local. Every
+  part reads through the whole window, so reads grow with the square of its size. All events that
+  share a reference are in one part, which must be posted within 5 minutes.
+- **Trust.** Anyone who can write to the inbox can add captures as well as rows.
 - **Exceptions are stored, not resolved.** Nothing acts on them yet.
 - **Ledger reads scan the whole table.** They serve tests and checks, not production queries.
 
@@ -207,12 +282,12 @@ Details and method:
 | | Scope | Status |
 |---|---|---|
 | 1 | Local core: matching, ledger, replay and crash proofs, benchmark | Built |
-| 2 | AWS ingestion and posting with CDK | Not built |
+| 2 | AWS ingestion and posting with CDK | Built, not yet run on AWS |
 | 3 | Exception handling with Amazon Bedrock, a policy check and human approval | Not built |
 | 4 | LLM evaluation, failure drills, dashboards | Not built |
 
-The design for milestone 1 is in
-[docs/design/milestone-1-local-core.md](docs/design/milestone-1-local-core.md).
+The designs are in [docs/design/milestone-1-local-core.md](docs/design/milestone-1-local-core.md)
+and [docs/design/milestone-2-aws-ingestion.md](docs/design/milestone-2-aws-ingestion.md).
 
 ## License
 

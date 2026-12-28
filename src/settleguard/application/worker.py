@@ -11,11 +11,11 @@ from settleguard.application.codec import from_json
 from settleguard.application.ports import FactStore, Ledger, MessageQueue
 from settleguard.application.windows import close_window, record_fact
 from settleguard.domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
-from settleguard.domain.events import Event, WindowClosed
+from settleguard.domain.events import WindowClosed
 
 
 class UnreadableMessage(Exception):
-    """The body is not a valid event."""
+    """The body is not a valid message of the kind expected."""
 
 
 # Trying again cannot help with these, so a consumer should set the message aside. Any other error
@@ -31,16 +31,17 @@ class DrainReport:
     waiting: int
 
 
-def handle_message(body: str, facts: FactStore, ledger: Ledger, workers: int = 8) -> bool:
+def handle_message(body: str, facts: FactStore, close: Callable[[WindowClosed], bool]) -> bool:
     """Act on one event. True when it is done, so the message can be acknowledged.
 
-    False for a close event that has to wait for more facts, to be delivered again later.
+    False for a close event that has to wait for more facts, to be delivered again later. `close`
+    acts on a close event and decides that.
     Raises one of PERMANENT_ERRORS if the message can never succeed. After any other error it must
     stay unacknowledged; handling it again is safe.
     """
-    event = _decode(body)
+    event = read_body(body, from_json)
     if isinstance(event, WindowClosed):
-        return close_window(facts, ledger, event, workers)
+        return close(event)
     record_fact(facts, event)
     return True
 
@@ -53,12 +54,13 @@ def dead_letter_reason(error: Exception) -> str:
     return f"{type(shown).__name__}: {shown}".encode(errors="backslashreplace").decode()
 
 
-def _decode(body: str) -> Event:
+def read_body[T](body: str, decode: Callable[[str], T]) -> T:
+    """What the body holds, by a decoder of the codec. Raises UnreadableMessage if it cannot."""
     try:
-        return from_json(body)
+        return decode(body)
     except (ValueError, TypeError, KeyError, RecursionError) as error:
         # Only here: the same errors from a use case are bugs, and must not discard the message.
-        raise UnreadableMessage("the body is not a valid event") from error
+        raise UnreadableMessage("the body could not be decoded") from error
 
 
 def _no_hook(point: str) -> None:
@@ -83,6 +85,10 @@ def drain(
     `hook` is called with "before_ack" before each acknowledgement, so that tests can stop the
     process there.
     """
+
+    def close(event: WindowClosed) -> bool:
+        return close_window(facts, ledger, event, workers)
+
     processed = dead_lettered = 0
     # The close events requeued since the last message that got anywhere.
     waiting: set[str] = set()
@@ -92,7 +98,7 @@ def drain(
             queue.requeue(message.id)
             break
         try:
-            done = handle_message(message.body, facts, ledger, workers)
+            done = handle_message(message.body, facts, close)
         except PERMANENT_ERRORS as error:
             queue.dead_letter(message.id, dead_letter_reason(error))
             dead_lettered += 1

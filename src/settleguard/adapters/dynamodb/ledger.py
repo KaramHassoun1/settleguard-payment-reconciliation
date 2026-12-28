@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 # out on a large one. On AWS a page is capped at 1 MB anyway.
 SCAN_PAGE_SIZE = 5000
 
+# An exception lists every event behind it, which can be more than one item holds (400 KB).
+EVIDENCE_PER_ITEM = 1000
+
 
 def _no_hook(point: str) -> None:
     pass
@@ -59,11 +62,32 @@ class DynamoLedger:
         return {item["payment_ref"]["S"]: item["status"]["S"] for item in self._scan("PAYMENT")}
 
     def put_exception(self, e: ReconException) -> None:
-        # The key is derived from the content, so writing it again replaces like with like.
-        self._client.put_item(TableName=self._table, Item=_from_exception(e))
+        # The keys are derived from the content, so writing again replaces like with like.
+        # The main item comes last, so that an exception that can be read is complete.
+        for item in _from_exception(e):
+            self._client.put_item(TableName=self._table, Item=item)
 
     def exceptions(self) -> list[ReconException]:
-        return [_to_exception(item) for item in self._scan("EXC")]
+        return [_to_exception(item, self._evidence_ids(item)) for item in self._scan("EXC")]
+
+    def _evidence_ids(self, main: Item) -> tuple[str, ...]:
+        """The IDs in the main item, followed by those in its extra items."""
+        ids = _to_ids(main["evidence_ids"])
+        if "extra_items" not in main:
+            return ids
+        pages = self._client.get_paginator("query").paginate(
+            TableName=self._table,
+            KeyConditionExpression="pk = :pk AND begins_with(sk, :evidence)",
+            ExpressionAttributeValues={":pk": main["pk"], ":evidence": {"S": "EVIDENCE#"}},
+            ConsistentRead=True,
+        )
+        extras = [item for page in pages for item in page["Items"]]
+        announced = int(main["extra_items"]["N"])
+        if len(extras) < announced:
+            raise RuntimeError(
+                f"{main['pk']['S']} has {len(extras)} of its {announced} extra evidence items"
+            )
+        return ids + tuple(value for item in extras for value in _to_ids(item["evidence_ids"]))
 
     def _write(self, entry: Entry) -> PostResult:
         refusal = transact(self._client, self._actions(entry), self._sleep)
@@ -163,20 +187,33 @@ def _to_line(item: Item) -> Line:
     )
 
 
-def _from_exception(e: ReconException) -> Item:
-    return {
-        **_key(f"EXC#{e.exception_id}", "EXC"),
+def _from_exception(e: ReconException) -> list[Item]:
+    """The items in the order to write them: any extra items, then the main item."""
+    pk = f"EXC#{e.exception_id}"
+    first, *rest = [
+        e.evidence_ids[start : start + EVIDENCE_PER_ITEM]
+        for start in range(0, len(e.evidence_ids), EVIDENCE_PER_ITEM)
+    ] or [()]
+    main = {
+        **_key(pk, "EXC"),
         "window_id": {"S": e.window_id},
         "reason": {"S": e.reason},
-        "evidence_ids": _from_ids(e.evidence_ids),
+        "evidence_ids": _from_ids(first),
     }
+    if rest:
+        main["extra_items"] = {"N": str(len(rest))}
+    extras = [
+        {**_key(pk, f"EVIDENCE#{number:05}"), "evidence_ids": _from_ids(ids)}
+        for number, ids in enumerate(rest, start=1)
+    ]
+    return [*extras, main]
 
 
-def _to_exception(item: Item) -> ReconException:
+def _to_exception(item: Item, evidence_ids: tuple[str, ...]) -> ReconException:
     return ReconException(
         window_id=item["window_id"]["S"],
         reason=ReasonCode(item["reason"]["S"]),
-        evidence_ids=_to_ids(item["evidence_ids"]),
+        evidence_ids=evidence_ids,
     )
 
 

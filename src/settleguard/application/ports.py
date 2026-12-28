@@ -1,10 +1,11 @@
 """What the use cases need from the outside world."""
 
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from typing import Protocol
 
+from settleguard.application.parts import Part
 from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from settleguard.domain.journal import Entry
 from settleguard.domain.matching import ReconException
@@ -72,6 +73,10 @@ class FactStore(Protocol):
         """Every capture and every row of the window, in no particular order."""
         ...
 
+    def load_part(self, part: Part) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
+        """The captures and rows whose payment reference the part holds, in no particular order."""
+        ...
+
     def closed_window(self, window_id: str) -> WindowClosed | None:
         """The event that closed the window, or None while it is open."""
         ...
@@ -80,6 +85,40 @@ class FactStore(Protocol):
         """Close the window, so that no fact can be added. Closing it again changes nothing.
 
         Raises FactConflict if it was closed with other expected counts.
+        """
+        ...
+
+    def mark_posted(self, part: Part) -> None:
+        """Record that everything in the part is in the ledger. Again changes nothing."""
+        ...
+
+    def posted_parts(self, window_id: str) -> set[Part]:
+        """The parts of the window recorded so far, whatever number of parts each is one of."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class OutgoingMessage:
+    body: str
+    # How long the queue holds the message back before it can be received.
+    delay_seconds: int = 0
+    attributes: Mapping[str, str] = field(default_factory=dict)
+
+
+class MessageSender(Protocol):
+    def send(self, messages: Iterable[OutgoingMessage]) -> None:
+        """Send the messages, in no particular order. Nothing to send is not an error.
+
+        Raises if any of them could not be sent. Others may have been sent.
+        """
+        ...
+
+
+class FileStore(Protocol):
+    def lines(self, name: str) -> Iterator[bytes]:
+        """The lines of the file without the newline, read as they are asked for.
+
+        Only a newline ends a line, and the last line needs none.
         """
         ...
 

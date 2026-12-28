@@ -1,0 +1,1259 @@
+"""The check for a deployed stack, against an imitation of one. Nothing here calls AWS."""
+
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from itertools import count, pairwise
+from pathlib import Path
+from typing import Any
+
+import pytest
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
+from botocore.stub import ANY, Stubber
+from mypy_boto3_dynamodb import DynamoDBClient
+from mypy_boto3_s3 import S3Client
+from mypy_boto3_sqs import SQSClient
+
+from settleguard.adapters import aws as clients
+from settleguard.adapters.dynamodb.facts import DynamoFactStore
+from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.adapters.s3.files import S3Files
+from settleguard.application.codec import from_json
+from settleguard.application.ports import FactStore, Ledger
+from settleguard.domain.events import Event, PaymentCaptured, SettlementRow
+from settleguard.domain.journal import Entry
+from settleguard.domain.matching import ReasonCode, ReconException
+from settleguard.domain.refs import is_valid_ref, make_ref
+from settleguard.entrypoints import aws_check, deployed_stack
+from settleguard.synthetic.generator import generate
+from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of
+from tests.simulated_aws import Pipeline
+
+# For every test here, so that a mistake cannot reach a real stack.
+pytestmark = pytest.mark.usefixtures("no_credentials")
+
+START = datetime(2026, 12, 28, 12, 0, 30, tzinfo=UTC)
+INBOX = "inbox-bucket"
+DEAD_LETTERS = {
+    "FilesDeadLettersUrl": "files-dead-letters",
+    "EventsDeadLettersUrl": "events-dead-letters",
+    "PartsDeadLettersUrl": "parts-dead-letters",
+}
+# What CloudWatch calls the metrics, by the IDs that the check gives them.
+METRICS = {
+    "conflicts": "TransactionConflict",
+    "throttled": "WriteThrottleEvents",
+    "write_units": "ConsumedWriteCapacityUnits",
+}
+MEASURED = {"conflicts": [3.0, 4.0], "throttled": [2.0], "write_units": [300.0, 41.0]}
+NO_STACK = ("ValidationError", "Stack with id SettleGuard does not exist")
+URL = "https://service.us-east-1.amazonaws.com"
+OUT_OF_REACH = EndpointConnectionError(endpoint_url=URL)
+
+
+def refusal(code: str, status: int = 400) -> ClientError:
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": "No."},
+            "ResponseMetadata": {
+                "HTTPStatusCode": status,
+                "RequestId": "r1",
+                "HostId": "h1",
+                "HTTPHeaders": {},
+                "RetryAttempts": 4,
+            },
+        },
+        "Read",
+    )
+
+
+class Announced:
+    """A port that calls `before` with the name of everything that is read from it."""
+
+    def __init__(self, port: object, before: Callable[[str], None]) -> None:
+        self._port = port
+        self._before = before
+
+    def __getattr__(self, name: str) -> Any:
+        self._before(name)
+        return getattr(self._port, name)
+
+
+class ImitatedStack:
+    """A deployed stack as the check sees it, with a clock that moves only while the check sleeps.
+
+    S3 and SQS are in moto. The functions are the simulated Pipeline, which gets what was uploaded
+    whenever the check sleeps. CloudFormation and CloudWatch are stubs, which also refuse a request
+    or a response that does not fit the description of the service.
+    """
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        report: Path,
+        facts: FactStore,
+        ledger: Ledger,
+        table: str = "table",
+    ) -> None:
+        self.table = table
+        self.seconds = 0.0
+        # A check that is still not done by then is taken for one that does not end.
+        self.longest_seconds = 1000
+        self.pipeline = Pipeline(facts, ledger, seed=1)
+        # Whether the functions do their work, and what happens to a file on its way to them.
+        self.works = True
+        self.damage: Callable[[bytes], bytes] = lambda content: content
+        # Everything uploaded, by the name of the file.
+        self.files: dict[str, list[Event]] = {}
+        # Called with the name of each read and upload of the check. It can raise in place of an
+        # answer. An upload has its content by then, so the lines it was made from are used up.
+        self.before_read: Callable[[str], None] = lambda name: None
+
+        self._s3: S3Client = clients.s3_client()
+        self._s3.create_bucket(Bucket=INBOX)
+        self.sqs: SQSClient = clients.sqs_client()
+        self.urls = {
+            output: self.sqs.create_queue(QueueName=name)["QueueUrl"]
+            for output, name in DEAD_LETTERS.items()
+        }
+        cloudformation, cloudwatch = clients.cloudformation_client(), clients.cloudwatch_client()
+        self._cloudformation, self._cloudwatch = Stubber(cloudformation), Stubber(cloudwatch)
+        self._cloudformation.activate()
+        self._cloudwatch.activate()
+        monkeypatch.setattr(clients, "cloudformation_client", lambda: cloudformation)
+        monkeypatch.setattr(clients, "cloudwatch_client", lambda: cloudwatch)
+        upload = clients.upload_client()
+        monkeypatch.setattr(clients, "upload_client", lambda: upload)
+        monkeypatch.setattr(clients, "sqs_client", lambda: self.sqs)
+        for client, operation in (
+            (upload, "s3.PutObject"),
+            (self.sqs, "sqs.GetQueueAttributes"),
+            (cloudwatch, "cloudwatch.GetMetricData"),
+        ):
+            # Before the client sends anything, so that it does not try again in real time, and
+            # before a stub looks for its answer.
+            client.meta.events.register(
+                f"provide-client-params.{operation}",
+                lambda model, **_: self.before_read(model.name),
+            )
+        for name, port in (("DynamoFactStore", facts), ("DynamoLedger", ledger)):
+            announced = Announced(port, lambda read: self.before_read(read))
+            monkeypatch.setattr(deployed_stack, name, lambda client, table, port=announced: port)
+        self._report = report
+
+    def check(
+        self,
+        *options: str,
+        rows: int | None = 40,
+        measured: Mapping[str, list[float]] | ClientError | None = MEASURED,
+        codes: Mapping[str, tuple[str, str]] | None = None,
+        refused: str = "",
+    ) -> int:
+        """Run the check and return its status.
+
+        `measured` is what CloudWatch answers in the end, or None if it is not asked. `codes` has
+        the status of a metric on both pages, if it is not that of a complete answer. `refused` is
+        the error it gives when it is asked before the upload.
+        """
+        outputs = {"InboxName": INBOX, "TableName": self.table, **self.urls}
+        self._cloudformation.add_response(
+            "describe_stacks", stack_description(outputs), {"StackName": "SettleGuard"}
+        )
+        # Asked once before the upload. CloudWatch refuses a time that ends when it starts.
+        minute = {
+            "MetricDataQueries": ANY,
+            "StartTime": self.now() - timedelta(minutes=1),
+            "EndTime": self.now(),
+        }
+        if refused:
+            self._cloudwatch.add_client_error(
+                "get_metric_data", refused, "No.", expected_params=minute
+            )
+        else:
+            self._cloudwatch.add_response("get_metric_data", {"MetricDataResults": []}, minute)
+        if isinstance(measured, ClientError):
+            problem = measured.response["Error"]
+            self._cloudwatch.add_client_error("get_metric_data", problem["Code"], "No.")
+        elif measured is not None:
+            self._expect_metrics(measured, codes or {})
+        self._report.unlink(missing_ok=True)
+        size = [] if rows is None else ["--rows", str(rows)]
+
+        status = aws_check.main(
+            ["run", *size, "--json", str(self._report), *options],
+            now=self.now,
+            sleep=self.sleep,
+        )
+
+        self._cloudformation.assert_no_pending_responses()
+        self._cloudwatch.assert_no_pending_responses()
+        return status
+
+    @property
+    def report(self) -> Any:
+        """What the last run wrote as JSON."""
+        return json.loads(self._report.read_text())
+
+    def now(self) -> datetime:
+        return START + timedelta(seconds=self.seconds)
+
+    def sleep(self, seconds: float) -> None:
+        self.seconds += seconds
+        if self.seconds > self.longest_seconds:
+            raise RuntimeError("the check does not end")
+        for object in self._s3.list_objects_v2(Bucket=INBOX).get("Contents", []):
+            name = object["Key"]
+            if name not in self.files:
+                content = self._s3.get_object(Bucket=INBOX, Key=name)["Body"].read()
+                self.files[name] = [from_json(line) for line in content.decode().splitlines()]
+                self.pipeline.upload(name, self.damage(content))
+        if self.works:
+            self.pipeline.clock.now = int(self.seconds)
+            self.pipeline.run(until=int(self.seconds))
+        for output, queue in (
+            ("FilesDeadLettersUrl", self.pipeline.files_dead_letters),
+            ("EventsDeadLettersUrl", self.pipeline.events_dead_letters),
+            ("PartsDeadLettersUrl", self.pipeline.parts_dead_letters),
+        ):
+            for message in queue.receive(len(queue)):
+                self.set_aside(message.body, output)
+
+    def set_aside(self, body: str, output: str = "EventsDeadLettersUrl") -> None:
+        """Put a message in a dead-letter queue."""
+        self.sqs.send_message(QueueUrl=self.urls[output], MessageBody=body)
+
+    def uploaded(self) -> list[Event]:
+        return [event for events in self.files.values() for event in events]
+
+    def _expect_metrics(
+        self, measured: Mapping[str, list[float]], codes: Mapping[str, tuple[str, str]]
+    ) -> None:
+        """Answer with the first value of each metric on one page, and the others on the next."""
+        request = {
+            "MetricDataQueries": [
+                {
+                    "Id": id,
+                    "MetricStat": {
+                        "Metric": {
+                            "Namespace": "AWS/DynamoDB",
+                            "MetricName": name,
+                            "Dimensions": [{"Name": "TableName", "Value": self.table}],
+                        },
+                        "Period": 60,
+                        "Stat": "Sum",
+                    },
+                }
+                for id, name in METRICS.items()
+            ],
+            "StartTime": self.now(),
+            "EndTime": ANY,
+        }
+        first, others = [], []
+        for id, values in measured.items():
+            codes_of_pages = codes.get(id, ("PartialData", "Complete"))
+            first.append({"Id": id, "Values": values[:1], "StatusCode": codes_of_pages[0]})
+            others.append({"Id": id, "Values": values[1:], "StatusCode": codes_of_pages[1]})
+        self._cloudwatch.add_response(
+            "get_metric_data", {"MetricDataResults": first, "NextToken": "more"}, request
+        )
+        self._cloudwatch.add_response(
+            "get_metric_data", {"MetricDataResults": others}, {**request, "NextToken": "more"}
+        )
+
+
+def stack_description(outputs: Mapping[str, str], status: str = "CREATE_COMPLETE") -> Any:
+    return {
+        "Stacks": [
+            {
+                "StackName": "SettleGuard",
+                "CreationTime": START,
+                "StackStatus": status,
+                "Outputs": [
+                    {"OutputKey": name, "OutputValue": value} for name, value in outputs.items()
+                ],
+            }
+        ]
+    }
+
+
+type MakeStack = Callable[[Ledger], ImitatedStack]
+
+
+@pytest.fixture
+def make_stack(aws: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> MakeStack:
+    """Makes a stack that keeps its table in memory."""
+
+    def make(ledger: Ledger) -> ImitatedStack:
+        return ImitatedStack(monkeypatch, tmp_path / "report.json", InMemoryFactStore(), ledger)
+
+    return make
+
+
+@pytest.fixture
+def stack(make_stack: MakeStack) -> ImitatedStack:
+    return make_stack(InMemoryLedger())
+
+
+@pytest.mark.db
+def test_a_correct_pipeline_passes(
+    client: DynamoDBClient,
+    table_name: str,
+    aws: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
+    stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, ledger, table_name)
+
+    assert stack.check() == 0
+
+    report = stack.report
+    assert report["passed"] is True
+    assert (report["parts"], report["posted_parts"]) == (1, 1)
+    assert report["dead_letters"] == {}
+    # The table holds nothing else, so the digest of all of it is that of the window.
+    assert report["ledger"]["digest"] == report["ledger"]["expected_digest"] == digest_of(ledger)
+    assert report["ledger"]["entries"] == len(ledger.entries()) > 40
+    assert report["ledger"]["exceptions"] == len(ledger.exceptions()) > 0
+    printed = capsys.readouterr().out
+    assert report["window_id"] in printed
+    assert printed.splitlines()[-1] == "Result: passed"
+
+
+def test_the_events_go_up_shuffled_and_repeated_in_new_files(stack: ImitatedStack) -> None:
+    assert stack.check() == 0
+
+    assert len(stack.files) == 4
+    assert all(name.startswith("inbox/") and name.endswith(".jsonl") for name in stack.files)
+    events = stack.uploaded()
+    different = set(events)
+    assert len(events) == stack.report["uploaded_events"] == len(different) * 105 // 100
+    assert {event.window_id for event in events} == {stack.report["window_id"]}
+    # Captures and rows are mixed in every file, not one kind after the other.
+    for file in stack.files.values():
+        kinds = [type(event) for event in file]
+        assert sum(one is not other for one, other in pairwise(kinds)) > 5
+
+
+def test_the_files_go_up_with_time_for_a_slow_line(
+    stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = []
+
+    def files(client: Any, bucket: str) -> S3Files:
+        limits.append((client.meta.config.connect_timeout, client.meta.config.read_timeout))
+        return S3Files(client, bucket)
+
+    monkeypatch.setattr(deployed_stack, "S3Files", files)
+
+    assert stack.check() == 0
+
+    assert limits == [(60, 60)]
+
+
+def test_by_default_the_window_has_1000_rows(stack: ImitatedStack) -> None:
+    assert stack.check(rows=None) == 0
+
+    assert (stack.report["rows"], stack.report["seed"]) == (1000, 1)
+    assert sum(isinstance(event, SettlementRow) for event in set(stack.uploaded())) == 1000
+
+
+def test_two_runs_on_one_stack_both_pass(stack: ImitatedStack) -> None:
+    assert stack.check() == 0
+    first = stack.report
+    assert stack.check() == 0
+
+    assert len(stack.files) == 8
+    assert stack.report["window_id"] != first["window_id"]
+    # The ledger holds both windows now, and each run counts its own.
+    assert stack.report["ledger"]["entries"] == first["ledger"]["entries"]
+    refs = [
+        {event.payment_ref for event in file if isinstance(event, PaymentCaptured)}
+        for file in stack.files.values()
+    ]
+    assert set.union(*refs[:4]).isdisjoint(set.union(*refs[4:]))
+
+
+def test_windows_made_at_almost_the_same_time_share_nothing() -> None:
+    first, second = (
+        aws_check.new_window(40, 1, START + timedelta(milliseconds=number)) for number in range(2)
+    )
+
+    assert first.data.close.window_id != second.data.close.window_id
+    refs = [{capture.payment_ref for capture in window.data.captures} for window in (first, second)]
+    assert refs[0].isdisjoint(refs[1])
+
+
+def test_the_window_of_a_run_that_timed_out_can_be_made_again(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    said_before_the_upload: list[str] = []
+
+    def before_read(name: str) -> None:
+        if name == "PutObject":
+            said_before_the_upload.append(capsys.readouterr().err)
+
+    stack.before_read = before_read
+    stack.works = False
+
+    assert stack.check("--seed", "5", "--timeout-minutes", "2", measured=None) == 1
+
+    report = stack.report
+    again = generate(5, 40, report["window_id"], report["first_ref"])
+    assert set(again.events()) == set(stack.uploaded())
+    inputs = f"40 rows, seed 5, first reference {report['first_ref']}"
+    assert said_before_the_upload[0] == f"uploading window {report['window_id']}: {inputs}\n"
+    assert f"Window {report['window_id']}: {inputs}. " in capsys.readouterr().out
+
+
+def test_the_time_runs_from_the_start_of_the_run_to_the_last_part(stack: ImitatedStack) -> None:
+    stack.works = False
+    waited: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waited.append(seconds)
+        stack.works = sum(waited) >= 100
+        ImitatedStack.sleep(stack, seconds)
+
+    stack.sleep = sleep  # type: ignore[method-assign]
+
+    assert stack.check() == 0
+
+    # The close event may have had to wait for facts that came after it, for 30 seconds.
+    assert 100 <= stack.report["seconds"] <= 140
+    assert stack.report["seconds_at_least"] == stack.report["seconds"] - 2
+    # The metrics arrive late, so the check gives them three more minutes.
+    assert stack.seconds == stack.report["seconds"] + 180
+
+
+def test_the_last_part_can_be_posted_while_the_check_still_looks(stack: ImitatedStack) -> None:
+    def before_read(name: str) -> None:
+        # A look asks for the parts and for three queues, so it takes 4 seconds.
+        if name in ("posted_parts", "GetQueueAttributes"):
+            stack.seconds += 1
+
+    looks: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        ImitatedStack.sleep(stack, seconds)
+        looks.append(stack.seconds)
+
+    stack.before_read = before_read
+    stack.sleep = sleep  # type: ignore[method-assign]
+
+    assert stack.check() == 0
+
+    # When the last look without the part began, and the one with it. The last sleep is another.
+    *_, without, with_it, _ = looks
+    assert stack.report["seconds_at_least"] == without
+    assert stack.report["seconds"] == with_it + 4
+
+
+def test_by_default_the_wait_ends_after_three_hours(
+    stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(aws_check, "POLL_SECONDS", 600)
+    stack.longest_seconds = 24 * 60 * 60
+    stack.works = False
+
+    assert stack.check(measured=None) == 1
+
+    assert stack.report["seconds"] == 3 * 60 * 60
+
+
+def unknown_payment(uploaded: Sequence[Event]) -> str:
+    """The reference of a payment that is in a row but not in our books."""
+    captured = {event.payment_ref for event in uploaded if isinstance(event, PaymentCaptured)}
+    claimed = {event.payment_ref for event in uploaded if isinstance(event, SettlementRow)}
+    return min(filter(is_valid_ref, claimed - captured))
+
+
+def last_settlement(entries: Sequence[Entry]) -> Entry:
+    return [entry for entry in entries if entry.kind == "settlement"][-1]
+
+
+def without_an_entry(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+    return entries[1:]
+
+
+def with_a_second_settlement(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+    settlement = last_settlement(entries)
+    return [*entries, replace(settlement, entry_id=f"{settlement.entry_id}:again")]
+
+
+def with_an_unknown_payment(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+    ref = unknown_payment(uploaded)
+    return [*entries, replace(entries[0], entry_id=f"capture:{ref}", payment_ref=ref)]
+
+
+def with_a_foreign_reference(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+    # It cites an event of this window, which is all that ties it to the window.
+    return [*entries, replace(entries[0], entry_id="capture:other", payment_ref=make_ref(0))]
+
+
+def with_another_amount(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+    first, *others = entries
+    lines = tuple(replace(line, amount_minor=line.amount_minor + 1) for line in first.lines)
+    return [replace(first, lines=lines), *others]
+
+
+def with_a_payment_not_settled(
+    statuses: dict[str, str], uploaded: Sequence[Event]
+) -> dict[str, str]:
+    settled = next(ref for ref, status in statuses.items() if status == "SETTLED")
+    return {**statuses, settled: "CAPTURED"}
+
+
+def with_the_status_of_an_unknown_payment(
+    statuses: dict[str, str], uploaded: Sequence[Event]
+) -> dict[str, str]:
+    return {**statuses, unknown_payment(uploaded): "CAPTURED"}
+
+
+def without_an_exception(
+    exceptions: list[ReconException], uploaded: Sequence[Event]
+) -> list[ReconException]:
+    return exceptions[1:]
+
+
+def with_another_exception(
+    exceptions: list[ReconException], uploaded: Sequence[Event]
+) -> list[ReconException]:
+    window_id = exceptions[0].window_id
+    return [*exceptions, ReconException(window_id, ReasonCode.FEE_MISMATCH, ("other",))]
+
+
+@pytest.mark.parametrize(
+    ("read", "change"),
+    [
+        ("entries", without_an_entry),
+        ("entries", with_a_second_settlement),
+        ("entries", with_an_unknown_payment),
+        ("entries", with_a_foreign_reference),
+        ("entries", with_another_amount),
+        ("payment_statuses", with_a_payment_not_settled),
+        ("payment_statuses", with_the_status_of_an_unknown_payment),
+        ("exceptions", without_an_exception),
+        ("exceptions", with_another_exception),
+    ],
+)
+def test_a_wrong_ledger_fails_the_check(
+    make_stack: MakeStack,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    read: str,
+    change: Callable[[Any, Sequence[Event]], Any],
+) -> None:
+    ledger = InMemoryLedger()
+    stack = make_stack(ledger)
+    correct = getattr(ledger, read)
+    monkeypatch.setattr(ledger, read, lambda: change(correct(), stack.uploaded()))
+
+    assert stack.check() == 1
+
+    assert stack.report["passed"] is False
+    assert stack.report["ledger"]["digest"] != stack.report["ledger"]["expected_digest"]
+    printed = capsys.readouterr().out
+    assert "\nledger          FAILED" in printed
+    assert printed.splitlines()[-1] == "Result: FAILED"
+
+
+def test_a_trial_balance_that_is_not_zero_fails_the_check(
+    stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An entry cannot be made out of balance, so the answer is replaced.
+    monkeypatch.setattr(aws_check, "balances_to_zero", lambda entries: False)
+
+    assert stack.check() == 1
+
+    assert stack.report["ledger"]["digest"] == stack.report["ledger"]["expected_digest"]
+    assert "trial balance   FAILED" in capsys.readouterr().out.splitlines()
+
+
+def test_a_dead_letter_stops_the_wait(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The first line of every file loses its end, so facts are missing and the window stays open.
+    stack.damage = lambda content: content.replace(b"}", b"", 1)
+
+    assert stack.check(measured=None) == 1
+
+    assert stack.seconds < 60
+    report = stack.report
+    assert report["dead_letters"] == {"events-dead-letters": 4}
+    assert (report["passed"], report["posted_parts"]) == (False, 0)
+    assert (report["ledger"], report["writes"]) == (None, None)
+    assert "\ndead letters    FAILED (4 in events-dead-letters)" in capsys.readouterr().out
+
+
+def test_a_dead_letter_that_shows_late_fails_the_check(stack: ImitatedStack) -> None:
+    def sleep(seconds: float) -> None:
+        ImitatedStack.sleep(stack, seconds)
+        if seconds > 100:
+            stack.set_aside("late")
+
+    stack.sleep = sleep  # type: ignore[method-assign]
+
+    assert stack.check() == 1
+
+    assert stack.report["posted_parts"] == 1
+    assert stack.report["dead_letters"] == {"events-dead-letters": 1}
+
+
+@pytest.mark.parametrize(("output", "queue"), DEAD_LETTERS.items())
+def test_nothing_is_uploaded_beside_an_old_dead_letter(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str], output: str, queue: str
+) -> None:
+    stack.set_aside("from an earlier run", output)
+    # Somebody is looking at it, which hides it from others for a while.
+    assert stack.sqs.receive_message(QueueUrl=stack.urls[output])["Messages"]
+
+    assert stack.check(measured=None) == 1
+
+    assert stack.seconds == 0
+    assert stack.report["dead_letters"] == {queue: 1}
+    assert stack.report["uploaded_events"] == 0
+    stack.sleep(1)
+    assert stack.files == {}
+    assert "Nothing was uploaded" in capsys.readouterr().out
+
+
+def out_of_order(
+    stack: ImitatedStack, error: BaseException, start: float, end: float, read: str = ""
+) -> None:
+    """Answer the check with an error for a time, whatever it reads or only for one read."""
+
+    def before_read(name: str) -> None:
+        if start <= stack.seconds < end and read in ("", name):
+            raise error
+
+    stack.before_read = before_read
+
+
+@pytest.mark.parametrize("read", ["GetQueueAttributes", "posted_parts"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        OUT_OF_REACH,
+        ConnectTimeoutError(endpoint_url=URL),
+        ReadTimeoutError(endpoint_url=URL),
+        ConnectionClosedError(endpoint_url=URL),
+        refusal("InternalError", 503),
+        refusal("ThrottlingException"),
+    ],
+    ids=lambda error: type(error).__name__ if isinstance(error, Exception) else error,
+)
+def test_a_dropout_during_the_wait_does_not_end_the_run(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str], error: Exception, read: str
+) -> None:
+    # The window is posted after 32 seconds.
+    out_of_order(stack, error, 20, 60, read)
+
+    assert stack.check() == 0
+
+    # The time of the last part is known only to lie within the dropout.
+    assert (stack.report["seconds_at_least"], stack.report["seconds"]) == (18, 60)
+    printed = capsys.readouterr()
+    assert "\nparts posted    ok (1 of 1 after 18 to 60 s)" in printed.out
+    # Said once, and not every two seconds.
+    [line] = [line for line in printed.err.splitlines() if "trying again" in line]
+    assert str(error) in line
+
+
+@pytest.mark.parametrize(
+    "read",
+    ["GetQueueAttributes", "entries", "payment_statuses", "exceptions", "GetMetricData"],
+)
+def test_a_dropout_after_the_wait_does_not_end_the_run(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str], read: str
+) -> None:
+    out_of_order(stack, OUT_OF_REACH, 200, 230, read)
+
+    assert stack.check() == 0
+
+    assert stack.seconds == 230
+    assert stack.report["writes"]["units"] == 341
+    assert "trying again" in capsys.readouterr().err
+
+
+def uploads_fail(stack: ImitatedStack, error: Exception, attempts: Collection[int]) -> None:
+    """Fail these attempts to upload a file, numbered from 1 over all files."""
+    numbers = count(1)
+
+    def before_read(name: str) -> None:
+        if name == "PutObject" and next(numbers) in attempts:
+            raise error
+
+    stack.before_read = before_read
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OUT_OF_REACH,
+        ConnectionClosedError(endpoint_url=URL),
+        ReadTimeoutError(endpoint_url=URL),
+        # What S3 answers when the content comes too slowly. It has the status of a refusal.
+        refusal("RequestTimeout"),
+        refusal("SlowDown", 503),
+    ],
+    ids=["out of reach", "closed", "no answer", "too slow", "busy"],
+)
+def test_a_dropout_during_the_upload_sends_the_whole_file_again(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    # The first two attempts for the second file, and the first one for the last.
+    uploads_fail(stack, error, {2, 3, 6})
+
+    assert stack.check() == 0
+
+    assert [name[-8:] for name in sorted(stack.files)] == [f"-{n}.jsonl" for n in range(1, 5)]
+    assert [len(events) for events in stack.files.values()] == [21] * 4
+    assert stack.report["uploaded_events"] == 84
+    lines = capsys.readouterr().err.splitlines()
+    assert len([line for line in lines if "trying again" in line and str(error) in line]) == 2
+
+
+def test_a_timeout_during_the_upload_says_that_some_files_went_up(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uploads_fail(stack, OUT_OF_REACH, range(3, 9999))
+
+    assert stack.check("--timeout-minutes", "2", measured=None) == 2
+
+    assert 120 <= stack.seconds < 130
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    last = printed.err.splitlines()[-1]
+    assert len(stack.files) == 2
+    [window_id] = {event.window_id for event in stack.uploaded()}
+    assert window_id in last
+    assert "at least 2 of 4 files" in last
+    assert str(OUT_OF_REACH) in last
+
+
+def test_a_refusal_during_the_upload_ends_the_run_at_once(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uploads_fail(stack, refusal("AccessDenied", 403), {2})
+
+    assert stack.check(measured=None) == 2
+
+    assert stack.seconds == 0
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert "AccessDenied" in printed.err.splitlines()[-1]
+    stack.sleep(1)
+    assert len(stack.files) == 1
+
+
+def test_a_run_that_cannot_see_the_window_until_the_timeout_names_it(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_of_order(stack, OUT_OF_REACH, 20, 9999)
+
+    # Not 1, because the window may well be posted.
+    assert stack.check("--timeout-minutes", "2", measured=None) == 2
+
+    assert 120 <= stack.seconds < 130
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    [window_id] = {event.window_id for event in stack.uploaded()}
+    assert window_id in printed.err.splitlines()[-1]
+    assert str(OUT_OF_REACH) in printed.err.splitlines()[-1]
+
+
+def test_a_run_that_cannot_read_the_ledger_until_the_timeout_names_the_window(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_of_order(stack, OUT_OF_REACH, 200, 9999, "entries")
+
+    assert stack.check("--timeout-minutes", "2", measured=None) == 2
+
+    # The three minutes for the metrics are not taken from the two.
+    assert 300 <= stack.seconds < 310
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    [window_id] = {event.window_id for event in stack.uploaded()}
+    assert window_id in printed.err.splitlines()[-1]
+
+
+def test_metrics_out_of_reach_until_the_timeout_leave_the_result_of_the_ledger(
+    stack: ImitatedStack,
+) -> None:
+    out_of_order(stack, OUT_OF_REACH, 200, 9999, "GetMetricData")
+
+    assert stack.check("--timeout-minutes", "2", measured=None) == 0
+
+    assert 300 <= stack.seconds < 310
+    assert stack.report["passed"] is True
+    problem = stack.report["writes"]["problem"]
+    assert str(OUT_OF_REACH) in problem
+    # How the window ended is known.
+    assert "so the writes of this run are not known:" in problem
+    assert stack.report["window_id"] not in problem
+
+
+@pytest.mark.parametrize(
+    ("wrong", "verdict"),
+    [
+        ("nothing", "ledger ok, trial balance ok, dead letters ok"),
+        ("ledger", "ledger FAILED, trial balance ok, dead letters ok"),
+        ("trial balance", "ledger ok, trial balance FAILED, dead letters ok"),
+        ("dead letters", "ledger ok, trial balance ok, dead letters FAILED"),
+    ],
+)
+def test_the_verdict_is_said_before_the_metrics_are_asked_for(
+    make_stack: MakeStack,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wrong: str,
+    verdict: str,
+) -> None:
+    ledger = InMemoryLedger()
+    stack = make_stack(ledger)
+    if wrong == "ledger":
+        monkeypatch.setattr(ledger, "exceptions", list)
+    elif wrong == "trial balance":
+        monkeypatch.setattr(aws_check, "balances_to_zero", lambda entries: False)
+
+    def sleep(seconds: float) -> None:
+        ImitatedStack.sleep(stack, seconds)
+        if seconds > 100 and wrong == "dead letters":
+            stack.set_aside("late")
+
+    stack.sleep = sleep  # type: ignore[method-assign]
+    # Somebody has no patience for the metrics.
+    out_of_order(stack, KeyboardInterrupt(), 200, 9999, "GetMetricData")
+    with pytest.raises(KeyboardInterrupt):
+        stack.check(measured=None)
+
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert printed.err.splitlines()[-1] == verdict
+
+
+@pytest.mark.parametrize(
+    ("code", "temporary"),
+    [
+        ("ProvisionedThroughputExceededException", True),
+        ("RequestLimitExceeded", True),
+        ("RequestThrottled", True),
+        ("RequestTimeout", True),
+        ("RequestTimeoutException", True),
+        ("ThrottledException", True),
+        ("Throttling", True),
+        ("ThrottlingException", True),
+        ("TooManyRequestsException", True),
+        ("AccessDenied", False),
+        ("ExpiredToken", False),
+        ("ValidationError", False),
+    ],
+)
+def test_only_an_answer_that_passes_with_time_is_temporary(code: str, temporary: bool) -> None:
+    assert deployed_stack.is_temporary(refusal(code)) is temporary
+
+
+@pytest.mark.parametrize("code", ["ExpiredTokenException", "AccessDeniedException"])
+@pytest.mark.parametrize(("read", "start"), [("posted_parts", 10), ("entries", 200)])
+def test_a_refusal_ends_the_run_at_once(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str], code: str, read: str, start: int
+) -> None:
+    out_of_order(stack, refusal(code), start, 9999, read)
+
+    assert stack.check(measured=None) == 2
+
+    assert start <= stack.seconds < start + 15
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert code in printed.err.splitlines()[-1]
+
+
+def test_the_wait_ends_at_the_timeout(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stack.works = False
+
+    assert stack.check("--timeout-minutes", "2", measured=None) == 1
+
+    assert 120 <= stack.report["seconds"] == stack.seconds < 130
+    assert (stack.report["parts"], stack.report["posted_parts"]) == (1, 0)
+    assert "\nparts posted    FAILED (0 of 1 after 120 s)" in capsys.readouterr().out
+
+
+def test_the_cost_comes_from_the_consumed_units(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    units = [1_000_000.0, 599_999.5, 0.5]
+    assert stack.check(measured={**MEASURED, "write_units": units}) == 0
+
+    writes, ledger = stack.report["writes"], stack.report["ledger"]
+    assert (writes["conflicts"], writes["throttled"]) == (7, 2)
+    assert (writes["units"], writes["cost_microdollars"]) == (1_600_000, 1_000_000)
+    facts = {event for event in stack.uploaded() if not event.event_id.endswith("-close")}
+    estimate = 4 * len(facts) + 4 * ledger["expected_entries"]
+    assert writes["estimated_units"] == estimate
+    assert writes["estimated_cost_microdollars"] == estimate * 625 // 1000
+    printed = capsys.readouterr().out.splitlines()
+    assert "conflicts       7" in printed
+    assert "throttled       2" in printed
+    assert (
+        "write units     1,600,000, or $1.00 for writes alone at the price of us-east-1" in printed
+    )
+    dollars = writes["estimated_cost_microdollars"] / 1_000_000
+    [line] = [line for line in printed if line.startswith("Estimate, not measured: ")]
+    assert f"{estimate:,} write units, or ${dollars:.4f}" in line
+
+
+def test_a_cost_that_is_not_known_yet_is_not_shown_as_zero(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert stack.check(measured={"conflicts": [], "throttled": [], "write_units": []}) == 0
+
+    # Without writes, nothing has arrived yet, so a count of 0 conflicts means nothing either.
+    writes = stack.report["writes"]
+    names = ("conflicts", "throttled", "units", "cost_microdollars")
+    assert [writes[name] for name in names] == [None] * 4
+    assert writes["estimated_units"] > 0
+    printed = capsys.readouterr().out
+    for line in ("conflicts    ", "throttled    ", "write units  "):
+        assert f"\n{line}   not reported\n" in printed
+    assert f"\nreason          {writes['problem']}\n" in printed
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [("InternalError", "Complete"), ("Complete", "Forbidden"), ("PartialData", "PartialData")],
+)
+def test_a_metric_without_a_complete_answer_is_not_reported(
+    stack: ImitatedStack, codes: tuple[str, str]
+) -> None:
+    assert stack.check(codes={"conflicts": codes}) == 0
+    writes = stack.report["writes"]
+    assert (writes["conflicts"], writes["throttled"], writes["units"]) == (None, 2, 341)
+    assert "TransactionConflict" in writes["problem"]
+
+    assert stack.check(codes={"write_units": codes}) == 0
+    writes = stack.report["writes"]
+    assert (writes["conflicts"], writes["throttled"], writes["units"]) == (None, None, None)
+    assert "ConsumedWriteCapacityUnits" in writes["problem"]
+
+
+def test_a_refusal_of_the_metrics_ends_the_run_before_the_upload(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert stack.check(measured=None, refused="AccessDenied") == 2
+
+    assert "AccessDenied" in one_line(capsys)
+    stack.sleep(1)
+    assert stack.files == {}
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_a_refusal_of_the_metrics_at_the_end_leaves_the_result_of_the_ledger(
+    make_stack: MakeStack,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+) -> None:
+    ledger = InMemoryLedger()
+    stack = make_stack(ledger)
+    if status == 1:
+        monkeypatch.setattr(ledger, "exceptions", list)
+
+    assert stack.check(measured=refusal("AccessDenied")) == status
+
+    report = stack.report
+    assert report["passed"] is (status == 0)
+    assert report["ledger"]["entries"] == report["ledger"]["expected_entries"] > 40
+    assert report["writes"]["units"] is None
+    assert "AccessDenied" in report["writes"]["problem"]
+    printed = capsys.readouterr().out
+    assert f"\nledger          {'FAILED' if status else 'ok'} (" in printed
+    assert f"\nreason          {report['writes']['problem']}\n" in printed
+
+
+ARN = "arn:aws:sqs:us-east-1:123456789012:SettleGuard-EventsQueue"
+FUNCTION_LOGS = "/aws/lambda/SettleGuard-Helper"
+STACK_LOGS = "SettleGuard-SplitFilesLogs"
+
+
+class Account:
+    """What the services answer when they are asked for leftovers."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._stubs = {}
+        for name in ("cloudformation_client", "tagging_client", "logs_client"):
+            client = getattr(clients, name)()
+            self._stubs[name] = Stubber(client)
+            self._stubs[name].activate()
+            monkeypatch.setattr(clients, name, lambda client=client: client)
+
+    def leftovers(
+        self,
+        status: str | None = None,
+        tagged: Sequence[str] = (),
+        function_logs: Sequence[str] = (),
+        stack_logs: Sequence[str] = (),
+        stack: str | None = None,
+    ) -> int:
+        """Run the command on an account that holds these things, and return its status."""
+        name = stack or "SettleGuard"
+        cloudformation = self._stubs["cloudformation_client"]
+        if status is None:
+            cloudformation.add_client_error(
+                "describe_stacks", *NO_STACK, expected_params={"StackName": name}
+            )
+        else:
+            cloudformation.add_response("describe_stacks", stack_description({}, status))
+        # Every answer comes in two pages, with the first thing alone on the first.
+        request: dict[str, Any] = {"TagFilters": [{"Key": "project", "Values": ["settleguard"]}]}
+        resources = [{"ResourceARN": arn} for arn in tagged]
+        self._stubs["tagging_client"].add_response(
+            "get_resources",
+            {"ResourceTagMappingList": resources[:1], "PaginationToken": "more"},
+            request,
+        )
+        self._stubs["tagging_client"].add_response(
+            "get_resources",
+            {"ResourceTagMappingList": resources[1:]},
+            {**request, "PaginationToken": "more"},
+        )
+        logs = {f"/aws/lambda/{name}": function_logs, f"{name}-": stack_logs}
+        for prefix, groups in logs.items():
+            described = [{"logGroupName": group} for group in groups]
+            self._stubs["logs_client"].add_response(
+                "describe_log_groups",
+                {"logGroups": described[:1], "nextToken": "more"},
+                {"logGroupNamePrefix": prefix},
+            )
+            self._stubs["logs_client"].add_response(
+                "describe_log_groups",
+                {"logGroups": described[1:]},
+                {"logGroupNamePrefix": prefix, "nextToken": "more"},
+            )
+
+        result = aws_check.main(["leftovers", *(["--stack", stack] if stack else [])])
+
+        for stub in self._stubs.values():
+            stub.assert_no_pending_responses()
+        return result
+
+
+@pytest.fixture
+def account(aws: None, monkeypatch: pytest.MonkeyPatch) -> Account:
+    return Account(monkeypatch)
+
+
+def test_leftovers_are_listed(account: Account, capsys: pytest.CaptureFixture[str]) -> None:
+    status = account.leftovers("DELETE_FAILED", [ARN], [FUNCTION_LOGS], [STACK_LOGS])
+
+    assert status == 1
+    printed = capsys.readouterr().out
+    assert printed.splitlines()[:4] == [
+        "stack           SettleGuard (DELETE_FAILED)",
+        f"tagged          {ARN}",
+        f"log group       {FUNCTION_LOGS}",
+        f"log group       {STACK_LOGS}",
+    ]
+    assert "linger" in printed
+
+    assert account.leftovers() == 0
+    assert capsys.readouterr().out == "Nothing is left of SettleGuard in us-east-1.\n"
+
+
+def test_every_page_of_the_leftovers_is_listed(
+    account: Account, capsys: pytest.CaptureFixture[str]
+) -> None:
+    names = [str(number) for number in range(3)]
+
+    assert account.leftovers(tagged=names, function_logs=names, stack_logs=names) == 1
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:3] == [f"tagged          {name}" for name in names]
+    assert lines[3:9] == [f"log group       {name}" for name in names * 2]
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        {"status": "CREATE_COMPLETE"},
+        {"tagged": [ARN]},
+        {"function_logs": [FUNCTION_LOGS]},
+        {"stack_logs": [STACK_LOGS]},
+    ],
+    ids=lambda found: next(iter(found)),
+)
+def test_any_single_leftover_is_enough(
+    account: Account, found: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert account.leftovers(**found) == 1
+
+    # Only tags outlive what they were on.
+    assert ("linger" in capsys.readouterr().out) == ("tagged" in found)
+
+
+def test_leftovers_of_a_stack_with_another_name(
+    account: Account, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert account.leftovers(stack="Other", stack_logs=["Other-Logs"]) == 1
+
+    assert capsys.readouterr().out == "log group       Other-Logs\n"
+
+
+@pytest.mark.parametrize("command", ["run", "leftovers"])
+def test_without_credentials_it_says_so(no_credentials: None, command: str) -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", "settleguard.entrypoints.aws_check", command],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    assert (done.returncode, done.stdout) == (2, "")
+    assert done.stderr == "aws_check: Unable to locate credentials\n"
+
+
+def one_line(capsys: pytest.CaptureFixture[str]) -> str:
+    """The only line that was printed, which has to be on stderr."""
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    [line] = printed.err.splitlines()
+    return line
+
+
+@pytest.mark.parametrize("command", ["run", "leftovers"])
+@pytest.mark.parametrize(
+    ("variable", "value", "message"),
+    [("AWS_DEFAULT_REGION", None, "region"), ("AWS_PROFILE", "missing", "profile (missing)")],
+)
+def test_without_a_region_or_the_profile_it_says_so(
+    no_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    variable: str,
+    value: str | None,
+    message: str,
+) -> None:
+    if value is None:
+        monkeypatch.delenv(variable)
+    else:
+        monkeypatch.setenv(variable, value)
+
+    assert aws_check.main([command]) == 2
+
+    assert message in one_line(capsys)
+
+
+@pytest.mark.parametrize(
+    ("command", "code", "message", "shown"),
+    [
+        ("run", *NO_STACK, "there is no stack SettleGuard in us-east-1"),
+        ("run", "ExpiredToken", "The security token is expired", "The security token is expired"),
+        ("leftovers", "ExpiredToken", "The security token is expired", "is expired"),
+        ("run", "AccessDenied", "User is not authorized", "User is not authorized"),
+        ("leftovers", "AccessDenied", "User is not authorized", "User is not authorized"),
+        ("leftovers", "ValidationError", "1 error:\nbad stackName", "1 error: bad stackName"),
+    ],
+)
+def test_what_cloudformation_refuses_is_one_line(
+    aws: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    code: str,
+    message: str,
+    shown: str,
+) -> None:
+    cloudformation = clients.cloudformation_client()
+    monkeypatch.setattr(clients, "cloudformation_client", lambda: cloudformation)
+    with Stubber(cloudformation) as stub:
+        stub.add_client_error("describe_stacks", code, message)
+
+        assert aws_check.main([command]) == 2
+
+    assert shown in one_line(capsys)
+
+
+def test_a_stack_that_is_not_finished_is_named_with_its_status(
+    aws: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloudformation = clients.cloudformation_client()
+    monkeypatch.setattr(clients, "cloudformation_client", lambda: cloudformation)
+    with Stubber(cloudformation) as stub:
+        stub.add_response("describe_stacks", stack_description({}, "CREATE_IN_PROGRESS"))
+
+        assert aws_check.main(["run"]) == 2
+
+    line = one_line(capsys)
+    assert "SettleGuard" in line
+    assert "CREATE_IN_PROGRESS" in line
+
+
+def test_a_refusal_during_the_run_is_reported_without_a_traceback(
+    stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sqs = clients.sqs_client()
+    monkeypatch.setattr(clients, "sqs_client", lambda: sqs)
+    with Stubber(sqs) as stub:
+        stub.add_client_error("get_queue_attributes", "AccessDenied", "User is not authorized")
+
+        assert stack.check(measured=None) == 2
+
+    assert "User is not authorized" in one_line(capsys)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        [],
+        ["run", "--rows", "19"],
+        ["run", "--rows", "many"],
+        ["run", "--timeout-minutes", "0"],
+        ["leftovers", "--rows", "40"],
+    ],
+)
+def test_options_that_make_no_sense_are_refused(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit) as refusal:
+        aws_check.main(arguments)
+
+    assert refusal.value.code == 2
+
+
+def test_a_report_that_cannot_be_written_stops_the_run_before_the_upload(
+    stack: ImitatedStack, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "missing" / "report.json"
+
+    with pytest.raises(SystemExit) as refused:
+        aws_check.main(["run", "--json", str(path)], now=stack.now, sleep=stack.sleep)
+
+    assert refused.value.code == 2
+    assert str(path) in capsys.readouterr().err
+    stack.sleep(1)
+    assert stack.files == {}
+
+
+def test_a_run_that_does_not_happen_leaves_the_report_as_it_was(tmp_path: Path) -> None:
+    old, new = tmp_path / "old.json", tmp_path / "new.json"
+    old.write_text("{}")
+
+    # There are no credentials.
+    assert aws_check.main(["run", "--json", str(old)]) == 2
+    assert aws_check.main(["run", "--json", str(new)]) == 2
+
+    assert old.read_text() == "{}"
+    assert not new.exists()

@@ -1,12 +1,25 @@
-"""Record facts, and reconcile a window once every fact it expects has arrived."""
+"""Record facts, and reconcile a window once every fact it expects has arrived.
+
+`close_window` does all of it in one go, for a worker without a time limit. `close_in_parts` freezes
+the window and sends one message per part, and `post_part` reconciles one part.
+"""
 
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
 
-from settleguard.application.ports import AddResult, Fact, FactStore, Ledger
+from settleguard.application.codec import part_to_json
+from settleguard.application.parts import FACTS_PER_PART, Part, split
+from settleguard.application.ports import (
+    AddResult,
+    Fact,
+    FactStore,
+    Ledger,
+    MessageSender,
+    OutgoingMessage,
+)
 from settleguard.domain.errors import FactConflict, LateFact, WindowOverflow
-from settleguard.domain.events import WindowClosed
+from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from settleguard.domain.journal import capture_entry, settlement_entry
 from settleguard.domain.matching import match as match_window
 
@@ -35,6 +48,57 @@ def close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers:
     Raises WindowOverflow, with nothing posted, if there are more facts than expected, and
     FactConflict if the window is already closed with other expected counts.
     """
+    if not _freeze(facts, event):
+        return False
+    captures, rows = facts.load(event.window_id)
+    _check_frozen((len(captures), len(rows)), event)
+    _post(ledger, captures, rows, workers)
+    return True
+
+
+def close_in_parts(
+    facts: FactStore,
+    parts: MessageSender,
+    event: WindowClosed,
+    facts_per_part: int = FACTS_PER_PART,
+) -> bool:
+    """Send a message for every part of a window. False, with nothing sent, while facts are missing.
+
+    Parts that are already posted are not sent, so after a stop at any point it can be run again.
+    Raises the same errors as `close_window`, with nothing sent.
+    """
+    if not _freeze(facts, event):
+        return False
+    _check_frozen(facts.counts(event.window_id), event)
+    posted = facts.posted_parts(event.window_id)
+    parts.send(
+        [
+            OutgoingMessage(part_to_json(part))
+            for part in split(event, facts_per_part)
+            if part not in posted
+        ]
+    )
+    return True
+
+
+def post_part(facts: FactStore, ledger: Ledger, part: Part, workers: int = 8) -> None:
+    """Reconcile one part of a closed window. Does nothing if the part is recorded as posted.
+
+    Parts can be posted in any order, at the same time, and again after a stop at any point.
+    Raises RuntimeError, with nothing posted, if the window is not closed.
+    """
+    if part in facts.posted_parts(part.window_id):
+        return
+    if facts.closed_window(part.window_id) is None:
+        raise RuntimeError(f"window {part.window_id} is not closed, so its facts can still change")
+    captures, rows = facts.load_part(part)
+    _post(ledger, captures, rows, workers)
+    # Last, so that a part recorded as posted is complete.
+    facts.mark_posted(part)
+
+
+def _freeze(facts: FactStore, event: WindowClosed) -> bool:
+    """Close the window. False, without closing it, while facts are missing."""
     counts = facts.counts(event.window_id)
     if counts != event.expected_counts:
         # First, because a closed window is frozen: waiting for more facts would never end.
@@ -42,20 +106,26 @@ def close_window(facts: FactStore, ledger: Ledger, event: WindowClosed, workers:
         _reject_overflow(counts, event)
         return False
     facts.mark_closed(event)
+    return True
 
-    # The facts are frozen now, but one more may have been accepted between the count and the close.
-    captures, rows = facts.load(event.window_id)
-    loaded = len(captures), len(rows)
-    _reject_overflow(loaded, event)
-    if loaded != event.expected_counts:
-        raise RuntimeError(f"window {event.window_id} lost facts: {loaded} left of {counts}")
 
+def _check_frozen(counts: tuple[int, int], event: WindowClosed) -> None:
+    """Check the counts of a frozen window, as a fact may have been accepted before the close."""
+    _reject_overflow(counts, event)
+    if counts != event.expected_counts:
+        raise RuntimeError(
+            f"window {event.window_id} lost facts: {counts} left of {event.expected_counts}"
+        )
+
+
+def _post(
+    ledger: Ledger, captures: list[PaymentCaptured], rows: list[SettlementRow], workers: int
+) -> None:
     result = match_window(captures, rows)
     # Each call finishes before the next starts: a settlement needs its capture to be posted.
     _for_each(ledger.post, map(capture_entry, result.postable_captures), workers)
     _for_each(ledger.post, map(settlement_entry, result.matches), workers)
     _for_each(ledger.put_exception, result.exceptions, workers)
-    return True
 
 
 def _reject_conflicting_close(facts: FactStore, event: WindowClosed) -> None:

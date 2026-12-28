@@ -5,7 +5,16 @@ from collections.abc import Iterable
 from dataclasses import replace
 from threading import Lock
 
-from settleguard.application.ports import AddResult, Fact, Ledger, Message, PostResult
+from settleguard.application.parts import Part
+from settleguard.application.ports import (
+    AddResult,
+    Fact,
+    Ledger,
+    Message,
+    OutgoingMessage,
+    PostResult,
+)
+from settleguard.application.windows import record_fact
 from settleguard.domain.digest import ledger_digest
 from settleguard.domain.errors import FactConflict, PostingConflict
 from settleguard.domain.events import PaymentCaptured, SettlementRow, WindowClosed
@@ -57,6 +66,7 @@ class InMemoryFactStore:
         self._lock = Lock()
         self._facts: defaultdict[str, dict[str, Fact]] = defaultdict(dict)
         self._closed: dict[str, WindowClosed] = {}
+        self._posted: set[Part] = set()
 
     def add(self, fact: Fact) -> AddResult:
         with self._lock:
@@ -81,6 +91,13 @@ class InMemoryFactStore:
         rows = [fact for fact in facts if isinstance(fact, SettlementRow)]
         return captures, rows
 
+    def load_part(self, part: Part) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
+        captures, rows = self.load(part.window_id)
+        return (
+            [capture for capture in captures if part.holds(capture.payment_ref)],
+            [row for row in rows if part.holds(row.payment_ref)],
+        )
+
     def closed_window(self, window_id: str) -> WindowClosed | None:
         with self._lock:
             return self._closed.get(window_id)
@@ -90,6 +107,14 @@ class InMemoryFactStore:
             closed = self._closed.setdefault(event.window_id, event)
         if closed.expected_counts != event.expected_counts:
             raise FactConflict(f"window {event.window_id} is already closed with other counts")
+
+    def mark_posted(self, part: Part) -> None:
+        with self._lock:
+            self._posted.add(part)
+
+    def posted_parts(self, window_id: str) -> set[Part]:
+        with self._lock:
+            return {part for part in self._posted if part.window_id == window_id}
 
 
 class InMemoryQueue:
@@ -130,6 +155,73 @@ class InMemoryQueue:
 
     def dead_letters(self) -> list[tuple[str, str]]:
         return list(self._dead)
+
+
+class RecordingSender:
+    """Implements the MessageSender port."""
+
+    def __init__(self) -> None:
+        self.messages: list[OutgoingMessage] = []
+
+    def send(self, messages: Iterable[OutgoingMessage]) -> None:
+        self.messages.extend(messages)
+
+
+class Interrupted(Exception):
+    """Stands for a process that stops part way."""
+
+
+class InterruptedLedger(InMemoryLedger):
+    """Stops at the given write, counting entries and exceptions."""
+
+    def __init__(self, stop_at: int) -> None:
+        super().__init__()
+        self.stop_at = stop_at
+        self.writes = 0
+
+    def _count(self) -> None:
+        self.writes += 1
+        if self.writes == self.stop_at:
+            raise Interrupted
+
+    def post(self, entry: Entry) -> PostResult:
+        self._count()
+        return super().post(entry)
+
+    def put_exception(self, e: ReconException) -> None:
+        self._count()
+        super().put_exception(e)
+
+
+class AddsBeforeClosing(InMemoryFactStore):
+    """Another worker records one more fact between the count and the close."""
+
+    def __init__(self, extra: Fact) -> None:
+        super().__init__()
+        self._extra = extra
+
+    def mark_closed(self, event: WindowClosed) -> None:
+        self.add(self._extra)
+        super().mark_closed(event)
+
+
+class LosesFacts(InMemoryFactStore):
+    """Breaks its contract: the captures of a window are missing once it is closed."""
+
+    def load(self, window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
+        captures, rows = super().load(window_id)
+        return ([] if self.closed_window(window_id) else captures), rows
+
+
+def stored(facts: Iterable[Fact]) -> InMemoryFactStore:
+    store = InMemoryFactStore()
+    for fact in facts:
+        assert record_fact(store, fact)
+    return store
+
+
+def is_empty(ledger: Ledger) -> bool:
+    return not (ledger.entries() or ledger.payment_statuses() or ledger.exceptions())
 
 
 def facts_of(data: Dataset) -> list[Fact]:

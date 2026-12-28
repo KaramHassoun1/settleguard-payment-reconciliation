@@ -1,0 +1,124 @@
+"""Splitting a window by payment reference."""
+
+from typing import Any
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from settleguard.application.parts import BUCKETS, Part, bucket_of, split
+from settleguard.domain.events import (
+    MAX_ID_BYTES,
+    Event,
+    PaymentCaptured,
+    SettlementRow,
+    WindowClosed,
+)
+from settleguard.domain.matching import match
+from tests.strategies import deliveries
+
+
+def test_the_hash_of_a_reference_never_changes() -> None:
+    assert bucket_of("PAY-0000000001-95") == 45132
+    assert bucket_of("PAY-0000000002-92") == 22422
+    assert bucket_of("") == 58288
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 7, 40, BUCKETS])
+def test_every_bucket_belongs_to_exactly_one_part(count: int) -> None:
+    ranges = [Part("w1", index, count).buckets for index in range(count)]
+    covered = [bucket for first, last in ranges for bucket in range(first, last + 1)]
+    assert covered == list(range(BUCKETS))
+
+
+def test_a_part_holds_the_references_whose_bucket_is_in_its_range() -> None:
+    # Bucket 45132 is in the third of four equal ranges.
+    ref = "PAY-0000000001-95"
+    assert [Part("w1", index, 4).holds(ref) for index in range(4)] == [False, False, True, False]
+    # Alone in a range, so that the bucket is both its first and its last.
+    assert Part("w1", 45132, BUCKETS).holds(ref)
+    assert not Part("w1", 45131, BUCKETS).holds(ref)
+    assert not Part("w1", 45133, BUCKETS).holds(ref)
+
+
+@pytest.mark.parametrize(
+    ("facts", "parts"), [(0, 1), (1, 1), (10_000, 1), (10_001, 2), (397_966, 40)]
+)
+def test_a_window_is_split_by_its_expected_facts(facts: int, parts: int) -> None:
+    captures = facts // 3
+    close = WindowClosed("close", "w1", captures, facts - captures)
+    assert split(close) == [Part("w1", index, parts) for index in range(parts)]
+
+
+def test_a_window_has_no_more_parts_than_buckets() -> None:
+    parts = split(WindowClosed("close", "w1", BUCKETS, 1), facts_per_part=1)
+    assert len(parts) == BUCKETS
+
+
+@pytest.mark.parametrize("facts_per_part", [0, -1])
+def test_a_window_cannot_be_split_into_parts_of_no_facts(facts_per_part: int) -> None:
+    with pytest.raises(ValueError, match="facts_per_part"):
+        split(WindowClosed("close", "w1", 1, 1), facts_per_part)
+
+
+@pytest.mark.parametrize(("index", "count"), [(-1, 1), (1, 1), (0, 0), (0, -1), (0, BUCKETS + 1)])
+def test_a_part_that_cannot_exist_is_refused(index: int, count: int) -> None:
+    with pytest.raises(ValueError):
+        Part("w1", index, count)
+
+
+@pytest.mark.parametrize(
+    ("index", "count"), [(False, 1), (0, True), (0.0, 1), (0, 1.0), ("0", 1), (None, 1)]
+)
+def test_a_number_of_another_type_is_refused(index: Any, count: Any) -> None:
+    with pytest.raises(TypeError):
+        Part("w1", index, count)
+
+
+@pytest.mark.parametrize(
+    ("window_id", "error"),
+    [
+        (None, TypeError),
+        (1, TypeError),
+        ("", ValueError),
+        ("\ud800", ValueError),
+        ("x" * (MAX_ID_BYTES + 1), ValueError),
+        # Short enough in characters, but not in bytes.
+        ("é" * (MAX_ID_BYTES // 2 + 1), ValueError),
+    ],
+)
+def test_a_part_needs_a_window_id_that_an_event_can_have(
+    window_id: Any, error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        Part(window_id, 0, 1)
+
+
+def test_the_longest_window_id_is_accepted() -> None:
+    assert Part("é" * (MAX_ID_BYTES // 2), 0, 1).window_id == "é" * (MAX_ID_BYTES // 2)
+
+
+@given(deliveries(), st.integers(1, 50))
+def test_matching_the_parts_equals_matching_the_window(
+    deliveries: tuple[list[Event], list[Event]], count: int
+) -> None:
+    events, _ = deliveries
+    captures = [event for event in events if isinstance(event, PaymentCaptured)]
+    rows = [event for event in events if isinstance(event, SettlementRow)]
+    whole = match(captures, rows)
+
+    results = [
+        match(
+            [capture for capture in captures if part.holds(capture.payment_ref)],
+            [row for row in rows if part.holds(row.payment_ref)],
+        )
+        for part in (Part("w1", index, count) for index in range(count))
+    ]
+
+    # Sorted lists and not sets, so that an item found by two parts is noticed.
+    postable = [capture for result in results for capture in result.postable_captures]
+    assert sorted(postable, key=lambda c: c.event_id) == list(whole.postable_captures)
+    matches = [match for result in results for match in result.matches]
+    assert sorted(matches, key=lambda m: m.capture.event_id) == list(whole.matches)
+    exceptions = [exception for result in results for exception in result.exceptions]
+    assert sorted(exceptions, key=lambda e: e.exception_id) == list(whole.exceptions)

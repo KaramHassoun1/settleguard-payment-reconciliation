@@ -7,7 +7,9 @@ import sys
 IMPORT_EVERYTHING_WITHOUT_DEV_PACKAGES = """
 import importlib, pkgutil, sys
 
-sys.modules["mypy_boto3_dynamodb"] = None
+services = "cloudformation cloudwatch dynamodb logs resourcegroupstaggingapi s3 sqs"
+for service in services.split():
+    sys.modules[f"mypy_boto3_{service}"] = None
 import settleguard
 
 for module in pkgutil.walk_packages(settleguard.__path__, "settleguard."):

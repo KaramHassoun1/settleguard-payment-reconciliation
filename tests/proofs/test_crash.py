@@ -4,11 +4,7 @@ The kill is real: no exception handler, `finally` block or connection close runs
 """
 
 import random
-import signal
-import sqlite3
-import subprocess
-import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -21,17 +17,20 @@ from settleguard.adapters.dynamodb.ledger import DynamoLedger
 from settleguard.adapters.sqlite.queue import SqliteQueue
 from settleguard.application.codec import to_json
 from settleguard.application.worker import DrainReport, drain
-from settleguard.domain.journal import trial_balance
 from settleguard.synthetic.generator import generate
 from tests.conftest import temporary_table
 from tests.fakes import digest_of
+from tests.proofs.killing import (
+    assert_balanced_and_settled_once,
+    kill_worker,
+    run_worker,
+    stored_messages,
+)
 
 pytestmark = pytest.mark.db
 
 DATA = generate(5, 30)
 WORKER = Path(__file__).with_name("crash_worker.py")
-# Far above what a run takes, so that only a hung worker reaches it.
-WORKER_TIMEOUT_SECONDS = 15
 
 
 class Reference(NamedTuple):
@@ -84,39 +83,15 @@ def ledger(client: DynamoDBClient, table_name: str) -> DynamoLedger:
     return DynamoLedger(client, table_name)
 
 
-def run_worker(
-    queue_path: Path, table: str, point: str, nth: int
-) -> subprocess.CompletedProcess[str]:
-    command = [sys.executable, str(WORKER), str(queue_path), table, point, str(nth)]
-    try:
-        return subprocess.run(
-            command, capture_output=True, text=True, timeout=WORKER_TIMEOUT_SECONDS
-        )
-    except subprocess.TimeoutExpired as error:
-        pytest.fail(f"worker hung at {point} {nth}; stderr: {error.stderr!r}")
-
-
-def kill_worker(queue_path: Path, table: str, point: str, nth: int) -> None:
-    worker = run_worker(queue_path, table, point, nth)
-    # Exactly this code, so that a worker which merely failed does not count as killed.
-    assert worker.returncode == -signal.SIGKILL, worker.stderr
-
-
-def stored_messages(queue_path: Path) -> Counter[str]:
-    """Messages by state, read from the file itself.
-
-    Opening it as a SqliteQueue would release the message that the killed worker held.
-    """
-    with closing(sqlite3.connect(queue_path)) as connection:
-        states = connection.execute("SELECT in_flight FROM messages").fetchall()
-    return Counter("in flight" if in_flight else "waiting" for (in_flight,) in states)
+def worker_arguments(queue_path: Path, table: str, point: str, nth: int) -> list[object]:
+    return [WORKER, queue_path, table, point, nth]
 
 
 def finish_and_check(
     queue_path: Path, table: str, ledger: DynamoLedger, reference: Reference
 ) -> None:
     """Start a worker that is left alone, and check that nothing was lost or posted twice."""
-    worker = run_worker(queue_path, table, "none", 0)
+    worker = run_worker(worker_arguments(queue_path, table, "none", 0))
     assert worker.returncode == 0, worker.stderr
 
     entries = ledger.entries()
@@ -129,13 +104,7 @@ def finish_and_check(
         assert queue.pending() == 0
         assert queue.dead_letters() == []
 
-    totals: defaultdict[str, int] = defaultdict(int)
-    for (_, currency), balance in trial_balance(entries).items():
-        totals[currency] += balance
-    assert not any(totals.values()), totals
-
-    settlements = Counter(entry.payment_ref for entry in entries if entry.kind == "settlement")
-    assert max(settlements.values()) == 1
+    assert_balanced_and_settled_once(entries)
 
 
 @pytest.mark.parametrize("point", ["before_post", "after_post", "before_ack"])
@@ -150,7 +119,7 @@ def test_kill_then_restart_gives_the_same_ledger(
 ) -> None:
     call = reference.hook_calls[point] if nth == "last" else nth
 
-    kill_worker(queue_path, table_name, point, call)
+    kill_worker(worker_arguments(queue_path, table_name, point, call))
 
     # The kill landed where it claims to, and what was written before it survived.
     written = {"before_post": call - 1, "after_post": call}
@@ -168,7 +137,7 @@ def test_repeated_kills_give_the_same_ledger(
 ) -> None:
     written = 0
     for nth in (1, 2, 3):
-        kill_worker(queue_path, table_name, "after_post", nth)
+        kill_worker(worker_arguments(queue_path, table_name, "after_post", nth))
         # Only new writes reach the hook, so each restart gets this much further.
         written += nth
         assert len(ledger.entries()) == written

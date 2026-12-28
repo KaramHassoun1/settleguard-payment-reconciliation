@@ -9,7 +9,6 @@ from typing import NamedTuple
 
 import pytest
 from hypothesis import given, settings
-from hypothesis import strategies as st
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
@@ -18,12 +17,12 @@ from settleguard.adapters.sqlite.queue import SqliteQueue
 from settleguard.application.codec import to_json
 from settleguard.application.ports import FactStore, Ledger, MessageQueue
 from settleguard.application.worker import DrainReport, drain
-from settleguard.domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from settleguard.domain.events import Event
 from settleguard.domain.matching import ReconException
-from settleguard.domain.refs import make_ref
 from settleguard.synthetic.generator import Dataset, generate
 from tests.conftest import temporary_table
 from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of, facts_of
+from tests.strategies import deliveries
 
 DATA = generate(3, 60)
 # Two windows with no payment in common: the references of the first are numbered below 61.
@@ -132,51 +131,8 @@ def test_ten_shuffles_of_two_interleaved_windows_give_one_ledger(
     assert len(digests) == 1
 
 
-type _Payment = tuple[str, int, str, int]
-
-# Few values, so that mismatches and repeated references are common.
-_REFS = st.sampled_from([make_ref(number) for number in range(1, 6)])
-_TERMS = (st.sampled_from([1000, 2000]), st.sampled_from(["USD", "EUR"]), st.sampled_from([30, 60]))
-_PAYMENTS = st.tuples(_REFS, *_TERMS)
-_NOISE: st.SearchStrategy[list[_Payment]] = st.one_of(
-    st.just([]), st.just([]), st.lists(_PAYMENTS, max_size=3)
-)
-
-
-def _claims(payment: _Payment) -> st.SearchStrategy[_Payment]:
-    """Mostly the correct claim about a payment, sometimes one with other terms."""
-    correct = st.just(payment)
-    return st.one_of(correct, correct, correct, st.tuples(st.just(payment[0]), *_TERMS))
-
-
-@st.composite
-def _deliveries(draw: st.DrawFn) -> tuple[list[Event], list[Event]]:
-    """The events of one window in sorted order, and a reordering with repeats.
-
-    Rows drawn on their own almost never match, so most are derived from a capture.
-    """
-    captures = draw(st.lists(_PAYMENTS, max_size=5, unique_by=lambda payment: payment[0]))
-    captures += draw(_NOISE)
-    rows = [
-        draw(_claims(payment))
-        for payment in captures
-        for _ in range(draw(st.sampled_from([1, 1, 1, 0, 2])))
-    ]
-    rows += draw(_NOISE)
-    events: list[Event] = [
-        *(PaymentCaptured(f"c{i}", "w1", *fields) for i, fields in enumerate(captures)),
-        *(
-            SettlementRow(f"r{i}", "w1", ref, gross, fee, gross - fee, currency)
-            for i, (ref, gross, currency, fee) in enumerate(rows)
-        ),
-        WindowClosed("close", "w1", len(captures), len(rows)),
-    ]
-    repeats = draw(st.lists(st.sampled_from(events), max_size=8))
-    return events, draw(st.permutations(events + repeats))
-
-
 @settings(max_examples=300, deadline=None)
-@given(_deliveries())
+@given(deliveries())
 def test_any_order_gives_the_ledger_of_the_sorted_order(
     deliveries: tuple[list[Event], list[Event]],
 ) -> None:
@@ -189,7 +145,7 @@ def test_any_order_gives_the_ledger_of_the_sorted_order(
 
 @pytest.mark.db
 @settings(max_examples=25, deadline=None)
-@given(_deliveries())
+@given(deliveries())
 def test_any_order_gives_the_ledger_of_the_sorted_order_on_dynamodb(
     client: DynamoDBClient, deliveries: tuple[list[Event], list[Event]]
 ) -> None:

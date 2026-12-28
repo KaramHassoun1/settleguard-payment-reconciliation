@@ -1,0 +1,175 @@
+"""The functions as Lambda calls them: ports built from the environment, once per process."""
+
+import importlib
+import sys
+from collections import Counter
+from collections.abc import Callable
+from types import ModuleType
+from typing import Any
+
+import pytest
+from mypy_boto3_dynamodb import DynamoDBClient
+from mypy_boto3_s3 import S3Client
+from mypy_boto3_sqs import SQSClient
+
+from settleguard.adapters import aws as clients
+from settleguard.adapters.dynamodb.facts import DynamoFactStore
+from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.application.codec import to_json
+from settleguard.application.windows import close_window
+from settleguard.domain.events import Event
+from settleguard.synthetic.generator import generate
+from tests.fakes import InMemoryLedger, digest_of, facts_of, stored
+from tests.simulated_aws import notification, sqs_record
+
+LAMBDAS = "settleguard.entrypoints.lambdas"
+BUCKET = "inbox-bucket"
+QUEUES = {
+    "EVENTS_QUEUE_URL": "events",
+    "EVENTS_DEAD_LETTERS_URL": "events-dead-letters",
+    "PARTS_QUEUE_URL": "parts",
+    "PARTS_DEAD_LETTERS_URL": "parts-dead-letters",
+}
+
+# The variables that each function reads.
+NEEDED = {
+    "split_files": ["INBOX_BUCKET", "EVENTS_QUEUE_URL", "EVENTS_DEAD_LETTERS_URL"],
+    "record_events": [
+        "TABLE_NAME",
+        "EVENTS_QUEUE_URL",
+        "PARTS_QUEUE_URL",
+        "EVENTS_DEAD_LETTERS_URL",
+    ],
+    "post_parts": ["TABLE_NAME", "PARTS_DEAD_LETTERS_URL"],
+}
+
+
+class Deployment:
+    """A bucket and queues in moto, and the functions as a new process imports them."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.s3: S3Client = clients.s3_client()
+        self.sqs: SQSClient = clients.sqs_client()
+        self.s3.create_bucket(Bucket=BUCKET)
+        self.urls = {
+            name: self.sqs.create_queue(QueueName=name)["QueueUrl"] for name in QUEUES.values()
+        }
+        monkeypatch.setenv("INBOX_BUCKET", BUCKET)
+        for variable, name in QUEUES.items():
+            monkeypatch.setenv(variable, self.urls[name])
+
+        # How often the functions made each client.
+        self.built: Counter[str] = Counter()
+        for name in ("s3_client", "sqs_client", "dynamodb_client"):
+            monkeypatch.setattr(clients, name, self._counted(name, getattr(clients, name)))
+
+        monkeypatch.delitem(sys.modules, LAMBDAS, raising=False)
+        self.functions: ModuleType = importlib.import_module(LAMBDAS)
+
+    def _counted(self, name: str, build: Callable[[], Any]) -> Callable[[], Any]:
+        def counted() -> Any:
+            self.built[name] += 1
+            return build()
+
+        return counted
+
+    def call(self, function: str, *messages: Any) -> None:
+        """Pass one batch to a function, which has to acknowledge all of it."""
+        response = getattr(self.functions, function)({"Records": list(messages)}, None)
+        assert response == {"batchItemFailures": []}
+
+    def upload(self, name: str, events: list[Event]) -> None:
+        body = "\n".join(map(to_json, events)).encode()
+        self.s3.put_object(Bucket=BUCKET, Key=name, Body=body)
+        self.call("split_files", sqs_record("m0", notification(name)))
+
+    def receive(self, queue: str) -> list[Any]:
+        """Up to ten messages, taken off the queue, as Lambda passes them on."""
+        url = self.urls[queue]
+        response = self.sqs.receive_message(
+            QueueUrl=url, MaxNumberOfMessages=10, MessageAttributeNames=["All"]
+        )
+        records = []
+        for message in response.get("Messages", []):
+            attributes = {
+                name: value["StringValue"]
+                for name, value in message.get("MessageAttributes", {}).items()
+            }
+            records.append(sqs_record(message["MessageId"], message["Body"], attributes))
+            self.sqs.delete_message(QueueUrl=url, ReceiptHandle=message["ReceiptHandle"])
+        return records
+
+    def drain(self, queue: str, function: str) -> None:
+        while messages := self.receive(queue):
+            self.call(function, *messages)
+
+
+@pytest.fixture
+def deployment(aws: None, monkeypatch: pytest.MonkeyPatch) -> Deployment:
+    monkeypatch.setenv("TABLE_NAME", "no-table")
+    return Deployment(monkeypatch)
+
+
+@pytest.mark.db
+def test_a_window_goes_through_the_three_functions(
+    client: DynamoDBClient, table_name: str, aws: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TABLE_NAME", table_name)
+    monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
+    deployment = Deployment(monkeypatch)
+    data = generate(1, 20)
+
+    # The close event in a second file, so that it does not have to wait for 30 real seconds.
+    deployment.upload("inbox/the facts.jsonl", list(facts_of(data)))
+    deployment.drain("events", "record_events")
+    deployment.upload("inbox/the close.jsonl", [data.close])
+    deployment.drain("events", "record_events")
+    deployment.drain("parts", "post_parts")
+
+    expected = InMemoryLedger()
+    assert close_window(stored(facts_of(data)), expected, data.close, workers=1)
+    assert digest_of(DynamoLedger(client, table_name)) == digest_of(expected)
+    assert len(DynamoFactStore(client, table_name).posted_parts("w1")) == 1
+    assert deployment.receive("events-dead-letters") == []
+    assert deployment.receive("parts-dead-letters") == []
+
+
+def test_what_can_never_work_goes_to_the_dead_letters_of_its_queue(deployment: Deployment) -> None:
+    deployment.s3.put_object(Bucket=BUCKET, Key="inbox/a.jsonl", Body=b"{\x00}")
+    deployment.call("split_files", sqs_record("m0", notification("inbox/a.jsonl")))
+    deployment.call("record_events", sqs_record("m1", "not an event"))
+    [line, event] = deployment.receive("events-dead-letters")
+    assert line["messageAttributes"]["file"]["stringValue"] == "inbox/a.jsonl"
+    assert event["body"] == "not an event"
+
+    deployment.call("post_parts", sqs_record("m2", "not a part"))
+    [part] = deployment.receive("parts-dead-letters")
+    assert part["body"] == "not a part"
+
+
+@pytest.mark.parametrize("function", NEEDED)
+def test_a_second_call_builds_no_new_client(deployment: Deployment, function: str) -> None:
+    assert deployment.built.total() == 0
+    deployment.call(function)
+    built = deployment.built.copy()
+    assert set(built.values()) == {1}
+
+    deployment.call(function)
+
+    assert deployment.built == built
+
+
+@pytest.mark.parametrize(
+    ("function", "variable"),
+    [(function, variable) for function, variables in NEEDED.items() for variable in variables],
+)
+def test_a_missing_environment_variable_is_named(
+    deployment: Deployment, monkeypatch: pytest.MonkeyPatch, function: str, variable: str
+) -> None:
+    monkeypatch.delenv(variable)
+    with pytest.raises(RuntimeError, match=variable):
+        deployment.call(function)
+
+    # The next call looks again.
+    monkeypatch.setenv(variable, "set")
+    deployment.call(function)

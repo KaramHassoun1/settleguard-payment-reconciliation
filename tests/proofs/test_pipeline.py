@@ -1,0 +1,405 @@
+"""Files that go through the three real handlers give the ledger that `close_window` gives.
+
+The queues between the handlers reorder, repeat and redeliver messages. The seed in a test's name
+decides every random choice. In memory that repeats a run exactly, while on DynamoDB the handlers
+use several threads, whose timing no seed decides.
+"""
+
+import random
+from collections.abc import Collection, Sequence
+from threading import Lock
+from typing import NamedTuple
+
+import pytest
+
+from settleguard.adapters.dynamodb.facts import DynamoFactStore
+from settleguard.adapters.dynamodb.ledger import DynamoLedger
+from settleguard.adapters.sqs.sender import SendFailed
+from settleguard.application.codec import to_json
+from settleguard.application.deliveries import REASON
+from settleguard.application.parts import split
+from settleguard.application.ports import FactStore, Ledger, OutgoingMessage, PostResult
+from settleguard.application.windows import close_window
+from settleguard.domain.events import Event, WindowClosed
+from settleguard.domain.journal import Entry
+from settleguard.domain.matching import ReconException
+from settleguard.synthetic.generator import Dataset, generate
+from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of, facts_of, is_empty, stored
+from tests.simulated_aws import MAX_RECEIVES, Clock, Pipeline, Refused, StandardQueue
+
+FACTS_PER_PART = 20
+DATA = generate(3, 60)
+# Two windows with no payment in common: the references of the first are numbered below 61.
+FIRST = generate(4, 30, window_id="w1")
+SECOND = generate(5, 30, window_id="w2", first_ref=1000)
+
+
+class Run(NamedTuple):
+    """The stores of one run, and what makes the run repeatable."""
+
+    facts: FactStore
+    ledger: Ledger
+    seed: int
+    workers: int
+
+    def pipeline(self, ledger: Ledger | None = None, repeats: float = 0.1) -> Pipeline:
+        return Pipeline(
+            self.facts,
+            ledger or self.ledger,
+            self.seed,
+            facts_per_part=FACTS_PER_PART,
+            workers=self.workers,
+            repeats=repeats,
+        )
+
+
+@pytest.fixture
+def run(request: pytest.FixtureRequest) -> Run:
+    store, seed = request.param
+    if store == "memory":
+        # One thread, so that a failure can be repeated exactly.
+        return Run(InMemoryFactStore(), InMemoryLedger(), seed, workers=1)
+    client, table = request.getfixturevalue("client"), request.getfixturevalue("table_name")
+    return Run(DynamoFactStore(client, table), DynamoLedger(client, table), seed, workers=4)
+
+
+def runs(memory: int, dynamodb: int = 0) -> pytest.MarkDecorator:
+    """Run the test with this many seeds on each kind of store."""
+    return pytest.mark.parametrize(
+        "run",
+        [
+            *(pytest.param(("memory", n), id=f"memory-seed{n}") for n in range(memory)),
+            *(
+                pytest.param(("dynamodb", n), id=f"dynamodb-seed{n}", marks=pytest.mark.db)
+                for n in range(dynamodb)
+            ),
+        ],
+        indirect=True,
+    )
+
+
+def jsonl(events: Sequence[Event]) -> bytes:
+    return "".join(f"{to_json(event)}\n" for event in events).encode()
+
+
+def upload(pipeline: Pipeline, seed: int, *windows: Dataset, name: str = "day") -> None:
+    """Every event of the windows and 25% repeats, shuffled over three files. One is sent twice."""
+    rng = random.Random(seed)
+    events = [event for window in windows for event in window.events()]
+    events += rng.choices(events, k=len(events) // 4)
+    rng.shuffle(events)
+    files = [(f"inbox/{name} {n}.jsonl", jsonl(events[n::3])) for n in range(3)]
+    for file, content in [*files, rng.choice(files)]:
+        pipeline.upload(file, content)
+
+
+def digest_of_close_window(*windows: Dataset) -> str:
+    ledger = InMemoryLedger()
+    for window in windows:
+        assert close_window(stored(facts_of(window)), ledger, window.close, workers=1)
+    return digest_of(ledger)
+
+
+def check(run: Run, pipeline: Pipeline, *windows: Dataset) -> None:
+    """The ledger is right and complete, and nothing was set aside."""
+    assert pipeline.dead_letters() == []
+    for window in windows:
+        parts = split(window.close, FACTS_PER_PART)
+        assert len(parts) > 1
+        assert run.facts.posted_parts(window.close.window_id) == set(parts)
+    expected = frozenset[ReconException]().union(*(window.answer_key for window in windows))
+    assert set(run.ledger.exceptions()) == expected
+    assert digest_of(run.ledger) == digest_of_close_window(*windows)
+
+
+def reasons(pipeline: Pipeline) -> set[str]:
+    """Why messages were set aside. A message that is repeated can be set aside twice."""
+    return {message.attributes[REASON] for message in pipeline.dead_letters()}
+
+
+@runs(memory=10, dynamodb=3)
+def test_files_give_the_ledger_of_close_window(run: Run) -> None:
+    pipeline = run.pipeline()
+    upload(pipeline, run.seed, DATA)
+
+    pipeline.run()
+
+    check(run, pipeline, DATA)
+
+
+@runs(memory=10, dynamodb=1)
+def test_two_interleaved_windows_give_the_ledger_of_close_window(run: Run) -> None:
+    pipeline = run.pipeline()
+    upload(pipeline, run.seed, FIRST, SECOND)
+
+    pipeline.run()
+
+    check(run, pipeline, FIRST, SECOND)
+
+
+@runs(memory=10, dynamodb=1)
+def test_uploading_a_posted_window_again_changes_nothing(run: Run) -> None:
+    pipeline = run.pipeline()
+    upload(pipeline, run.seed, DATA)
+    pipeline.run()
+    digest, parts_sent = digest_of(run.ledger), pipeline.parts.sent
+    assert parts_sent > 0
+
+    upload(pipeline, run.seed + 1, DATA, name="the same day")
+    pipeline.run()
+
+    assert digest_of(run.ledger) == digest
+    assert pipeline.parts.sent == parts_sent
+    check(run, pipeline, DATA)
+
+
+class FailsNowAndThen:
+    """A ledger that raises on the given posts, counted over the whole run."""
+
+    def __init__(self, ledger: Ledger, failing: Collection[int]) -> None:
+        self._ledger = ledger
+        self._failing = failing
+        self._lock = Lock()
+        self.posts = 0
+
+    def post(self, entry: Entry) -> PostResult:
+        with self._lock:
+            self.posts += 1
+            number = self.posts
+        if number in self._failing:
+            raise RuntimeError(f"post {number} fails")
+        return self._ledger.post(entry)
+
+    def put_exception(self, e: ReconException) -> None:
+        self._ledger.put_exception(e)
+
+    def entries(self) -> list[Entry]:
+        return self._ledger.entries()
+
+    def payment_statuses(self) -> dict[str, str]:
+        return self._ledger.payment_statuses()
+
+    def exceptions(self) -> list[ReconException]:
+        return self._ledger.exceptions()
+
+
+@runs(memory=10, dynamodb=1)
+def test_a_ledger_that_fails_now_and_then_gives_the_same_ledger(run: Run) -> None:
+    # Three failures leave every part under the 5 receives that a queue allows.
+    ledger = FailsNowAndThen(run.ledger, failing={5, 40, 90})
+    pipeline = run.pipeline(ledger)
+    upload(pipeline, run.seed, DATA)
+
+    pipeline.run()
+
+    assert ledger.posts > 90
+    check(run, pipeline, DATA)
+
+
+@runs(memory=10, dynamodb=1)
+def test_sends_that_fail_now_and_then_give_the_same_ledger(run: Run) -> None:
+    # Everything once and without repeats, so that nothing makes up for a message that is lost.
+    pipeline = run.pipeline(repeats=0)
+    facts = facts_of(DATA)
+    random.Random(run.seed).shuffle(facts)
+    # What fails is the copy of the close, which has to wait for the second file, then the lines of
+    # that file, and then the parts. The seed decides how much of each send still goes through.
+    pipeline.events.failing_sends = {2, 4}
+    pipeline.parts.failing_sends = {1}
+
+    pipeline.upload("inbox/a.jsonl", jsonl([*facts[:60], DATA.close]))
+    pipeline.run(until=0)
+    assert pipeline.events.failed_sends == 1
+    assert [message.body for message in pipeline.events.messages()] == [to_json(DATA.close)]
+    pipeline.upload("inbox/b.jsonl", jsonl(facts[60:]))
+    pipeline.run()
+
+    assert (pipeline.events.failed_sends, pipeline.parts.failed_sends) == (2, 1)
+    check(run, pipeline, DATA)
+
+
+@runs(memory=3)
+def test_a_window_that_misses_a_fact_ends_as_a_dead_letter_and_can_be_sent_back(run: Run) -> None:
+    # Without repeats, as each copy of a waiting close would wait and be repeated by itself.
+    pipeline = run.pipeline(repeats=0)
+    missing = random.Random(run.seed).choice(facts_of(DATA))
+    pipeline.upload("inbox/a.jsonl", jsonl([event for event in DATA.events() if event != missing]))
+
+    pipeline.run()
+
+    [letter] = pipeline.dead_letters()
+    assert letter.body == to_json(DATA.close)
+    assert letter.attributes[REASON].startswith("still waiting for facts")
+    assert 23.9 < pipeline.clock.now / 3600 < 24.1
+    assert is_empty(run.ledger)
+
+    pipeline.upload("inbox/b.jsonl", jsonl([missing]))
+    pipeline.run()
+    pipeline.events_dead_letters.move_to(pipeline.events)
+    pipeline.run()
+
+    check(run, pipeline, DATA)
+
+
+@runs(memory=10)
+def test_a_bad_line_does_not_stop_its_file(run: Run) -> None:
+    pipeline = run.pipeline()
+    lines = jsonl(DATA.events()).splitlines(keepends=True)
+    # The first cannot be sent at all, and the second is not an event.
+    lines[10:10] = [b'{"type": "\xff"}\n', b'{"type": "refund"}\n']
+    pipeline.upload("inbox/a.jsonl", b"".join(lines))
+
+    pipeline.run()
+
+    assert reasons(pipeline) == {"not valid UTF-8", "ValueError: unknown event type: 'refund'"}
+    assert {
+        (message.attributes["file"], message.attributes["line"])
+        for message in pipeline.dead_letters()
+        if "file" in message.attributes
+    } == {("inbox/a.jsonl", "11")}
+    assert digest_of(run.ledger) == digest_of_close_window(DATA)
+
+
+@runs(memory=10)
+def test_a_second_close_with_other_counts_is_a_dead_letter(run: Run) -> None:
+    pipeline = run.pipeline()
+    upload(pipeline, run.seed, DATA)
+    pipeline.run()
+    check(run, pipeline, DATA)
+    captures, rows = DATA.close.expected_counts
+
+    pipeline.upload("inbox/late.jsonl", jsonl([WindowClosed("second", "w1", captures + 1, rows)]))
+    pipeline.run()
+
+    [reason] = reasons(pipeline)
+    assert reason.startswith("FactConflict: ")
+    assert digest_of(run.ledger) == digest_of_close_window(DATA)
+
+
+# The imitation
+
+
+def test_a_seed_always_gives_the_same_run() -> None:
+    def posted(seed: int) -> list[Entry]:
+        """The entries in the order in which they were posted."""
+        run = Run(InMemoryFactStore(), InMemoryLedger(), seed, workers=1)
+        pipeline = run.pipeline()
+        upload(pipeline, 0, DATA)
+        pipeline.run()
+        return run.ledger.entries()
+
+    assert posted(1) == posted(1)
+    assert posted(1) != posted(2)
+
+
+def new_queue(
+    dead_letters: StandardQueue | None = None, repeats: float = 0.0, seed: int = 0
+) -> StandardQueue:
+    return StandardQueue("queue", Clock(), random.Random(seed), dead_letters, repeats)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(OutgoingMessage("\x00"), id="NUL"),
+        pytest.param(OutgoingMessage("\x1f"), id="last control character"),
+        pytest.param(OutgoingMessage("\ufffe"), id="not a character"),
+        pytest.param(OutgoingMessage("\ud800"), id="half a surrogate pair"),
+        pytest.param(OutgoingMessage(""), id="empty body"),
+        pytest.param(OutgoingMessage("a" * 1_048_577), id="body too long"),
+        pytest.param(OutgoingMessage("é" * 524_289), id="body too long in bytes"),
+        pytest.param(
+            OutgoingMessage("a" * 1_048_564, attributes={"waits": "10"}), id="too long together"
+        ),
+        pytest.param(OutgoingMessage("a", attributes={"reason": "\x0b"}), id="bad attribute"),
+        pytest.param(OutgoingMessage("a", attributes={"reason": ""}), id="empty attribute"),
+        pytest.param(
+            OutgoingMessage("a", attributes={f"a{n}": "b" for n in range(11)}),
+            id="eleven attributes",
+        ),
+        pytest.param(OutgoingMessage("a", delay_seconds=901), id="delay too long"),
+        pytest.param(OutgoingMessage("a", delay_seconds=-1), id="negative delay"),
+    ],
+)
+def test_the_imitated_queue_refuses_what_sqs_refuses(message: OutgoingMessage) -> None:
+    queue = new_queue()
+
+    with pytest.raises(Refused):
+        queue.send([message])
+
+    assert len(queue) == queue.sent == 0
+
+
+def test_the_imitated_queue_takes_what_is_just_within_the_limits() -> None:
+    messages = [
+        OutgoingMessage("\t\n\r ~\x7f\ud7ff\ue000\ufffd\U00010000\U0010ffff", delay_seconds=900),
+        OutgoingMessage("a" * 1_048_576),
+        # 5 for the name, 6 for the type and 2 for the value.
+        OutgoingMessage("a" * 1_048_563, attributes={"waits": "10"}),
+    ]
+    queue = new_queue()
+
+    queue.send(messages)
+
+    assert [message.body for message in queue.messages()] == [m.body for m in messages]
+
+
+def test_the_imitated_queue_reorders_and_repeats_what_was_handled() -> None:
+    queue = new_queue(repeats=0.5)
+    queue.send(OutgoingMessage(str(number)) for number in range(100))
+
+    received: list[int] = []
+    while len(queue):
+        batch = queue.receive(10)
+        received += [int(message.body) for message in batch]
+        queue.settle(batch, failed=())
+
+    assert set(received) == set(range(100))
+    assert received[:100] != sorted(received[:100])
+    assert 120 < len(received) < 180
+    assert max(map(received.count, received)) == 2
+
+
+def test_a_message_that_keeps_failing_moves_to_the_dead_letters_of_the_imitated_queue() -> None:
+    dead_letters = new_queue()
+    queue = new_queue(dead_letters)
+    message = OutgoingMessage("a", attributes={"waits": "3"})
+    queue.send([message])
+
+    for receives in range(1, MAX_RECEIVES + 1):
+        assert len(dead_letters) == 0
+        [received] = queue.receive(10)
+        assert received.receives == receives
+        queue.settle([received], failed=[received.id])
+
+    assert len(queue) == 0
+    assert dead_letters.messages() == [message]
+
+
+def test_a_failing_send_to_the_imitated_queue_loses_at_least_one_message() -> None:
+    messages = [OutgoingMessage(str(number)) for number in range(5)]
+    accepted = set()
+    for seed in range(50):
+        queue = new_queue(seed=seed)
+        queue.failing_sends = {2}
+        queue.send(messages)
+        queue.send([])
+        with pytest.raises(SendFailed):
+            queue.send(messages)
+        accepted.add(len(queue) - 5)
+        queue.send(messages)
+        assert queue.failed_sends == 1
+
+    assert accepted == {0, 1, 2, 3, 4}
+
+
+def test_a_delayed_message_cannot_be_received_early() -> None:
+    clock = Clock()
+    queue = StandardQueue("queue", clock, random.Random(0))
+    queue.send([OutgoingMessage("a", delay_seconds=30)])
+
+    clock.now = 29
+    assert queue.receive(10) == []
+    assert queue.next_visible_at() == 30
+    clock.now = 30
+    assert [message.body for message in queue.receive(10)] == ["a"]
