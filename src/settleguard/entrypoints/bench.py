@@ -313,7 +313,9 @@ def _environment() -> Environment:
 def _output(*command: str) -> str:
     """What the command prints, or nothing if it cannot be run."""
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+        done = subprocess.run(  # noqa: S603 - the callers pass fixed commands
+            command, capture_output=True, text=True, timeout=10, check=True
+        )
     except (OSError, subprocess.SubprocessError):
         return ""
     return done.stdout.strip()

@@ -7,7 +7,8 @@ from settleguard.domain.refs import is_valid_ref, make_ref
 
 def test_ref_round_trip() -> None:
     ref = make_ref(42)
-    assert ref.startswith("PAY-0000000042-") and len(ref) == 17
+    assert ref.startswith("PAY-0000000042-")
+    assert len(ref) == 17
     assert is_valid_ref(ref)
 
 
@@ -39,7 +40,8 @@ def test_check_digits_congruent_to_the_canonical_ones_are_invalid(
     number: int, check: str, alias: str
 ) -> None:
     ref = make_ref(number)
-    assert ref.endswith(check) and is_valid_ref(ref)
+    assert ref.endswith(check)
+    assert is_valid_ref(ref)
     assert not is_valid_ref(ref[:-2] + alias)
 
 

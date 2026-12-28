@@ -1,5 +1,8 @@
 # SettleGuard
 
+[![CI](https://github.com/KaramHassoun1/settleguard-payment-reconciliation/actions/workflows/ci.yml/badge.svg)](https://github.com/KaramHassoun1/settleguard-payment-reconciliation/actions/workflows/ci.yml)
+[![Security](https://github.com/KaramHassoun1/settleguard-payment-reconciliation/actions/workflows/security.yml/badge.svg)](https://github.com/KaramHassoun1/settleguard-payment-reconciliation/actions/workflows/security.yml)
+
 SettleGuard reconciles a payment provider's settlement rows against a double-entry ledger. It is
 built so that redelivered, reordered and interrupted processing does not post a payment twice.
 
@@ -121,6 +124,21 @@ because the local worker loop assumes a first-in, first-out queue, and a use cas
 window in parts. The rules for a single message are already separate from the loop, in
 `handle_message`.
 
+## Automated checks
+
+GitHub Actions runs these on every pull request and on `main`:
+
+| Check | What it covers |
+|---|---|
+| Lint, types and layers | Ruff with its security rules, formatting, strict mypy, import rules |
+| Tests and proofs | Every test, including the replay and crash proofs, against DynamoDB Local. Fails below 95% coverage, branches included |
+| Package installs without dev tools | The built wheel imports in a clean environment |
+| Dependencies and workflows | Known vulnerabilities in locked packages, and unsafe workflow settings |
+| CodeQL | Static security analysis of the Python code and the workflows |
+
+The security checks also run weekly. The benchmark is not run there, because shared machines give
+unreliable timings.
+
 ## Measured results
 
 Local results. Not a measure of AWS throughput. One run of the default command on an Apple M3 Max
@@ -195,3 +213,7 @@ Details and method:
 
 The design for milestone 1 is in
 [docs/superpowers/specs](docs/superpowers/specs/2026-12-27-milestone-1-local-core-design.md).
+
+## License
+
+[MIT](LICENSE)

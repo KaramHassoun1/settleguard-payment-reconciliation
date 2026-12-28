@@ -48,7 +48,7 @@ class SqliteQueue:
     def send(self, bodies: Iterable[str]) -> None:
         with self._transaction():
             self._connection.executemany(
-                f"INSERT INTO messages (body, position) VALUES (?, {_BACK})",
+                f"INSERT INTO messages (body, position) VALUES (?, {_BACK})",  # noqa: S608 - _BACK is a constant
                 ((body,) for body in bodies),
             )
 
@@ -69,7 +69,8 @@ class SqliteQueue:
 
     def requeue(self, id: str) -> None:
         self._connection.execute(
-            f"UPDATE messages SET in_flight = 0, position = {_BACK} WHERE id = ?", (id,)
+            f"UPDATE messages SET in_flight = 0, position = {_BACK} WHERE id = ?",  # noqa: S608 - _BACK is a constant
+            (id,),
         )
 
     def dead_letter(self, id: str, error: str) -> None:
