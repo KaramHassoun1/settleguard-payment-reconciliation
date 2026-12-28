@@ -7,7 +7,7 @@
 This calls AWS, with the credentials and the Region of the environment. `run` uploads files to the
 stack, waits until every part of the window is posted, and compares the ledger with the expected
 one. `leftovers` only reads. The exit status is 0 if the check passed or nothing is left, 1 if it
-failed or something is left, and 2 if it could not run.
+failed or something is left, and 2 if it could not run or could not see how the run ended.
 
 Use one `run` at a time on a stack, because the write units are counted for the whole table.
 """
@@ -20,33 +20,31 @@ import random
 import secrets
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from settleguard.adapters import aws
-from settleguard.adapters.dynamodb.facts import DynamoFactStore
-from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.adapters.s3.files import S3Files
 from settleguard.application.codec import to_json
 from settleguard.application.parts import split
-from settleguard.application.ports import Fact, FactStore, Ledger
+from settleguard.application.ports import Fact, Ledger
 from settleguard.domain.digest import ledger_digest
 from settleguard.domain.journal import STATUS_CHANGES, Entry, capture_entry, settlement_entry
 from settleguard.domain.matching import ReconException, match
+from settleguard.entrypoints.deployed_stack import (
+    METRICS,
+    CannotRun,
+    Deployment,
+    Leftovers,
+    connect,
+    find_leftovers,
+    is_temporary,
+)
 from settleguard.entrypoints.reports import balances_to_zero, verdict
 from settleguard.synthetic.generator import MIN_ROWS, Dataset, generate
-
-if TYPE_CHECKING:
-    from mypy_boto3_cloudformation import CloudFormationClient
-    from mypy_boto3_cloudformation.type_defs import StackTypeDef
-    from mypy_boto3_cloudwatch import CloudWatchClient
-    from mypy_boto3_cloudwatch.type_defs import MetricDataQueryTypeDef
-    from mypy_boto3_sqs import SQSClient
 
 DEFAULT_ROWS = 1_000
 DEFAULT_STACK = "SettleGuard"
@@ -63,35 +61,6 @@ WRITE_UNITS_PER_FACT = 4
 WRITE_UNITS_PER_ENTRY = 4
 # $0.625 per million, the price of on-demand write units in us-east-1.
 NANODOLLARS_PER_WRITE_UNIT = 625
-
-# The stack puts this tag on everything in it. The budget has none, because it is meant to stay.
-TAG_NAME, TAG_VALUE = "project", "settleguard"
-
-DEAD_LETTER_OUTPUTS = ("FilesDeadLettersUrl", "EventsDeadLettersUrl", "PartsDeadLettersUrl")
-# The metrics of the table, by the ID they have in a request.
-METRICS = {
-    "conflicts": "TransactionConflict",
-    "throttled": "WriteThrottleEvents",
-    "write_units": "ConsumedWriteCapacityUnits",
-}
-
-
-class CannotRun(Exception):
-    """The stack is not there, or not in a state to be checked."""
-
-
-@dataclass(frozen=True)
-class Deployment:
-    """What the check needs of a deployed stack."""
-
-    # Writes a file, given its name and lines.
-    put: Callable[[str, Iterable[str]], None]
-    facts: FactStore
-    ledger: Ledger
-    # How many messages each dead-letter queue holds, without the empty ones.
-    dead_letters: Callable[[], dict[str, int]]
-    # The sum of each of METRICS between two times. 0 if there is no data.
-    metrics: Callable[[datetime, datetime], Mapping[str, float]]
 
 
 @dataclass(frozen=True)
@@ -111,10 +80,11 @@ class LedgerResult:
 class Writes:
     """What CloudWatch counted for the table during the run, next to the estimate."""
 
+    # Why any of the next four is None, which means that it is not known.
+    problem: str | None
     # Items refused because another transaction held them. One transaction can count twice.
-    conflicts: int
-    throttled: int
-    # None if CloudWatch does not show any yet, as a run cannot do without them.
+    conflicts: int | None
+    throttled: int | None
     units: int | None
     cost_microdollars: int | None
     estimated_units: int
@@ -132,6 +102,8 @@ class CheckReport:
     posted_parts: int
     # From the first upload until the last part was seen as posted, or until the wait was given up.
     seconds: float
+    # The same until the look before that. The last part was posted between the two.
+    seconds_at_least: float
     # By the name of the queue.
     dead_letters: dict[str, int]
     # Both None if the wait was given up.
@@ -151,6 +123,35 @@ class CheckReport:
             and self.ledger_ok
             and balanced
         )
+
+
+@dataclass
+class _Patience:
+    """Asks AWS again while it is out of reach, up to a deadline."""
+
+    window_id: str
+    deadline: datetime
+    now: Callable[[], datetime]
+    sleep: Callable[[float], None]
+
+    def ask[T](self, read: Callable[[], T]) -> T:
+        """What `read` returns. Raises CannotRun at the deadline, and a refusal at once."""
+        said = False
+        while True:
+            try:
+                return read()
+            except (BotoCoreError, ClientError) as error:
+                if not is_temporary(error):
+                    raise
+                if self.now() >= self.deadline:
+                    raise CannotRun(
+                        f"AWS was out of reach until the timeout, so it is not known how window "
+                        f"{self.window_id} ended: {_one_line(error)}"
+                    ) from error
+                if not said:
+                    _say(f"not known yet, asking AWS again: {_one_line(error)}")
+                    said = True
+            self.sleep(POLL_SECONDS)
 
 
 class _Contents(NamedTuple):
@@ -179,18 +180,28 @@ def check(
     """Upload the window, wait until it is posted, and compare the ledger with the expected one."""
     window_id = data.close.window_id
     parts = set(split(data.close))
-    uploaded = posted = 0
+
+    def look() -> tuple[dict[str, int], int]:
+        """The dead letters, and how many parts are posted."""
+        posted = parts & deployment.facts.posted_parts(window_id)
+        return deployment.dead_letters(), len(posted)
+
+    uploaded = 0
     started = now()
-    dead_letters = deployment.dead_letters()
+    # Asked while nothing is uploaded, because a refusal costs nothing yet.
+    deployment.metrics(started - timedelta(minutes=1), started)
+    dead_letters, posted = look()
     if not dead_letters:
         _say(f"uploading window {window_id}")
         uploaded = _upload(deployment, data, seed)
 
-    waited, said = timedelta(), None
+    patience = _Patience(window_id, started + timeout, now, sleep)
+    waited = waited_before = timedelta()
+    said = None
     while not dead_letters and posted < len(parts) and waited < timeout:
+        waited_before = waited
         sleep(POLL_SECONDS)
-        dead_letters = deployment.dead_letters()
-        posted = len(parts & deployment.facts.posted_parts(window_id))
+        dead_letters, posted = patience.ask(look)
         waited = now() - started
         # A line for every change, and one a minute.
         progress = posted, waited // timedelta(minutes=1)
@@ -203,10 +214,18 @@ def check(
     if posted == len(parts) and not dead_letters:
         _say(f"waiting {METRICS_DELAY_SECONDS} s for the metrics")
         sleep(METRICS_DELAY_SECONDS)
+        patience.deadline += timedelta(seconds=METRICS_DELAY_SECONDS)
         # Only now, so that a message that arrived late cannot go unnoticed.
-        dead_letters = deployment.dead_letters()
-        ledger = _check_ledger(deployment.ledger, data)
-        writes = _writes(deployment.metrics(started, now()), data, ledger.expected_entries)
+        dead_letters = patience.ask(deployment.dead_letters)
+        ledger = patience.ask(lambda: _check_ledger(deployment.ledger, data))
+        metrics: Mapping[str, float] = {}
+        problem = None
+        try:
+            metrics = patience.ask(lambda: deployment.metrics(started, now()))
+        except (BotoCoreError, ClientError, CannotRun) as error:
+            # The result for the ledger stands without them.
+            problem = _one_line(error)
+        writes = _writes(metrics, problem, data, ledger.expected_entries)
     return CheckReport(
         window_id=window_id,
         rows=len(data.rows),
@@ -215,6 +234,7 @@ def check(
         parts=len(parts),
         posted_parts=posted,
         seconds=waited.total_seconds(),
+        seconds_at_least=waited_before.total_seconds(),
         dead_letters=dead_letters,
         ledger=ledger,
         writes=writes,
@@ -278,13 +298,23 @@ def _stored(ledger: Ledger, data: Dataset) -> _Contents:
     )
 
 
-def _writes(metrics: Mapping[str, float], data: Dataset, expected_entries: int) -> Writes:
-    units = round(metrics["write_units"]) or None
+def _writes(
+    metrics: Mapping[str, float], problem: str | None, data: Dataset, expected_entries: int
+) -> Writes:
+    incomplete = [name for id, name in METRICS.items() if id not in metrics]
+    if incomplete and problem is None:
+        problem = f"CloudWatch gave no complete answer for {', '.join(incomplete)}"
+    units = _count(metrics, "write_units")
+    if not units:
+        # No run does without writes, so the other counts have not arrived either.
+        problem = problem or "CloudWatch does not show the writes of this run yet"
+        metrics, units = {}, None
     facts = len(data.captures) + len(data.rows)
     estimate = WRITE_UNITS_PER_FACT * facts + WRITE_UNITS_PER_ENTRY * expected_entries
     return Writes(
-        conflicts=round(metrics["conflicts"]),
-        throttled=round(metrics["throttled"]),
+        problem=problem,
+        conflicts=_count(metrics, "conflicts"),
+        throttled=_count(metrics, "throttled"),
         units=units,
         cost_microdollars=None if units is None else _microdollars(units),
         estimated_units=estimate,
@@ -292,126 +322,12 @@ def _writes(metrics: Mapping[str, float], data: Dataset, expected_entries: int) 
     )
 
 
+def _count(metrics: Mapping[str, float], id: str) -> int | None:
+    return round(metrics[id]) if id in metrics else None
+
+
 def _microdollars(write_units: int) -> int:
     return write_units * NANODOLLARS_PER_WRITE_UNIT // 1000
-
-
-def _connect(stack: str) -> Deployment:
-    """The ports of a stack, found through its outputs."""
-    cloudformation = aws.cloudformation_client()
-    description = _find_stack(cloudformation, stack)
-    if description is None:
-        raise CannotRun(f"there is no stack {stack} in {cloudformation.meta.region_name}")
-    outputs = {
-        output["OutputKey"]: output["OutputValue"] for output in description.get("Outputs", [])
-    }
-    missing = {"InboxName", "TableName", *DEAD_LETTER_OUTPUTS} - set(outputs)
-    if missing:
-        raise CannotRun(
-            f"stack {stack} is {description['StackStatus']} "
-            f"and has no output {', '.join(sorted(missing))}"
-        )
-    dynamodb, table = aws.dynamodb_client(), outputs["TableName"]
-    sqs, cloudwatch = aws.sqs_client(), aws.cloudwatch_client()
-    return Deployment(
-        put=S3Files(aws.s3_client(), outputs["InboxName"]).put,
-        facts=DynamoFactStore(dynamodb, table),
-        ledger=DynamoLedger(dynamodb, table),
-        dead_letters=lambda: _count_messages(sqs, [outputs[name] for name in DEAD_LETTER_OUTPUTS]),
-        metrics=lambda start, end: _sum_metrics(cloudwatch, table, start, end),
-    )
-
-
-def _find_stack(cloudformation: CloudFormationClient, name: str) -> StackTypeDef | None:
-    try:
-        return cloudformation.describe_stacks(StackName=name)["Stacks"][0]
-    except ClientError as error:
-        # The same code stands for other mistakes, such as a name that no stack can have.
-        problem = error.response["Error"]
-        if problem["Code"] == "ValidationError" and "does not exist" in problem["Message"]:
-            return None
-        raise
-
-
-def _count_messages(sqs: SQSClient, urls: Iterable[str]) -> dict[str, int]:
-    """How many messages each queue holds, by its name, without the empty ones."""
-    counts = {}
-    for url in urls:
-        response = sqs.get_queue_attributes(
-            QueueUrl=url,
-            # The second one counts messages that somebody is looking at.
-            AttributeNames=[
-                "ApproximateNumberOfMessages",
-                "ApproximateNumberOfMessagesNotVisible",
-            ],
-        )
-        if count := sum(map(int, response["Attributes"].values())):
-            counts[url.rpartition("/")[2]] = count
-    return counts
-
-
-def _sum_metrics(
-    cloudwatch: CloudWatchClient, table: str, start: datetime, end: datetime
-) -> dict[str, float]:
-    queries: list[MetricDataQueryTypeDef] = [
-        {
-            "Id": id,
-            "MetricStat": {
-                "Metric": {
-                    "Namespace": "AWS/DynamoDB",
-                    "MetricName": name,
-                    "Dimensions": [{"Name": "TableName", "Value": table}],
-                },
-                "Period": 60,
-                "Stat": "Sum",
-            },
-        }
-        for id, name in METRICS.items()
-    ]
-    pages = cloudwatch.get_paginator("get_metric_data").paginate(
-        MetricDataQueries=queries, StartTime=start, EndTime=end
-    )
-    sums = dict.fromkeys(METRICS, 0.0)
-    for page in pages:
-        for result in page["MetricDataResults"]:
-            sums[result["Id"]] += sum(result["Values"])
-    return sums
-
-
-def leftovers(stack: str) -> int:
-    """Print what is left of the stack in this Region, and return how many things that is."""
-    cloudformation = aws.cloudformation_client()
-    description = _find_stack(cloudformation, stack)
-    tagged = [
-        resource["ResourceARN"]
-        for page in aws.tagging_client()
-        .get_paginator("get_resources")
-        .paginate(TagFilters=[{"Key": TAG_NAME, "Values": [TAG_VALUE]}])
-        for resource in page["ResourceTagMappingList"]
-    ]
-    log_groups = [
-        group["logGroupName"]
-        # Groups that Lambda makes by itself, and those that CloudFormation names.
-        for prefix in (f"/aws/lambda/{stack}", f"{stack}-")
-        for page in aws.logs_client()
-        .get_paginator("describe_log_groups")
-        .paginate(logGroupNamePrefix=prefix)
-        for group in page["logGroups"]
-    ]
-    lines = (
-        [] if description is None else [f"stack           {stack} ({description['StackStatus']})"]
-    )
-    lines += [f"tagged          {arn}" for arn in tagged]
-    lines += [f"log group       {name}" for name in log_groups]
-    for line in lines:
-        print(line)
-    if tagged:
-        print(
-            "The tags of deleted resources can linger for a while. If in doubt, look again later."
-        )
-    if not lines:
-        print(f"Nothing is left of {stack} in {cloudformation.meta.region_name}.")
-    return len(lines)
 
 
 def _render(report: CheckReport) -> str:
@@ -420,12 +336,15 @@ def _render(report: CheckReport) -> str:
     else:
         source = "Nothing was uploaded, because a dead-letter queue was not empty."
     parts_ok = report.posted_parts == report.parts
+    seconds = f"{report.seconds:.0f}"
+    if parts_ok:
+        seconds = f"{report.seconds_at_least:.0f} to {seconds}"
     queues = ", ".join(f"{count:,} in {name}" for name, count in report.dead_letters.items())
     lines = [
         f"Window {report.window_id}: {report.rows:,} rows, seed {report.seed}. {source}",
         "",
         f"parts posted    {verdict(parts_ok)} "
-        f"({report.posted_parts} of {report.parts} after {report.seconds:.0f} s)",
+        f"({report.posted_parts} of {report.parts} after {seconds} s)",
         f"dead letters    {verdict(not report.dead_letters)} ({queues or 'none'})",
     ]
     if report.ledger is not None:
@@ -444,26 +363,49 @@ def _render(report: CheckReport) -> str:
 
 
 def _render_writes(writes: Writes) -> list[str]:
-    if writes.units is None or writes.cost_microdollars is None:
-        measured = "not reported by CloudWatch yet"
-    else:
-        measured = f"{writes.units:,}, which cost {_dollars(writes.cost_microdollars)}"
+    units = _or_not_reported(writes.units)
+    if writes.cost_microdollars is not None:
+        cost = _dollars(writes.cost_microdollars)
+        units += f", or {cost} for writes alone at the price of us-east-1"
     return [
         "From CloudWatch, for the whole table during the run:",
-        f"conflicts       {writes.conflicts:,}",
-        f"throttled       {writes.throttled:,}",
-        f"write units     {measured}",
+        f"conflicts       {_or_not_reported(writes.conflicts)}",
+        f"throttled       {_or_not_reported(writes.throttled)}",
+        f"write units     {units}",
+        *([f"reason          {writes.problem}"] if writes.problem else []),
         "",
-        f"Estimate, not measured: {writes.estimated_units:,} write units, "
-        f"{_dollars(writes.estimated_cost_microdollars)}. "
+        f"Estimate, not measured: {writes.estimated_units:,} write units, or "
+        f"{_dollars(writes.estimated_cost_microdollars)} at the same price. "
         "The figures of the design, without conflicts.",
     ]
+
+
+def _or_not_reported(count: int | None) -> str:
+    return "not reported" if count is None else f"{count:,}"
+
+
+def _render_leftovers(stack: str, found: Leftovers) -> str:
+    if not found:
+        return f"Nothing is left of {stack} in {found.region}."
+    lines = [f"stack           {stack} ({found.stack_status})"] if found.stack_status else []
+    lines += [f"tagged          {arn}" for arn in found.tagged]
+    lines += [f"log group       {name}" for name in found.log_groups]
+    if found.tagged:
+        lines.append(
+            "The tags of deleted resources can linger for a while. If in doubt, look again later."
+        )
+    return "\n".join(lines)
 
 
 def _dollars(microdollars: int) -> str:
     """With enough digits to tell small amounts apart."""
     digits = 2 if microdollars >= 1_000_000 else 4
     return f"${microdollars / 1_000_000:,.{digits}f}"
+
+
+def _one_line(error: Exception) -> str:
+    """Some messages from AWS have several lines."""
+    return " ".join(str(error).split())
 
 
 def _say(progress: str) -> None:
@@ -496,7 +438,21 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
             run.error(f"--rows must be at least {MIN_ROWS}: {args.rows}")
         if args.timeout_minutes < 1:
             run.error(f"--timeout-minutes must be at least 1: {args.timeout_minutes}")
+        if args.json is not None:
+            try:
+                _require_writable(args.json)
+            except OSError as error:
+                run.error(f"--json cannot be written: {error}")
     return args
+
+
+def _require_writable(path: Path) -> None:
+    """Raises OSError if the file cannot be written, and leaves everything as it was."""
+    is_new = not path.exists()
+    with path.open("a"):
+        pass
+    if is_new:
+        path.unlink()
 
 
 def main(
@@ -508,14 +464,15 @@ def main(
     args = _parse(argv)
     try:
         if args.command == "leftovers":
-            return 1 if leftovers(args.stack) else 0
-        deployment = _connect(args.stack)
+            found = find_leftovers(args.stack)
+            print(_render_leftovers(args.stack, found))
+            return 1 if found else 0
+        deployment = connect(args.stack)
         data = new_window(args.rows, args.seed, now())
         timeout = timedelta(minutes=args.timeout_minutes)
         report = check(deployment, data, args.seed, timeout, now, sleep)
     except (BotoCoreError, ClientError, CannotRun) as error:
-        # Some messages from AWS have several lines.
-        _say(f"aws_check: {' '.join(str(error).split())}")
+        _say(f"aws_check: {_one_line(error)}")
         return 2
     print(_render(report))
     if args.json is not None:

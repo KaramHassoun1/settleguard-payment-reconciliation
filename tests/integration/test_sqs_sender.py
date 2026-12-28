@@ -12,6 +12,7 @@ from settleguard.adapters.aws import (
     s3_client,
     sqs_client,
     tagging_client,
+    upload_client,
 )
 from settleguard.adapters.dynamodb.client import make_client
 from settleguard.adapters.sqs.sender import SendFailed, SqsSender
@@ -180,6 +181,14 @@ def test_a_client_for_aws_gives_up_on_a_stuck_connection_quickly(make: Any) -> N
     assert (config.connect_timeout, config.read_timeout) == (2, 5)
     assert config.retries == {"mode": "standard", "total_max_attempts": 5}
     assert config.max_pool_connections == 32
+
+
+def test_the_client_that_uploads_has_time_for_a_slow_line() -> None:
+    config: Any = upload_client().meta.config
+
+    # The first limit also holds for every piece of a file that is sent.
+    assert (config.connect_timeout, config.read_timeout) == (60, 60)
+    assert config.retries == {"mode": "standard", "total_max_attempts": 5}
 
 
 @pytest.mark.db

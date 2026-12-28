@@ -40,6 +40,15 @@ def s3_client() -> S3Client:
 # The clients below are for the check of a deployed stack. No function uses them.
 
 
+def upload_client() -> S3Client:
+    """For large files over the line of an office or a home, which can be slow or stall.
+
+    The limit for connecting also holds for each piece that is sent. The one for reading holds for
+    the wait for an answer, while the last pieces are still on their way.
+    """
+    return boto3.client("s3", config=_CONFIG.merge(Config(connect_timeout=60, read_timeout=60)))
+
+
 def cloudformation_client() -> CloudFormationClient:
     return boto3.client("cloudformation", config=_CONFIG)
 
