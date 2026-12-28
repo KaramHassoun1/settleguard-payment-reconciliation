@@ -79,17 +79,27 @@ def stl(captured: PaymentCaptured) -> Entry:
 
 
 @pytest.fixture
-def aws(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """S3 and SQS imitated inside this process, with dummy credentials that reach nothing."""
+def no_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Region, but no credentials, wherever the machine keeps real ones."""
     for name in list(os.environ):
         if name.startswith("AWS_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    for name in ("AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "BOTO_CONFIG"):
+        monkeypatch.setenv(name, os.devnull)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    # Nothing listens there. A request that is sent by mistake does not leave the machine.
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
     # A session made earlier would keep the credentials and Region it found then.
     monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
+
+
+@pytest.fixture
+def aws(no_credentials: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """S3 and SQS imitated inside this process, with dummy credentials that reach nothing."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    # The imitation answers for the real addresses only.
+    monkeypatch.delenv("AWS_ENDPOINT_URL")
     with mock_aws():
         yield

@@ -4,7 +4,15 @@ from typing import Any
 import pytest
 from mypy_boto3_sqs import SQSClient
 
-from settleguard.adapters.aws import dynamodb_client, s3_client, sqs_client
+from settleguard.adapters.aws import (
+    cloudformation_client,
+    cloudwatch_client,
+    dynamodb_client,
+    logs_client,
+    s3_client,
+    sqs_client,
+    tagging_client,
+)
 from settleguard.adapters.dynamodb.client import make_client
 from settleguard.adapters.sqs.sender import SendFailed, SqsSender
 from settleguard.application.ports import OutgoingMessage
@@ -154,7 +162,18 @@ def test_delay_and_attributes_arrive(queue: Queue) -> None:
     assert counts["Attributes"]["ApproximateNumberOfMessagesDelayed"] == "1"
 
 
-@pytest.mark.parametrize("make", [dynamodb_client, sqs_client, s3_client])
+@pytest.mark.parametrize(
+    "make",
+    [
+        dynamodb_client,
+        sqs_client,
+        s3_client,
+        cloudformation_client,
+        cloudwatch_client,
+        logs_client,
+        tagging_client,
+    ],
+)
 def test_a_client_for_aws_gives_up_on_a_stuck_connection_quickly(make: Any) -> None:
     config = make().meta.config
 

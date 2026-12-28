@@ -91,3 +91,13 @@ def test_a_file_from_windows_in_the_bucket_is_read_whole(client: S3Client) -> No
 
     assert report == SplitReport(sent=2, refused=0)
     assert [message.body for message in events.messages] == ["{a}", "{b}"]
+
+
+def test_a_file_that_was_put_is_read_back(client: S3Client) -> None:
+    files = S3Files(client, BUCKET)
+
+    files.put("inbox/a b.jsonl", (line for line in ["{a}", "{é}"]))
+
+    stored = client.get_object(Bucket=BUCKET, Key="inbox/a b.jsonl")["Body"].read()
+    assert stored == "{a}\n{é}\n".encode()
+    assert list(files.lines("inbox/a b.jsonl")) == [b"{a}", "{é}".encode()]

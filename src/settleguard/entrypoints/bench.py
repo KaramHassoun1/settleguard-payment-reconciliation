@@ -19,7 +19,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -39,8 +38,8 @@ from settleguard.application.parts import require_facts_per_part
 from settleguard.application.ports import FactStore, OutgoingMessage
 from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
 from settleguard.domain.events import WindowClosed
-from settleguard.domain.journal import trial_balance
 from settleguard.domain.matching import ReconException, match
+from settleguard.entrypoints.reports import balances_to_zero, verdict
 from settleguard.synthetic.generator import MIN_ROWS, generate
 
 if TYPE_CHECKING:
@@ -212,7 +211,7 @@ def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None = None)
         with _stage("check the ledger"):
             stored_ok = set(ledger.exceptions()) == sample.answer_key | repeat.answer_key
             entries = ledger.entries()
-            balanced = _balances_to_zero(trial_balance(entries))
+            balanced = balances_to_zero(entries)
 
     return BenchReport(
         rows=rows,
@@ -343,13 +342,6 @@ def _close(
     return seconds
 
 
-def _balances_to_zero(balances: dict[tuple[str, str], int]) -> bool:
-    totals: defaultdict[str, int] = defaultdict(int)
-    for (_, currency), balance in balances.items():
-        totals[currency] += balance
-    return not any(totals.values())
-
-
 def _environment() -> Environment:
     cpu = _output("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor()
     # The server does not report its version, so ask Docker which image holds the port.
@@ -395,9 +387,9 @@ def _render(report: BenchReport) -> str:
             f"{'stage':<9}{'rows':>9}{'handled':>10} {'':<8}{'seconds':>9}{'rate':>14}",
             *stages,
             "",
-            f"answer key      {_verdict(report.answer_key_ok)}",
-            f"trial balance   {_verdict(report.trial_balance_ok)}",
-            f"entries posted  {_verdict(report.all_entries_posted)} "
+            f"answer key      {verdict(report.answer_key_ok)}",
+            f"trial balance   {verdict(report.trial_balance_ok)}",
+            f"entries posted  {verdict(report.all_entries_posted)} "
             f"({report.posted_entries:,} of {report.expected_entries:,} expected)",
             f"double posts    {report.double_posts} "
             f"(entries written or added by closing a {report.repeat_rows:,}-row window again)",
@@ -409,10 +401,6 @@ def _render(report: BenchReport) -> str:
             DISCLAIMER,
         ]
     )
-
-
-def _verdict(ok: bool) -> str:
-    return "ok" if ok else "FAILED"
 
 
 def main(argv: Sequence[str] | None = None) -> int:

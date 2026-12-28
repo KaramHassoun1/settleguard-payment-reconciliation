@@ -8,7 +8,11 @@ import boto3
 from botocore.config import Config
 
 if TYPE_CHECKING:
+    from mypy_boto3_cloudformation import CloudFormationClient
+    from mypy_boto3_cloudwatch import CloudWatchClient
     from mypy_boto3_dynamodb import DynamoDBClient
+    from mypy_boto3_logs import CloudWatchLogsClient
+    from mypy_boto3_resourcegroupstaggingapi import ResourceGroupsTaggingAPIClient
     from mypy_boto3_s3 import S3Client
     from mypy_boto3_sqs import SQSClient
 
@@ -31,3 +35,22 @@ def sqs_client() -> SQSClient:
 
 def s3_client() -> S3Client:
     return boto3.client("s3", config=_CONFIG)
+
+
+# The clients below are for the check of a deployed stack. No function uses them.
+
+
+def cloudformation_client() -> CloudFormationClient:
+    return boto3.client("cloudformation", config=_CONFIG)
+
+
+def cloudwatch_client() -> CloudWatchClient:
+    return boto3.client("cloudwatch", config=_CONFIG)
+
+
+def logs_client() -> CloudWatchLogsClient:
+    return boto3.client("logs", config=_CONFIG)
+
+
+def tagging_client() -> ResourceGroupsTaggingAPIClient:
+    return boto3.client("resourcegroupstaggingapi", config=_CONFIG)

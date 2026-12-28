@@ -1,9 +1,9 @@
-"""Reads files from one S3 bucket, and the notifications that name them."""
+"""Reads and writes files in one S3 bucket, and reads the notifications that name them."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from typing import TYPE_CHECKING
 from urllib.parse import unquote_plus
@@ -15,7 +15,7 @@ _CHUNK_BYTES = 64 * 1024
 
 
 class S3Files:
-    """Implements the FileStore port."""
+    """Implements the FileStore port. `put` is for the AWS check, as no function writes files."""
 
     def __init__(self, client: S3Client, bucket: str) -> None:
         self._client = client
@@ -35,6 +35,11 @@ class S3Files:
                     pieces = [rest[-1]]
             if last := b"".join(pieces):
                 yield last
+
+    def put(self, name: str, lines: Iterable[str]) -> None:
+        """Write a file with a newline after each line, replacing any file of that name."""
+        content = "".join(f"{line}\n" for line in lines).encode()
+        self._client.put_object(Bucket=self._bucket, Key=name, Body=content)
 
 
 def created_names(notification: str) -> list[str]:
