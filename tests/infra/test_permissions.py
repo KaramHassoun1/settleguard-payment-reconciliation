@@ -46,7 +46,7 @@ def batch(bodies: Sequence[str]) -> SqsEvent:
 
 
 def dynamodb_actions(system: SynthesizedStack, function: str) -> set[str]:
-    actions = set().union(*system.allowed(function).values())
+    actions = set().union(*system.allowed(system.role(function)).values())
     return {action for action in actions if action.startswith("dynamodb:")}
 
 

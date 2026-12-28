@@ -29,6 +29,10 @@ _SRC = Path(__file__).resolve().parents[3] / "src"
 _MEMORY_MB = 1769
 _MAX_RECEIVES = 5
 
+# Not the right to create a log group. With it, log lines that arrive late would bring back a group
+# that was deleted with the stack, and the new one would never expire.
+_WRITE_LOGS = ("logs:CreateLogStream", "logs:PutLogEvents")
+
 
 @dataclass(frozen=True, slots=True)
 class _Worker:
@@ -193,7 +197,7 @@ class SystemStack(cdk.Stack):
             auto_delete_objects=True,
             removal_policy=cdk.RemovalPolicy.DESTROY,
         )
-        self._keep_logs_of_the_emptying_helper()
+        self._tie_helper_logs_to_the_stack()
 
         permission = files.add_to_resource_policy(
             iam.PolicyStatement(
@@ -227,15 +231,22 @@ class SystemStack(cdk.Stack):
             bucket.node.add_dependency(permission.policy_dependable)
         return inbox
 
-    def _keep_logs_of_the_emptying_helper(self) -> None:
-        """Give the CDK's function that empties the bucket a log group that goes with the stack.
+    def _tie_helper_logs_to_the_stack(self) -> None:
+        """Let the CDK's function that empties the bucket log to a group in the stack and no other.
 
-        It has none by default, and the one that Lambda then makes never expires.
+        By default it has no group in the stack, and its role may create one. Its rights on the
+        bucket are not in the role but in the policy of the bucket, so they stay.
         """
         helper_logs = self._log_group("EmptyInboxLogs")
         provider = self.node.find_child("Custom::S3AutoDeleteObjectsCustomResourceProvider")
         handler = cast(cdk.CfnResource, provider.node.find_child("Handler"))
         handler.add_property_override("LoggingConfig", {"LogGroup": helper_logs.log_group_name})
+        role = cast(cdk.CfnResource, provider.node.find_child("Role"))
+        role.add_property_deletion_override("ManagedPolicyArns")
+        write_logs = iam.PolicyDocument(statements=[_allow(_WRITE_LOGS, helper_logs.log_group_arn)])
+        role.add_property_override(
+            "Policies", [{"PolicyName": "WriteLogs", "PolicyDocument": write_logs.to_json()}]
+        )
 
     def _function(
         self,
@@ -259,9 +270,7 @@ class SystemStack(cdk.Stack):
                 "Work": iam.PolicyDocument(
                     statements=[
                         # The ARN of a log group stands for its streams.
-                        _allow(
-                            ["logs:CreateLogStream", "logs:PutLogEvents"], log_group.log_group_arn
-                        ),
+                        _allow(_WRITE_LOGS, log_group.log_group_arn),
                         _allow(
                             ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
                             source.queue_arn,
@@ -311,4 +320,4 @@ class SystemStack(cdk.Stack):
 
 
 def _allow(actions: Sequence[str], *resources: str) -> iam.PolicyStatement:
-    return iam.PolicyStatement(actions=actions, resources=list(resources))
+    return iam.PolicyStatement(actions=list(actions), resources=list(resources))

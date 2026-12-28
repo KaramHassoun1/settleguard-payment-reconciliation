@@ -4,6 +4,8 @@ import importlib
 import inspect
 import json
 from collections.abc import Callable
+from fnmatch import fnmatchcase
+from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +157,41 @@ def test_every_function_including_helpers_logs_to_a_group_in_the_stack(
     assert sorted(used, key=key) == sorted(map(ref, groups), key=key)
 
 
+def test_no_role_can_create_a_log_group(system: SynthesizedStack) -> None:
+    """Late log lines would bring back a group that was just deleted, without an expiry."""
+    roles = system.resources("AWS::IAM::Role")
+    for id, role in roles.items():
+        assert "ManagedPolicyArns" not in role, f"{id} has the rights of a managed policy"
+        actions = [a for s in system.statements(id) for a in as_list(s["Action"])]
+        assert actions
+        assert not [a for a in actions if fnmatchcase("logs:createloggroup", a.lower())]
+
+    # The helper that empties the bucket always runs just before its log group is deleted.
+    [helper] = [
+        function
+        for function in system.resources("AWS::Lambda::Function").values()
+        if function["Runtime"].startswith("nodejs")
+    ]
+    [helper_role] = set(roles) - {system.role(function) for function in FUNCTIONS}
+    assert helper["Role"] == arn(helper_role)
+    logs = arn(helper["LoggingConfig"]["LogGroup"]["Ref"])
+    assert system.allowed(helper_role) == {key(logs): {"logs:CreateLogStream", "logs:PutLogEvents"}}
+
+
+def test_log_groups_are_deleted_after_what_writes_to_them(system: SynthesizedStack) -> None:
+    dependencies = system.dependencies()
+    for id, function in system.resources("AWS::Lambda::Function").items():
+        group = function["LoggingConfig"]["LogGroup"]["Ref"]
+        role = function["Role"]["Fn::GetAtt"][0]
+        assert group in dependencies[id]
+        assert group in dependencies[role]
+
+
+def test_no_resources_wait_for_each_other(system: SynthesizedStack) -> None:
+    # CloudFormation would refuse them, but only when the stack is deployed. Raises CycleError.
+    TopologicalSorter(system.dependencies()).prepare()
+
+
 def test_nothing_is_kept_when_the_stack_is_deleted(system: SynthesizedStack) -> None:
     resources = system.template["Resources"]
     assert resources
@@ -258,7 +295,7 @@ def test_new_files_in_the_inbox_are_announced_on_the_files_queue(system: Synthes
 
 def test_no_role_of_ours_has_a_wildcard_action(system: SynthesizedStack) -> None:
     for function in FUNCTIONS:
-        statements = system.statements(function)
+        statements = system.statements(system.role(function))
         assert statements
         for statement in statements:
             assert "NotAction" not in statement
@@ -320,12 +357,13 @@ def test_each_role_allows_what_its_function_needs_and_nothing_else(
         _, properties = system.functions()[function]
         logs = arn(properties["LoggingConfig"]["LogGroup"]["Ref"])
         rights.append((logs, {"logs:CreateLogStream", "logs:PutLogEvents"}))
-        assert system.allowed(function) == {key(resource): may for resource, may in rights}
+        allowed = system.allowed(system.role(function))
+        assert allowed == {key(resource): may for resource, may in rights}
 
 
 def test_each_function_has_its_own_role_without_managed_policies(system: SynthesizedStack) -> None:
     roles = system.resources("AWS::IAM::Role")
-    used = {function["Role"]["Fn::GetAtt"][0] for _, function in system.functions().values()}
+    used = {system.role(function) for function in FUNCTIONS}
     assert len(used) == len(FUNCTIONS)
     for role in used:
         assert "ManagedPolicyArns" not in roles[role]

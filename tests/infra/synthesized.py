@@ -68,10 +68,13 @@ class SynthesizedStack:
         queue = self.resources("AWS::SQS::Queue")[self.queue(function)]
         return _id_in(queue["RedrivePolicy"]["deadLetterTargetArn"])
 
-    def statements(self, function: str) -> list[Any]:
-        """Everything that the role of a function says, in the role itself or attached to it."""
+    def role(self, function: str) -> str:
+        """The logical ID of the role of a function."""
         _, properties = self.functions()[function]
-        role = _id_in(properties["Role"])
+        return _id_in(properties["Role"])
+
+    def statements(self, role: str) -> list[Any]:
+        """Everything that a role says, in the role itself or attached to it."""
         policies = list(self.resources("AWS::IAM::Role")[role].get("Policies", []))
         policies += [
             resource["Properties"]
@@ -81,14 +84,22 @@ class SynthesizedStack:
         ]
         return [s for policy in policies for s in policy["PolicyDocument"]["Statement"]]
 
-    def allowed(self, function: str) -> dict[str, set[str]]:
-        """The actions that a function may use, by resource. `key` gives the keys."""
+    def allowed(self, role: str) -> dict[str, set[str]]:
+        """The actions that a role allows, by resource. `key` gives the keys."""
         allowed = defaultdict(set)
-        for statement in self.statements(function):
+        for statement in self.statements(role):
             assert statement["Effect"] == "Allow"
             for resource in as_list(statement["Resource"]):
                 allowed[key(resource)].update(as_list(statement["Action"]))
         return dict(allowed)
+
+    def dependencies(self) -> dict[str, set[str]]:
+        """The resources that each resource needs. CloudFormation deletes them after it."""
+        resources = self.template["Resources"]
+        return {
+            id: {*as_list(resource.get("DependsOn", [])), *_referred_to(resource)} & set(resources)
+            for id, resource in resources.items()
+        }
 
 
 def ref(id: str) -> dict[str, str]:
@@ -118,6 +129,19 @@ def names_in(value: object) -> Iterator[str]:
     elif isinstance(value, list):
         for inner in value:
             yield from names_in(inner)
+
+
+def _referred_to(value: object) -> Iterator[str]:
+    """The logical ID in every reference in a part of a template, at any depth."""
+    match value:
+        case {"Ref": str(id)} | {"Fn::GetAtt": [str(id), *_]}:
+            yield id
+        case Mapping():
+            for inner in value.values():
+                yield from _referred_to(inner)
+        case list():
+            for inner in value:
+                yield from _referred_to(inner)
 
 
 def _id_in(reference: Any) -> str:
