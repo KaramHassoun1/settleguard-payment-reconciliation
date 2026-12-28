@@ -9,11 +9,11 @@ Milestone 1 proved on one machine that the same events always give the same ledg
 ## Done when
 
 1. A file of events put in the inbox becomes a ledger whose hash equals the one milestone 1 gives, with events reordered, repeated and split over any number of files.
-2. A window of any tested size posts in parts that each fit well inside Lambda's time limit, and a worker killed in the middle of a part never double-posts.
+2. A 200,000-row window posts in parts on DynamoDB Local, every part far faster than Lambda's time limit requires, and a worker killed in the middle of a part never double-posts. Whether AWS is fast enough is measured in the first run there.
 3. Thousands of rows that share one payment reference are stored and posted.
 4. Many writers on one window finish with the right ledger while transactions conflict.
 5. The CDK stack synthesizes, and tests check its cost and safety rules.
-6. All of the above runs locally and in CI without an AWS account.
+6. All of the above runs without an AWS account. CI runs everything except the 200,000-row benchmark.
 
 Deploying is a separate step, taken only with the project owner's explicit approval. [First run on AWS](#first-run-on-aws) describes it. Until then the documents say that the stack has not run on AWS.
 
@@ -21,9 +21,9 @@ Deploying is a separate step, taken only with the project owner's explicit appro
 
 The rules of milestone 1 hold. No rule in `domain` changes. For this milestone:
 
-- Tests and CI never use AWS or real credentials. Only the deploy commands and the AWS check do.
+- Tests and CI never use AWS or real credentials. Only the deploy commands and the AWS check do. `CLAUDE.md` gets this wording, because it now forbids any real endpoint.
 - Nothing runs or bills by the hour: no NAT Gateway, VPC, provisioned concurrency or provisioned capacity.
-- One command removes everything except the budget.
+- One command removes the whole system. Only the budget and the CDK's own `CDKToolkit` stack stay.
 
 ## Approaches
 
@@ -74,7 +74,8 @@ Every queue is a standard SQS queue with its own dead-letter queue. All state is
 - `split-file` streams the file and sends each line that is not blank as one message. It does not interpret the lines.
 - A line that SQS cannot carry (over 1 MiB, not UTF-8, or with characters SQS refuses) goes to the dead-letter queue of the events queue, cut to size and escaped, with the file name, line number and reason.
 - `SendMessageBatch` can succeed for some messages and fail for others. The failed ones are sent again, and the file fails if they still do not go through.
-- A file that fails half way is split again from the start. That repeats events, which changes nothing.
+- A file that fails half way is split again from the start. That repeats events, which leaves the ledger as it is and costs one read per repeated fact.
+- Every file needs a new name. If a file is replaced before it is split, its old events are never sent, and the window stays incomplete.
 - S3 sends a test message when notifications are set up. It is acknowledged and ignored. Object keys arrive URL-encoded.
 
 ### Recording events
@@ -90,7 +91,10 @@ Every queue is a standard SQS queue with its own dead-letter queue. All state is
 
 - Sending comes before acknowledging, so a crash in between repeats a message and never loses one.
 - `handle_message` takes the action for a close event as a parameter instead of a ledger. The local worker passes `close_window`. The Lambda passes the use case that closes in parts. Everything else about it stays. **(call)**
-- A waiting close event is a new message, so waiting does not use up the 5 receives, which are for errors. Delays start at 30 seconds and double up to 15 minutes, the longest SQS allows. After about 24 hours it goes to the dead-letter queue as incomplete. Sending it back from there starts the wait again. **(call)**
+- A waiting close event is a new message, so waiting does not use up the 5 receives, which are for errors. Delays start at 30 seconds and double up to 15 minutes, the longest SQS allows. After about 24 hours it goes to the dead-letter queue as incomplete, without its count, so that sending it back starts the wait again. **(call)**
+- Lambda sees this waiting as a recursive loop and by default stops it after about 16 rounds, or 3 hours. That protection is switched off for `record-events` only, and the count of waits takes its place. Even if the count failed, a close event could come back only once per 30 seconds. **(call)**
+- A reason is escaped and shortened before it is sent, because it can quote text that SQS refuses or that makes the message too large.
+- Dead letters are kept for 14 days. To send them back, the destination queue must be named, since SQS does not know the origin of messages that our code put there.
 
 ### Posting in parts
 
@@ -118,11 +122,13 @@ All events that share a reference stay in one part, however many there are, beca
 
 **Window gates.** With 16 gates and 20 writers at work, up to 71% of first attempts would meet another writer on the same gate. The design uses 99 gates, the most that fit in one transaction with the window item, which lowers that to 17%. Facts stay spread over 16 partitions, because reading a window queries each of them. The 20 writers are 5 functions with 4 threads each. That also suits a new on-demand table, which starts at 4,000 writes a second: 1,000 facts a second at 4 write units each.
 
+**Repeated facts.** Closing writes all 99 gates at once, so any fact being written to that window at the same moment makes it start over. Once the counts are complete, only repeats can be in the way, but a file that is split twice sends hundreds of thousands. A fact is therefore looked up first with a consistent read. A repeat is recognised there and never touches a gate, at one read unit instead of four write units. The transaction still decides when two copies of a new fact race.
+
 **Conflicts and throttling.** `transact` already retries conflicts with growing, random delays. It will also retry a transaction cancelled for throttling, which the AWS SDK does not do. A message that still fails comes back through SQS.
 
 **Posting.** Parts never share a payment, so conflicts appear only when the same part is delivered twice at once. The conditions then decide, as before.
 
-**Testing without AWS.** Injected errors show that one retry works, not that many writers finish. The tests add a client that imitates the AWS rule in front of DynamoDB Local: it remembers the items of every transaction in progress and cancels any other that includes one of them. Many threads then compete for real, and the ledger hash must match. The imitation follows the AWS documentation. The first run on AWS checks it against the `TransactionConflict` metric, which DynamoDB publishes at no cost.
+**Testing without AWS.** Injected errors show that one retry works, not that many writers finish. The tests add a client that imitates the AWS rule in front of DynamoDB Local: it remembers the items of every transaction in progress and cancels any other that includes one of them. Many threads then compete for real, and the ledger hash must match. The imitation follows the AWS documentation, and holds the items for the whole call, which is stricter than AWS. The first run on AWS checks it against the `TransactionConflict` metric, which DynamoDB publishes at no cost.
 
 ### Lambda and queue settings
 
@@ -145,7 +151,7 @@ All events that share a reference stay in one part, however many there are, beca
 - Each function's role lists the actions and resources it needs. No function may delete items or scan the table.
 - The bucket blocks public access. The bucket and queues refuse connections without TLS and use the free default encryption.
 - No function writes to the bucket, so a file cannot trigger itself.
-- Each dead-letter queue has an alarm that sends an email when a message arrives.
+- Each dead-letter queue has an alarm that sends one email when the queue stops being empty. More messages send nothing until it has been emptied.
 - The alert address is given at deploy time and never stored in the repository.
 - CI has no AWS credentials.
 
@@ -170,26 +176,27 @@ Prices are for `us-east-1`, from the AWS price list in December 2026. Sizes come
 | Recording facts, 4 write units each | $0.005 | $1.00 |
 | Posting entries, 4 write units each | $0.005 | $0.97 |
 | Conflicts, up to about a fifth of recording | $0.001 | $0.20 |
-| Reads, Lambda, SQS and S3 | under $0.01 | about $0.25 |
-| **Total** | **about $0.02** | **about $2.40** |
+| Reads, Lambda, SQS and S3 | under $0.01 | about $0.35 |
+| **Total** | **about $0.02** | **about $2.50** |
 
 These are estimates before free allowances. A deployed but idle stack costs under $2 a month: polling three queues, three alarms and storage.
 
 **Budget alert.** A budget of $10 a month sends an email at 25%, 50% and 100% of actual spend. It ignores credits, because a new account's free credits would otherwise hide the spending. The amount and address are parameters. AWS updates budgets a few times a day, so this is a warning and not a limit. What limits spending is the design: every retry and every wait ends, and concurrency is capped.
 
-**Teardown.** `cdk destroy SettleGuard` removes the table, queues, functions, logs and the bucket with its files. All data is synthetic, so nothing is kept. Logs expire after a week in any case. The AWS check has a mode that lists anything left behind. Two things stay on purpose: the budget, and the small `CDKToolkit` stack that `cdk bootstrap` creates once per account.
+**Teardown.** `cdk destroy SettleGuard` removes the table, queues, functions, logs and the bucket with its files. All data is synthetic, so nothing is kept. Logs expire after a week in any case. The CDK adds helper functions of its own for some features, and their logs would outlive the stack and never expire. S3 notifications are therefore set on the bucket directly, which needs no helper, and the helper that empties the bucket gets a log group inside the stack. The AWS check has a mode that lists anything left behind. Two things stay on purpose: the budget, and the small `CDKToolkit` stack that `cdk bootstrap` creates once per account.
 
 ## Proof
 
-All of these run locally and in CI, against DynamoDB Local.
+All of these run locally, against DynamoDB Local. CI runs all but the benchmark.
 
 - **Parts equal the whole:** Hypothesis compares matching a window with matching its parts, for any number of parts.
 - **Pipeline:** files go through the three real handlers. A simulated standard queue between them reorders, repeats and redelivers messages. The hash equals that of milestone 1's `close_window`.
 - **Crash:** a real process posting a part is killed with SIGKILL before a write, after a write and before recording the part. After redelivery the hash equals that of a run without a crash. The same is done to a close event while it is sending its parts.
-- **Contention:** 20 threads record one window through the conflicting client, two workers post the same part at once, and a window closes while facts are redelivered.
+- **Contention:** 20 threads record one window through the conflicting client, two workers post the same part at once, and a window closes while its facts are redelivered without a pause.
+- **Benchmark:** the benchmark command also closes a window in parts and reports the slowest part. A run with 200,000 rows on DynamoDB Local is recorded in `docs/benchmarks/milestone-2.md`, labelled as local.
 - **Item limit:** 5,000 rows with IDs of the maximum length share one reference.
 - **Queues and files:** the S3 and SQS adapters run against `moto`, which imitates both inside the test process. Partly failed batches are injected.
-- **Stack:** tests read the synthesized template. They fail if there is a VPC, NAT Gateway, provisioned capacity or provisioned concurrency; a queue without a dead-letter queue; a dead-letter queue without an alarm; a visibility timeout under six times the function's limit; a log group that never expires; a resource that survives teardown; or a wildcard action in the role of one of our functions.
+- **Stack:** tests read the synthesized template. They fail if there is a VPC, NAT Gateway, provisioned capacity or provisioned concurrency; a queue without a dead-letter queue; a dead-letter queue without an alarm; a visibility timeout under six times the function's limit; an event source that does not report failures per message; recursion protection off anywhere but `record-events`; a function, including the CDK's helpers, without a log group in the stack; a log group that never expires; a resource that survives teardown; or a wildcard action in the role of one of our functions.
 
 ## First run on AWS
 
@@ -199,14 +206,14 @@ Each step needs the project owner's go-ahead and an AWS account.
 2. Deploy the system. Run the AWS check with 1,000 rows. Destroy it, and list what is left.
 3. If the measured cost is close to the estimate, do the same with 200,000 rows.
 
-The AWS check uploads a generated window, shuffled and with repeats, waits until every part is posted, and compares the ledger with the expected one. It reports the time taken, conflicts, throttling and the write units consumed, with their cost next to the estimate. The results go into `docs/benchmarks/milestone-2.md`.
+The AWS check uploads a generated window, shuffled and with repeats, waits until every part is posted, and compares the ledger with the expected one. It reports the time taken, conflicts, throttling and the write units consumed, with their cost next to the estimate. The results are added to `docs/benchmarks/milestone-2.md`, next to the local ones.
 
 Only AWS can show the real conflict rate, throughput, throttling and cost, and that the roles grant enough.
 
 ## Known limits
 
 - **File size.** A file must be split within 5 minutes, estimated at about a million lines. Larger windows can use several files.
-- **Window size.** Tested up to 200,000 rows. Reads grow with the square of the window. Far beyond that size, an index on the reference hash would be the next step.
+- **Window size.** Designed for 200,000 rows, and tested at that size only on DynamoDB Local. Reads grow with the square of the window. Far beyond that size, an index on the reference hash would be the next step.
 - **Trust.** Anyone who can write to the inbox can add captures as well as rows. Separate upload rights for our books and the provider belong with real provider formats.
 - **Declared counts, references reused across windows, refunds:** as in milestone 1.
 
