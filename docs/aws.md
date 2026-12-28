@@ -53,8 +53,13 @@ hours before an email arrives.
 
 You need:
 
-- an AWS account, and a user in it with administrator rights. `PowerUserAccess` is not enough,
-  because the CDK creates roles. Do not use the root user for the steps below.
+- an AWS account made with **Sign up for AWS (advanced)**. AWS offers
+  [two ways to sign up](https://docs.aws.amazon.com/accounts/latest/reference/sign-up-for-aws.html).
+  An account from the other one, "new", has no root user and is not placed in `us-east-1`, so this
+  page does not fit it.
+- a user in that account with administrator rights. `PowerUserAccess` is not enough, because the CDK
+  creates roles. Use the root user only to set up the account and this user, not for the commands
+  below.
 - access to the billing pages for that user. AWS blocks them for everyone but the root user, even
   for administrators, until the root user has once turned on
   [Activate IAM Access](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/control-access-billing.html)
@@ -88,16 +93,24 @@ the permission set `AdministratorAccess` for the account. Then:
 aws configure sso
 ```
 
-It asks for a session name (any), the start URL and the Region of Identity Center, and the scopes
-(press Enter). After you sign in in the browser, choose the account and the role
-`AdministratorAccess`, and give the profile a name.
+It [asks for](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html) a session name
+(any), the start URL and the Region of Identity Center, and the scopes (press Enter). After you sign
+in in the browser, choose the account and the role `AdministratorAccess` if it asks for them. Press
+Enter for the default Region and the output format, and give the profile a name.
 
-**With an access key** of an IAM user that has the policy `AdministratorAccess`. The key works until
-you delete it, so keep it secret, and delete it in the IAM console when you no longer need it:
+**With an access key.**
+[Create an IAM user](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_users_create.html) with
+console access, which step 2 needs, and the policy `AdministratorAccess`. Then
+[create an access key](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-keys-admin-managed.html)
+for that user. The key works until you delete it, so keep it secret, and delete it when you no longer
+need it. Then:
 
 ```sh
 aws configure --profile <profile>
 ```
+
+It asks for the ID of the key and for the secret key. Press Enter for the Region and the output
+format.
 
 Then, in every new terminal window. The first line is only for Identity Center:
 
