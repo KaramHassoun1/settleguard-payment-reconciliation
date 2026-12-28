@@ -1,5 +1,6 @@
 """Failures that only the DynamoDB ledger can meet, injected around the real client."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, cast
 
@@ -13,6 +14,7 @@ from settleguard.adapters.dynamodb.ledger import DynamoLedger
 from settleguard.application.ports import PostResult
 from settleguard.domain.errors import PostingConflict
 from settleguard.domain.journal import Entry
+from settleguard.domain.matching import ReasonCode, ReconException
 from settleguard.domain.refs import make_ref
 from tests.fakes import digest_of
 from tests.faults import FaultyClient, cancelled, client_error
@@ -182,3 +184,64 @@ def test_reads_go_past_the_first_page(client: DynamoDBClient, table_name: str, c
     assert "LastEvaluatedKey" in client.scan(TableName=table_name)
     assert sorted(ledger.entries(), key=lambda e: e.entry_id) == big
     assert ledger.payment_statuses() == {entry.payment_ref: "CAPTURED" for entry in big}
+
+
+def exception_with(ids: int) -> ReconException:
+    evidence = tuple(f"e{n:05}" for n in range(ids))
+    return ReconException("w1", ReasonCode.DUPLICATE_ROW, evidence)
+
+
+def client_that_sees_puts(handler: Callable[[str], None]) -> DynamoDBClient:
+    """A client that calls `handler` with the sort key of each item before putting it."""
+
+    def see(params: dict[str, Any], **_: Any) -> None:
+        handler(params["Item"]["sk"]["S"])
+
+    client = make_client()
+    client.meta.events.register("before-parameter-build.dynamodb.PutItem", see)
+    return client
+
+
+@pytest.mark.parametrize(
+    ("ids", "keys"),
+    [
+        (1000, ["EXC"]),
+        (1001, ["EVIDENCE#00001", "EXC"]),
+        (2001, ["EVIDENCE#00001", "EVIDENCE#00002", "EXC"]),
+    ],
+)
+def test_the_main_item_of_an_exception_is_written_last(
+    table_name: str, ids: int, keys: list[str]
+) -> None:
+    written: list[str] = []
+    ledger = DynamoLedger(client_that_sees_puts(written.append), table_name)
+    ledger.put_exception(exception_with(ids))
+    assert written == keys
+    assert ledger.exceptions() == [exception_with(ids)]
+
+
+def test_an_exception_whose_main_item_is_missing_is_not_read(table_name: str) -> None:
+    faults = iter([LOST_RESPONSE])
+
+    def fail_the_main_item_once(sort_key: str) -> None:
+        if sort_key == "EXC" and (fault := next(faults, None)):
+            raise fault
+
+    ledger = DynamoLedger(client_that_sees_puts(fail_the_main_item_once), table_name)
+    with pytest.raises(ReadTimeoutError):
+        ledger.put_exception(exception_with(2001))
+    assert ledger.exceptions() == []
+    ledger.put_exception(exception_with(2001))
+    assert ledger.exceptions() == [exception_with(2001)]
+
+
+def test_an_exception_that_lost_an_extra_item_is_an_error(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    ledger = DynamoLedger(client, table_name)
+    exception = exception_with(2001)
+    ledger.put_exception(exception)
+    key = {"pk": {"S": f"EXC#{exception.exception_id}"}, "sk": {"S": "EVIDENCE#00002"}}
+    client.delete_item(TableName=table_name, Key=key)
+    with pytest.raises(RuntimeError, match=exception.exception_id):
+        ledger.exceptions()

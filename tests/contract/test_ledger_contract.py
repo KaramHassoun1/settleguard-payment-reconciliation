@@ -96,6 +96,15 @@ def test_exceptions_are_stored_once(ledger: Ledger) -> None:
     assert sorted(ledger.exceptions(), key=lambda e: e.reason) == [fee, missing]
 
 
+def test_an_exception_with_thousands_of_ids_is_read_back_whole(ledger: Ledger) -> None:
+    ids = tuple(f"{n:05}".ljust(128, "x") for n in range(5000))
+    big = ReconException("w1", ReasonCode.DUPLICATE_ROW, ids)
+    small = ReconException("w1", ReasonCode.FEE_MISMATCH, ("c1", "r1"))
+    for exception in (big, small, big):
+        ledger.put_exception(exception)
+    assert sorted(ledger.exceptions(), key=lambda e: len(e.evidence_ids)) == [small, big]
+
+
 def test_amounts_stay_exact(ledger: Ledger, cap: Entry) -> None:
     big = 2**63 + 1  # beyond what a float can hold
     lines = (
