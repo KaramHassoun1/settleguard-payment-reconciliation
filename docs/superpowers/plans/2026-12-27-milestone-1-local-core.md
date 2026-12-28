@@ -456,6 +456,6 @@ def test_kill_then_restart_gives_the_same_ledger(point, nth, ...):
 
 - [ ] **Step 5: Run the sign-off benchmark once in the background.** `uv run python -m settleguard.entrypoints.bench --post-rows 200000 --json <scratch path>`. Expected: several minutes. Nothing else may use the CPU heavily while it runs. Write the measured numbers to `docs/benchmarks/milestone-1.md`.
 
-- [ ] **Step 6: Write `README.md`** for a hiring reader: what it does, the three proofs with the command that reruns each, the design in one diagram, the layer map and why adapters can be swapped, why DynamoDB's request token is not enough, measured results with their limits, what is not built yet, and the milestones. Claim nothing that has not been run.
+- [ ] **Step 6: Write `README.md`**: what it does, the three proofs with the command that reruns each, the design in one diagram, the layer map and why adapters can be swapped, why DynamoDB's request token is not enough, measured results with their limits, what is not built yet, and the milestones. Claim nothing that has not been run.
 
 - [ ] **Step 7: Commit** `feat: add 200K-row benchmark and README`

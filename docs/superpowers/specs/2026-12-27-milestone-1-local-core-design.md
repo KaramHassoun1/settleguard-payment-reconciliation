@@ -4,7 +4,7 @@ Status: approach and design approved 2026-12-27. Items marked **(call)** were se
 
 ## Intent
 
-SettleGuard reconciles payment provider settlement files against a double-entry ledger and resolves exceptions safely. It is a portfolio project: senior backend and AI hiring teams should be able to see, and rerun, proof that it never double-posts.
+SettleGuard reconciles payment provider settlement files against a double-entry ledger and resolves exceptions safely. Anyone should be able to rerun the proof that it never double-posts.
 
 Milestone 1 proves the core on one machine, with no AWS account and no LLM.
 
@@ -135,7 +135,7 @@ AWS, CDK, an LLM, real provider formats, refunds, chargebacks, currency conversi
 
 2. AWS ingestion and posting with CDK. Posting work is split across messages to fit Lambda's time limit.
 3. Durable exception flow: Bedrock, policy check, human approval, posting.
-4. LLM evaluation, failure drills, dashboards, portfolio write-up.
+4. LLM evaluation, failure drills, dashboards.
 
 ## Left to the builder
 

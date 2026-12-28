@@ -1,7 +1,7 @@
 # SettleGuard
 
-Reconciles payment provider settlement files against a double-entry ledger. It is a portfolio
-project, so code quality is on show. The goal is proof that it never double-posts.
+Reconciles payment provider settlement files against a double-entry ledger. The goal is proof that
+it never double-posts.
 
 - Spec: `docs/superpowers/specs/2026-12-27-milestone-1-local-core-design.md`
 - Plan: `docs/superpowers/plans/2026-12-27-milestone-1-local-core.md`
