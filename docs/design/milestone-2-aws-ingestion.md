@@ -1,6 +1,6 @@
 # SettleGuard Milestone 2: AWS ingestion and posting
 
-Status: draft, waiting for approval. Items marked **(call)** were settled while writing this up.
+Status: approved 2026-12-28. Items marked **(call)** were settled while writing this up.
 
 ## Intent
 
