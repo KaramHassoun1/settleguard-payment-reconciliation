@@ -23,6 +23,16 @@ updates:
       actions:
         patterns: ["*"]
 
+  - package-ecosystem: npm
+    directory: /infra/cdk
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        patterns: ["*"]
+
   - package-ecosystem: docker-compose
     directory: /infra/local
     schedule:

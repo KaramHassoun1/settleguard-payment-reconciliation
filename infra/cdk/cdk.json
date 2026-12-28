@@ -1,0 +1,8 @@
+{
+  "app": "uv run --project ../.. python app.py",
+  "versionReporting": false,
+  "notices": false,
+  "context": {
+    "cli-telemetry": false
+  }
+}

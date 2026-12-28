@@ -16,7 +16,7 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = [".", "infra/cdk"]
 addopts = ["--strict-markers", "--strict-config"]
 markers = ["db: needs DynamoDB Local"]
 
@@ -30,6 +30,7 @@ skip_covered = true
 
 [tool.ruff]
 line-length = 100
+src = ["src", "infra/cdk"]
 # Design documents may hold illustrative snippets; keep the formatter out of them.
 extend-exclude = ["docs"]
 
@@ -60,7 +61,10 @@ ignore = [
 
 [tool.mypy]
 strict = true
-files = ["src", "tests"]
+files = ["src", "tests", "infra/cdk"]
+mypy_path = "infra/cdk"
+# `cdk synth` leaves a copy of the package here.
+exclude = ['/cdk\.out/']
 
 [tool.importlinter]
 root_packages = ["settleguard"]
@@ -100,3 +104,11 @@ dev = [
     "ruff>=0.17.8",
     "zizmor>=1.33.1",
 ]
+# Describes the AWS stack. The package does not need it.
+infra = [
+    "aws-cdk-lib>=2.279.0",
+    "constructs>=10",
+]
+
+[tool.uv]
+default-groups = ["dev", "infra"]
