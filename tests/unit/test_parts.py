@@ -55,6 +55,12 @@ def test_a_window_has_no_more_parts_than_buckets() -> None:
     assert len(parts) == BUCKETS
 
 
+@pytest.mark.parametrize("facts_per_part", [0, -1])
+def test_a_window_cannot_be_split_into_parts_of_no_facts(facts_per_part: int) -> None:
+    with pytest.raises(ValueError, match="facts_per_part"):
+        split(WindowClosed("close", "w1", 1, 1), facts_per_part)
+
+
 @pytest.mark.parametrize(("index", "count"), [(-1, 1), (1, 1), (0, 0), (0, -1), (0, BUCKETS + 1)])
 def test_a_part_that_cannot_exist_is_refused(index: int, count: int) -> None:
     with pytest.raises(ValueError):

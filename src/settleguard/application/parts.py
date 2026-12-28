@@ -49,10 +49,17 @@ class Part:
 
 def split(event: WindowClosed, facts_per_part: int = FACTS_PER_PART) -> list[Part]:
     """Every part of the window. Sizes vary, because the facts of a reference stay together."""
+    require_facts_per_part(facts_per_part)
     facts = sum(event.expected_counts)
     # Rounded up in integers, as the expected counts have no upper limit.
     count = min(BUCKETS, max(1, -(-facts // facts_per_part)))
     return [Part(event.window_id, index, count) for index in range(count)]
+
+
+def require_facts_per_part(facts_per_part: int) -> None:
+    """For a caller that wants to refuse the size before it has a window to split."""
+    if facts_per_part < 1:
+        raise ValueError(f"facts_per_part must be at least 1: {facts_per_part}")
 
 
 def _require_window_id(window_id: object) -> None:

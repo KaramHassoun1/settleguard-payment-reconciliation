@@ -1,9 +1,11 @@
 """Benchmark the local core and check what it wrote.
 
-    python -m settleguard.entrypoints.bench [--rows N] [--post-rows N] [--seed N] [--json PATH]
+    python -m settleguard.entrypoints.bench [--rows N] [--post-rows N] [--seed N]
+        [--facts-per-part N] [--json PATH]
 
 Matching runs on every row. Recording facts and closing the window run against DynamoDB Local on
-`--post-rows` rows. The exit status is 1 if any check fails.
+`--post-rows` rows. With `--facts-per-part`, a window is closed in parts that are posted one after
+another, and the slowest part is reported. The exit status is 1 if any check fails.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -32,8 +34,10 @@ from uuid import uuid4
 from settleguard.adapters.dynamodb.client import create_table, make_client
 from settleguard.adapters.dynamodb.facts import DynamoFactStore
 from settleguard.adapters.dynamodb.ledger import DynamoLedger
-from settleguard.application.ports import FactStore
-from settleguard.application.windows import close_window, record_fact
+from settleguard.application.codec import part_from_json
+from settleguard.application.parts import require_facts_per_part
+from settleguard.application.ports import FactStore, OutgoingMessage
+from settleguard.application.windows import close_in_parts, close_window, post_part, record_fact
 from settleguard.domain.events import WindowClosed
 from settleguard.domain.journal import trial_balance
 from settleguard.domain.matching import ReconException, match
@@ -50,6 +54,8 @@ REPEAT_ROWS = 1_000
 WORKERS = 8
 MATCH_RUNS = 3
 PROGRESS_SECONDS = 10
+# The time limit of the function that posts a part.
+POST_PARTS_TIMEOUT_SECONDS = 300
 ENDPOINT_PORT = 18000
 DISCLAIMER = "Local results. Not a measure of AWS throughput."
 
@@ -82,6 +88,11 @@ class BenchReport:
     post_rows: int
     seed: int
     workers: int
+    # None if each window was closed in one go, and then the next two are 0.
+    facts_per_part: int | None
+    # Of the sample window: how many parts, and the wall time of the slowest one.
+    parts: int
+    slowest_part_seconds: float
     # Rows of the window that is closed twice, and how often matching is timed.
     repeat_rows: int
     match_runs: int
@@ -160,9 +171,12 @@ def _temporary_table(client: DynamoDBClient) -> Iterator[str]:
         client.delete_table(TableName=name)
 
 
-def run(rows: int, post_rows: int, seed: int) -> BenchReport:
-    """Generate and match `rows` rows, then record and post a data set of `post_rows` rows."""
-    _check_sizes(rows, post_rows)
+def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None = None) -> BenchReport:
+    """Generate and match `rows` rows, then record and post a data set of `post_rows` rows.
+
+    With `facts_per_part`, the windows are closed in parts of about that many facts.
+    """
+    _check_sizes(rows, post_rows, facts_per_part)
     run_date = datetime.now(UTC).date().isoformat()
     start = time.perf_counter()
     repeat_rows = min(REPEAT_ROWS, post_rows)
@@ -178,17 +192,17 @@ def run(rows: int, post_rows: int, seed: int) -> BenchReport:
         # A window uses at most 2 * rows references, so starting above the sample's shares none.
         repeat = _record_window(facts, seed, repeat_rows, "repeat", first_ref=1 + 2 * post_rows)
         with _stage("close the repeat window twice"):
-            _close(facts, ledger, repeat.close)
+            _close(facts, ledger, repeat.close, facts_per_part)
             before = len(ledger.entries())
             posted.value = 0
-            _close(facts, ledger, repeat.close)
+            _close(facts, ledger, repeat.close, facts_per_part)
             repeat_entries = len(ledger.entries())
             double_posts = max(posted.value, repeat_entries - before)
 
         sample = _record_window(facts, seed, post_rows, "sample", first_ref=1)
         posted.value = 0
         with _stage("post", posted) as timer:
-            _close(facts, ledger, sample.close)
+            part_seconds = _close(facts, ledger, sample.close, facts_per_part)
         post = StageResult(post_rows, posted.value, "entries", timer.seconds)
 
         with _stage("check the ledger"):
@@ -201,6 +215,9 @@ def run(rows: int, post_rows: int, seed: int) -> BenchReport:
         post_rows=post_rows,
         seed=seed,
         workers=WORKERS,
+        facts_per_part=facts_per_part,
+        parts=len(part_seconds),
+        slowest_part_seconds=max(part_seconds, default=0.0),
         repeat_rows=repeat_rows,
         match_runs=MATCH_RUNS,
         run_date=run_date,
@@ -216,9 +233,11 @@ def run(rows: int, post_rows: int, seed: int) -> BenchReport:
     )
 
 
-def _check_sizes(rows: int, post_rows: int) -> None:
+def _check_sizes(rows: int, post_rows: int, facts_per_part: int | None) -> None:
     if not MIN_ROWS <= post_rows <= rows:
         raise ValueError(f"post_rows must be between {MIN_ROWS} and rows ({rows}): {post_rows}")
+    if facts_per_part is not None:
+        require_facts_per_part(facts_per_part)
 
 
 def _match_all(rows: int, seed: int) -> tuple[bool, dict[str, StageResult]]:
@@ -286,9 +305,38 @@ def _count_posted(posted: _Tally, point: str) -> None:
         posted.add()
 
 
-def _close(facts: FactStore, ledger: DynamoLedger, event: WindowClosed) -> None:
-    if not close_window(facts, ledger, event, WORKERS):
+class _Outbox:
+    """Keeps the messages that are sent, in place of a queue."""
+
+    def __init__(self) -> None:
+        self.messages: list[OutgoingMessage] = []
+
+    def send(self, messages: Iterable[OutgoingMessage]) -> None:
+        self.messages.extend(messages)
+
+
+def _close(
+    facts: FactStore, ledger: DynamoLedger, event: WindowClosed, facts_per_part: int | None
+) -> list[float]:
+    """Reconcile the window, and return the seconds that each part took, if it went in parts.
+
+    A part that is already posted is not sent again, so a second close may post nothing.
+    """
+    outbox = _Outbox()
+    if facts_per_part is None:
+        closed = close_window(facts, ledger, event, WORKERS)
+    else:
+        closed = close_in_parts(facts, outbox, event, facts_per_part)
+    if not closed:
         raise RuntimeError(f"window {event.window_id} is missing facts that were recorded")
+    seconds = []
+    for message in outbox.messages:
+        # Decoded from the message, as the function that posts a part gets it.
+        part = part_from_json(message.body)
+        start = time.perf_counter()
+        post_part(facts, ledger, part, WORKERS)
+        seconds.append(time.perf_counter() - start)
+    return seconds
 
 
 def _balances_to_zero(balances: dict[tuple[str, str], int]) -> bool:
@@ -328,6 +376,12 @@ def _render(report: BenchReport) -> str:
         f"{stage.seconds:>9.2f}{stage.rate:>12,.0f}/s"
         for name, stage in report.stages.items()
     ]
+    parts = []
+    if report.parts:
+        parts.append(
+            f"parts           {report.parts}, the slowest took {report.slowest_part_seconds:.1f} s "
+            f"of the {POST_PARTS_TIMEOUT_SECONDS} s a function has"
+        )
     return "\n".join(
         [
             f"Matching ran on {report.rows:,} rows, median of {report.match_runs} runs. "
@@ -343,6 +397,7 @@ def _render(report: BenchReport) -> str:
             f"({report.posted_entries:,} of {report.expected_entries:,} expected)",
             f"double posts    {report.double_posts} "
             f"(entries written or added by closing a {report.repeat_rows:,}-row window again)",
+            *parts,
             "",
             f"Machine: {env.machine}, {env.cpu_count} CPUs",
             f"Python {env.python}, DynamoDB Local {env.dynamodb_local}",
@@ -363,14 +418,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--post-rows", type=int, default=DEFAULT_POST_ROWS, help="rows to record and post"
     )
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument(
+        "--facts-per-part", type=int, help="close each window in parts of about this many facts"
+    )
     parser.add_argument("--json", type=Path, help="also write the results to this file")
     args = parser.parse_args(argv)
     try:
-        _check_sizes(args.rows, args.post_rows)
+        _check_sizes(args.rows, args.post_rows, args.facts_per_part)
     except ValueError as error:
         parser.error(str(error))
 
-    report = run(args.rows, args.post_rows, args.seed)
+    report = run(args.rows, args.post_rows, args.seed, args.facts_per_part)
     print(_render(report))
     if args.json is not None:
         args.json.write_text(json.dumps(asdict(report), indent=2) + "\n")

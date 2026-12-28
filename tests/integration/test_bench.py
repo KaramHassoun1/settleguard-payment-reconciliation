@@ -31,6 +31,7 @@ def test_run_reports_every_stage_and_check() -> None:
     assert report.posted_entries == report.expected_entries == report.stages["post"].count > 0
     assert (report.repeat_rows, report.match_runs) == (100, 3)
     assert report.run_date == datetime.now(UTC).date().isoformat()
+    assert (report.facts_per_part, report.parts, report.slowest_part_seconds) == (None, 0, 0.0)
     assert report.total_seconds > sum(stage.seconds for stage in report.stages.values()) / 3
     assert {name: stage.rows for name, stage in report.stages.items()} == {
         "generate": 400,
@@ -41,6 +42,36 @@ def test_run_reports_every_stage_and_check() -> None:
     for stage in report.stages.values():
         assert stage.seconds > 0
         assert stage.rate == pytest.approx(stage.count / stage.seconds)
+
+
+@pytest.mark.db
+def test_posting_in_parts_passes_every_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    def in_one_go(*args: object) -> bool:
+        raise AssertionError("a window was closed in one go")
+
+    # Both windows, the repeated one too, have to go through the parts.
+    monkeypatch.setattr(bench, "close_window", in_one_go)
+
+    report = bench.run(rows=400, post_rows=100, seed=1, facts_per_part=50)
+
+    assert report.passed
+    assert (report.facts_per_part, report.parts) == (50, 4)
+    assert 0 < report.slowest_part_seconds <= report.stages["post"].seconds
+    assert report.posted_entries == report.expected_entries == report.stages["post"].count > 0
+
+
+@pytest.mark.parametrize("facts_per_part", [0, -1])
+def test_parts_that_are_too_small_are_refused(
+    facts_per_part: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(ValueError, match="facts_per_part"):
+        bench.run(rows=100, post_rows=40, seed=1, facts_per_part=facts_per_part)
+
+    with pytest.raises(SystemExit) as stopped:
+        bench.main(["--facts-per-part", str(facts_per_part)])
+
+    assert stopped.value.code == 2
+    assert "facts_per_part must be at least 1" in capsys.readouterr().err
 
 
 def test_posting_more_rows_than_are_matched_is_refused() -> None:
@@ -161,6 +192,9 @@ PASSING = bench.BenchReport(
     post_rows=100,
     seed=1,
     workers=8,
+    facts_per_part=None,
+    parts=0,
+    slowest_part_seconds=0.0,
     repeat_rows=100,
     match_runs=3,
     run_date="2026-12-27",
@@ -193,7 +227,7 @@ def test_the_command_writes_json_and_fails_on_a_failed_check(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(bench, "run", lambda rows, post_rows, seed: report)
+    monkeypatch.setattr(bench, "run", lambda rows, post_rows, seed, facts_per_part: report)
     path = tmp_path / "report.json"
 
     assert bench.main(["--json", str(path)]) == status
@@ -213,6 +247,26 @@ def test_the_command_writes_json_and_fails_on_a_failed_check(
     assert (written["run_date"], written["total_seconds"]) == ("2026-12-27", 3.5)
     assert (written["repeat_rows"], written["match_runs"]) == (100, 3)
     printed = capsys.readouterr().out
+    assert "\nparts " not in printed
     assert "Local results. Not a measure of AWS throughput." in printed
     verdict = "ok" if report.all_entries_posted else "FAILED"
     assert f"entries posted  {verdict} ({report.posted_entries} of 196 expected)" in printed
+
+
+def test_the_command_reports_the_slowest_part(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asked: list[int | None] = []
+    report = replace(PASSING, facts_per_part=10_000, parts=40, slowest_part_seconds=6.08)
+
+    def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None) -> bench.BenchReport:
+        asked.append(facts_per_part)
+        return report
+
+    monkeypatch.setattr(bench, "run", run)
+
+    assert bench.main(["--facts-per-part", "10000"]) == 0
+
+    assert asked == [10_000]
+    line = "parts           40, the slowest took 6.1 s of the 300 s a function has"
+    assert line in capsys.readouterr().out.splitlines()
