@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces the run in progress. Runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: Lint, types and layers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+      - name: Install from the lock file
+        run: uv sync --locked
+      # Each check runs even if an earlier one failed, so one run shows every problem.
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: uv run ruff check --output-format=github .
+      - name: Formatting
+        if: ${{ !cancelled() }}
+        run: uv run ruff format --check .
+      - name: Types (strict)
+        if: ${{ !cancelled() }}
+        run: uv run mypy
+      - name: Layer rules
+        if: ${{ !cancelled() }}
+        run: uv run lint-imports
+
+  tests:
+    name: Tests and proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+      - name: Install from the lock file
+        run: uv sync --locked
+      - name: Start DynamoDB Local
+        run: |
+          docker compose -f infra/local/compose.yaml up -d
+          curl --silent --output /dev/null --retry 30 --retry-delay 1 --retry-all-errors \
+            --max-time 60 http://127.0.0.1:18000/
+      - name: Run every test with coverage
+        run: uv run pytest -n 4 --cov --cov-report=term-missing
+      - name: DynamoDB Local log
+        if: ${{ failure() }}
+        run: docker compose -f infra/local/compose.yaml logs --tail 100
+
+  package:
+    name: Package installs without dev tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+      - name: Build
+        run: uv build
+      - name: Import the built wheel in a clean environment
+        run: |
+          uv run --isolated --no-project --with dist/*.whl \
+            python -c "import settleguard.entrypoints.bench"

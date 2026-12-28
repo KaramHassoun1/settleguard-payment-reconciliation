@@ -44,6 +44,9 @@ uv run pytest -m "not db"
 uv run pytest -m db -n 4         # needs DynamoDB Local
 ```
 
+CI runs the same checks, plus coverage (95% minimum), a wheel install without dev tools,
+`uv audit`, zizmor and CodeQL. See `.github/workflows`. A `noqa` needs a rule code and a reason.
+
 Tests that need DynamoDB carry `@pytest.mark.db` and use their own uniquely named table. No test
 should take over 20 seconds. Tests live in the `tests` package.
 
@@ -58,4 +61,5 @@ or real credentials.
 
 ## Git
 
-Never push. Commit messages use the `type: summary` form.
+Work on a branch and open a pull request into `main`; never push to `main` directly. Merge once CI
+passes. Commit messages use the `type: summary` form.
