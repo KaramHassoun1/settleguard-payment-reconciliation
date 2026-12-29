@@ -4,7 +4,6 @@ import importlib
 import sys
 from collections import Counter
 from collections.abc import Callable
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -64,11 +63,14 @@ class Deployment:
         for name in ("s3_client", "sqs_client", "dynamodb_client"):
             monkeypatch.setattr(clients, name, self._counted(name, getattr(clients, name)))
 
-        # Both, as the wiring keeps what it has built. The package holds each module as well.
-        for name in ("lambdas", "lambda_wiring"):
-            monkeypatch.delitem(sys.modules, f"entrypoints.{name}", raising=False)
-            monkeypatch.delattr(entrypoints, name, raising=False)
-        self.functions: ModuleType = importlib.import_module(LAMBDAS)
+        # All of them, as the wiring keeps what it has built. The package above holds the first.
+        for module in [name for name in sys.modules if f"{name}.".startswith(f"{LAMBDAS}.")]:
+            monkeypatch.delitem(sys.modules, module)
+        monkeypatch.delattr(entrypoints, "lambdas", raising=False)
+        self.handlers: dict[str, Callable[[Any, object], Any]] = {
+            name: getattr(importlib.import_module(f"{LAMBDAS}.{name}.handler"), name)
+            for name in NEEDED
+        }
 
     def _counted(self, name: str, build: Callable[[], Any]) -> Callable[[], Any]:
         def counted() -> Any:
@@ -79,7 +81,7 @@ class Deployment:
 
     def call(self, function: str, *messages: Any) -> None:
         """Pass one batch to a function, which has to acknowledge all of it."""
-        response = getattr(self.functions, function)({"Records": list(messages)}, None)
+        response = self.handlers[function]({"Records": list(messages)}, None)
         assert response == {"batchItemFailures": []}
 
     def upload(self, name: str, events: list[Event]) -> None:

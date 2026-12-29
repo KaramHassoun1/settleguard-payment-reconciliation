@@ -15,7 +15,8 @@ for service in services.split():
     sys.modules[f"mypy_boto3_{service}"] = None
 
 modules = [module.name for module in pkgutil.walk_packages([sys.argv[1]])]
-assert "entrypoints.lambdas" in modules
+for function in ("split_files", "record_events", "post_parts"):
+    assert f"entrypoints.lambdas.{function}.handler" in modules
 for module in modules:
     importlib.import_module(module)
 """

@@ -21,7 +21,10 @@ from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
-from entrypoints import lambda_wiring, lambdas
+from entrypoints.lambdas import batch, settings
+from entrypoints.lambdas.post_parts import handler as post_parts
+from entrypoints.lambdas.record_events import handler as record_events
+from entrypoints.lambdas.split_files import handler as split_files
 
 _SRC = Path(__file__).resolve().parents[3] / "src"
 
@@ -39,7 +42,7 @@ class _Worker:
     """A function, and how it takes messages from its queue."""
 
     name: str
-    handler: Callable[[lambdas.SqsEvent, object], lambdas.BatchResponse]
+    handler: Callable[[batch.SqsEvent, object], batch.BatchResponse]
     timeout_minutes: int
     batch_size: int
     # Set on the event source, so that excess messages wait in the queue. The three add up to 10,
@@ -50,18 +53,18 @@ class _Worker:
 
 
 _SPLIT_FILES = _Worker(
-    "SplitFiles", lambdas.split_files, timeout_minutes=5, batch_size=1, max_concurrency=2
+    "SplitFiles", split_files.split_files, timeout_minutes=5, batch_size=1, max_concurrency=2
 )
 _RECORD_EVENTS = _Worker(
     "RecordEvents",
-    lambdas.record_events,
+    record_events.record_events,
     timeout_minutes=1,
     batch_size=10,
     max_concurrency=5,
     may_loop=True,
 )
 _POST_PARTS = _Worker(
-    "PostParts", lambdas.post_parts, timeout_minutes=5, batch_size=1, max_concurrency=3
+    "PostParts", post_parts.post_parts, timeout_minutes=5, batch_size=1, max_concurrency=3
 )
 
 
@@ -93,10 +96,10 @@ class SystemStack(cdk.Stack):
         self._function(
             _SPLIT_FILES,
             files.main,
-            settings={lambda_wiring.INBOX_BUCKET: inbox.bucket_name},
+            settings={settings.INBOX_BUCKET: inbox.bucket_name},
             sends_to={
-                lambda_wiring.EVENTS_QUEUE_URL: events.main,
-                lambda_wiring.EVENTS_DEAD_LETTERS_URL: events.dead_letters,
+                settings.EVENTS_QUEUE_URL: events.main,
+                settings.EVENTS_DEAD_LETTERS_URL: events.dead_letters,
             },
             # Not `grant_read`, which also allows to list the bucket and adds wildcards.
             permissions=[_allow(["s3:GetObject"], inbox.arn_for_objects("inbox/*"))],
@@ -104,11 +107,11 @@ class SystemStack(cdk.Stack):
         self._function(
             _RECORD_EVENTS,
             events.main,
-            settings={lambda_wiring.TABLE_NAME: table.table_name},
+            settings={settings.TABLE_NAME: table.table_name},
             sends_to={
-                lambda_wiring.EVENTS_QUEUE_URL: events.main,
-                lambda_wiring.PARTS_QUEUE_URL: parts.main,
-                lambda_wiring.EVENTS_DEAD_LETTERS_URL: events.dead_letters,
+                settings.EVENTS_QUEUE_URL: events.main,
+                settings.PARTS_QUEUE_URL: parts.main,
+                settings.EVENTS_DEAD_LETTERS_URL: events.dead_letters,
             },
             permissions=[
                 _allow(
@@ -125,8 +128,8 @@ class SystemStack(cdk.Stack):
         self._function(
             _POST_PARTS,
             parts.main,
-            settings={lambda_wiring.TABLE_NAME: table.table_name},
-            sends_to={lambda_wiring.PARTS_DEAD_LETTERS_URL: parts.dead_letters},
+            settings={settings.TABLE_NAME: table.table_name},
+            sends_to={settings.PARTS_DEAD_LETTERS_URL: parts.dead_letters},
             permissions=[
                 _allow(
                     [

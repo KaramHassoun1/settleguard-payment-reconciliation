@@ -94,8 +94,8 @@ source_modules = ["synthetic"]
 forbidden_modules = ["application"]
 
 # Entry points are handed what they work on. The exceptions are the wiring modules, which may import
-# any adapter, and lambdas. Its exception is there for `created_names`, which reads the message
-# format of S3, but covers that whole module.
+# any adapter, and the handler of split_files. Its exception is there for `created_names`, which
+# reads the message format of S3, but covers that whole module.
 [[tool.importlinter.contracts]]
 name = "Only wiring chooses adapters"
 type = "forbidden"
@@ -103,11 +103,20 @@ source_modules = ["entrypoints"]
 forbidden_modules = ["adapters"]
 allow_indirect_imports = true
 ignored_imports = [
-    "entrypoints.lambda_wiring -> adapters.**",
+    "entrypoints.lambdas.*.wiring -> adapters.**",
     "entrypoints.bench.wiring -> adapters.**",
     "entrypoints.aws_check.stack -> adapters.**",
-    "entrypoints.lambdas -> adapters.s3.files",
+    "entrypoints.lambdas.split_files.handler -> adapters.s3.files",
 ]
+
+# Each function is deployed and changed on its own, so none imports another. A new function has to
+# be listed here, or the contract fails.
+[[tool.importlinter.contracts]]
+name = "Functions do not depend on each other"
+type = "layers"
+containers = ["entrypoints.lambdas"]
+layers = ["split_files | record_events | post_parts", "batch | settings"]
+exhaustive = true
 
 [dependency-groups]
 dev = [

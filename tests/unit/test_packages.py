@@ -32,7 +32,10 @@ def test_every_package_is_built_and_measured(tools: Any) -> None:
 
 def test_every_package_has_a_layer(tools: Any) -> None:
     rules = tools["importlinter"]
-    [contract] = [rule for rule in rules["contracts"] if rule["type"] == "layers"]
+    # The layers of the packages. A contract with containers orders the modules within a package.
+    [contract] = [
+        rule for rule in rules["contracts"] if rule["type"] == "layers" and "containers" not in rule
+    ]
     layers = [name.strip() for layer in contract["layers"] for name in layer.split("|")]
 
     assert sorted(rules["root_packages"]) == PACKAGES

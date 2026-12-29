@@ -11,8 +11,11 @@ from typing import Any
 
 import pytest
 
-from entrypoints import lambda_wiring
 from entrypoints.bench import report as bench_report
+from entrypoints.lambdas import settings
+from entrypoints.lambdas.post_parts import wiring as post_parts_wiring
+from entrypoints.lambdas.record_events import wiring as record_events_wiring
+from entrypoints.lambdas.split_files import wiring as split_files_wiring
 from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack, arn, as_list, key, names_in, ref
 
 SRC = Path(__file__).parents[2] / "src"
@@ -396,9 +399,9 @@ def test_each_function_has_its_own_role_without_managed_policies(system: Synthes
 @pytest.mark.parametrize(
     ("function", "wiring"),
     [
-        ("split_files", lambda_wiring.split_file),
-        ("record_events", lambda_wiring.deliver_event),
-        ("post_parts", lambda_wiring.deliver_part),
+        ("split_files", split_files_wiring.split_file),
+        ("record_events", record_events_wiring.deliver_event),
+        ("post_parts", post_parts_wiring.deliver_part),
     ],
     ids=FUNCTIONS,
 )
@@ -413,20 +416,20 @@ def test_functions_get_the_environment_the_handlers_read(
     table, _ = system.only("AWS::DynamoDB::Table")
     # The URL of a queue is what a reference to it gives.
     resources = {
-        lambda_wiring.INBOX_BUCKET: ref(bucket),
-        lambda_wiring.TABLE_NAME: ref(table),
-        lambda_wiring.EVENTS_QUEUE_URL: ref(system.queue("record_events")),
-        lambda_wiring.EVENTS_DEAD_LETTERS_URL: ref(system.dead_letters("record_events")),
-        lambda_wiring.PARTS_QUEUE_URL: ref(system.queue("post_parts")),
-        lambda_wiring.PARTS_DEAD_LETTERS_URL: ref(system.dead_letters("post_parts")),
+        settings.INBOX_BUCKET: ref(bucket),
+        settings.TABLE_NAME: ref(table),
+        settings.EVENTS_QUEUE_URL: ref(system.queue("record_events")),
+        settings.EVENTS_DEAD_LETTERS_URL: ref(system.dead_letters("record_events")),
+        settings.PARTS_QUEUE_URL: ref(system.queue("post_parts")),
+        settings.PARTS_DEAD_LETTERS_URL: ref(system.dead_letters("post_parts")),
     }
     read = []
 
-    def setting(name: str) -> str:
+    def read_setting(name: str) -> str:
         read.append(name)
         return "set"
 
-    monkeypatch.setattr(lambda_wiring, "_setting", setting)
+    monkeypatch.setattr(settings, "read", read_setting)
     # Past the cache, which would keep this use case for the tests that follow.
     build: Callable[[], object] = wiring.__wrapped__
     build()
@@ -437,7 +440,7 @@ def test_functions_get_the_environment_the_handlers_read(
 
 def test_every_handler_name_is_a_real_function(system: SynthesizedStack) -> None:
     for name, (_, properties) in system.functions().items():
-        assert properties["Handler"] == f"entrypoints.lambdas.{name}"
+        assert properties["Handler"] == f"entrypoints.lambdas.{name}.handler.{name}"
         module, _, attribute = properties["Handler"].rpartition(".")
         assert inspect.isfunction(getattr(importlib.import_module(module), attribute))
 

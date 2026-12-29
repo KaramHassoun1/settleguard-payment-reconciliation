@@ -23,7 +23,9 @@ from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqlite.queue import SqliteQueue
 from application.parts import Part
 from application.ports import MessageSender, OutgoingMessage
-from entrypoints.lambdas import BatchResponse, SqsEvent, handle_events, handle_parts
+from entrypoints.lambdas.batch import BatchResponse, SqsEvent
+from entrypoints.lambdas.post_parts.handler import handle_parts
+from entrypoints.lambdas.record_events.handler import handle_events
 from tests.assembly import deliver_event, deliver_part
 from tests.simulated_aws import sqs_record
 
