@@ -12,13 +12,13 @@ WAITS = "waits"
 
 # The longest time between two looks at a window, so that one whose last fact arrives after hours is
 # still closed soon. MAX_WAITS and the text of the dead letter ("about 24 hours") follow from it.
-_MAX_DELAY_SECONDS = 900
-_FIRST_DELAY_SECONDS = 30
+_LONGEST_WAIT_SECONDS = 900
+_FIRST_WAIT_SECONDS = 30
 
 
 def wait_seconds(waits: int) -> int:
     """The delay for a close event that has already waited `waits` times."""
-    return min(_MAX_DELAY_SECONDS, _FIRST_DELAY_SECONDS * 2**waits)
+    return min(_LONGEST_WAIT_SECONDS, _FIRST_WAIT_SECONDS * 2**waits)
 
 
 class DeliverEvent:
@@ -33,7 +33,8 @@ class DeliverEvent:
         """Act on a message that holds an event and has already waited `waits` times.
 
         A close event that has to wait is sent to `events` again as a new message, so that waiting
-        does not use up the receives that a queue allows for errors.
+        does not use up the receives that a queue allows for errors. Whatever has to be sent is sent
+        before this returns, because the caller then acknowledges the message.
         """
         try:
             done = self._handle_event(body)

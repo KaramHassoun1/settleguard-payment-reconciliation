@@ -93,28 +93,21 @@ type = "forbidden"
 source_modules = ["synthetic"]
 forbidden_modules = ["application"]
 
-# The modules listed here are handed what they work on. They may reach adapters through their
-# wiring. The one exception is `created_names` in lambdas, which reads the message format of S3.
+# Entry points are handed what they work on. The exceptions are the wiring modules, which may import
+# any adapter, and lambdas. Its exception is there for `created_names`, which reads the message
+# format of S3, but covers that whole module.
 [[tool.importlinter.contracts]]
 name = "Only wiring chooses adapters"
 type = "forbidden"
-source_modules = [
-    "entrypoints.aws_check.__main__",
-    "entrypoints.aws_check.checks",
-    "entrypoints.aws_check.command",
-    "entrypoints.aws_check.measure",
-    "entrypoints.aws_check.report",
-    "entrypoints.bench.__main__",
-    "entrypoints.bench.checks",
-    "entrypoints.bench.command",
-    "entrypoints.bench.environment",
-    "entrypoints.bench.measure",
-    "entrypoints.bench.report",
-    "entrypoints.lambdas",
-]
+source_modules = ["entrypoints"]
 forbidden_modules = ["adapters"]
 allow_indirect_imports = true
-ignored_imports = ["entrypoints.lambdas -> adapters.s3.files"]
+ignored_imports = [
+    "entrypoints.lambda_wiring -> adapters.**",
+    "entrypoints.bench.wiring -> adapters.**",
+    "entrypoints.aws_check.stack -> adapters.**",
+    "entrypoints.lambdas -> adapters.s3.files",
+]
 
 [dependency-groups]
 dev = [

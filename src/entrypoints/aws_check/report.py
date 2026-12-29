@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from entrypoints.aws_check.stack import Leftovers
 from entrypoints.reports import verdict
+
+if TYPE_CHECKING:
+    from entrypoints.aws_check.stack import Leftovers
 
 
 @dataclass(frozen=True)

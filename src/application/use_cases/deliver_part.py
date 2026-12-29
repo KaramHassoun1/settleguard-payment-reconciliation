@@ -13,7 +13,11 @@ class DeliverPart:
         self._dead_letters = dead_letters
 
     def __call__(self, body: str) -> Outcome:
-        """Act on a message that holds a part of a window."""
+        """Act on a message that holds a part of a window.
+
+        Whatever has to be sent is sent before this returns, because the caller then acknowledges
+        the message.
+        """
         try:
             self._post_part(read_body(body, part_from_json))
         except PERMANENT_ERRORS as error:

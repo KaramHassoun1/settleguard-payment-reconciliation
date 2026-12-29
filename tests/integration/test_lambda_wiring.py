@@ -1,4 +1,4 @@
-"""The functions as Lambda calls them: ports built from the environment, once per process."""
+"""The functions as Lambda calls them: use cases built from the environment, once per process."""
 
 import importlib
 import sys

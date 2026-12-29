@@ -4,7 +4,8 @@ import re
 
 from application.ports import OutgoingMessage
 
-# Leaves room for the attributes, as the queues we use limit the size of both together.
+# Below 1 MiB, which the queues we use allow for the body and the attributes together, so that
+# there is room for the attributes.
 MAX_BODY_BYTES = 1_000_000
 MAX_ATTRIBUTE_CHARS = 1_000
 # The name of the attribute that says why a message is a dead letter.
@@ -12,7 +13,7 @@ REASON = "reason"
 
 _MAX_ESCAPED_BODY_CHARS = 100_000
 _CUT = "..."
-# Every character outside those that XML 1.0 allows, which are the ones that queues accept.
+# Every character outside those that XML 1.0 allows. Some queues accept no others.
 _REFUSED = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 

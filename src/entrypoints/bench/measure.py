@@ -31,7 +31,7 @@ from entrypoints.bench.checks import (
 )
 from entrypoints.bench.environment import environment
 from entrypoints.bench.report import BenchReport, StageResult
-from entrypoints.bench.wiring import Facts, Ledger, temporary_stores
+from entrypoints.bench.wiring import Stores, temporary_stores
 from synthetic.generator import MIN_ROWS, generate
 
 # Rows of the window that is closed again.
@@ -95,28 +95,29 @@ def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None = None)
     start = time.perf_counter()
     repeat_rows = min(REPEAT_ROWS, post_rows)
     posted = _Tally()
-    with temporary_stores(posted.add) as (facts, ledger):
+    with temporary_stores(posted.add) as stores:
+        facts, ledger = stores
         matching_ok, matching = _match_all(rows, seed)
 
         # Closed again first, while the table is small, so that counting the entries is quick.
         # A window uses at most 2 * rows references, so starting above the sample's shares none.
         repeat = _record_window(facts, seed, repeat_rows, "repeat", first_ref=1 + 2 * post_rows)
         with _stage("close the repeat window again"):
-            _close(facts, ledger, repeat.close, facts_per_part)
+            _close(stores, repeat.close, facts_per_part)
             before = len(ledger.entries())
             posted.value = 0
-            _close(facts, ledger, repeat.close, facts_per_part)
+            _close(stores, repeat.close, facts_per_part)
             if facts_per_part is not None:
                 # Parts recorded as posted are not sent again, so only a close in one go makes
                 # the ledger refuse every entry a second time.
-                _close(facts, ledger, repeat.close, None)
+                _close(stores, repeat.close, None)
             repeat_entries = len(ledger.entries())
             double_posts = count_double_posts(posted.value, before, repeat_entries)
 
         sample = _record_window(facts, seed, post_rows, "sample", first_ref=1)
         posted.value = 0
         with _stage("post", posted) as timer:
-            times = _close(facts, ledger, sample.close, facts_per_part)
+            times = _close(stores, sample.close, facts_per_part)
         post = StageResult(post_rows, posted.value, "entries", timer.seconds)
 
         with _stage("check the ledger"):
@@ -234,11 +235,12 @@ class _Times(NamedTuple):
     parts: list[float]
 
 
-def _close(facts: Facts, ledger: Ledger, event: WindowClosed, facts_per_part: int | None) -> _Times:
+def _close(stores: Stores, event: WindowClosed, facts_per_part: int | None) -> _Times:
     """Reconcile the window, and return what each step took, if it went in parts.
 
     A part that is already posted is not sent again, so a second close may post nothing.
     """
+    facts, ledger = stores
     outbox = _Outbox()
     close_seconds = 0.0
     if facts_per_part is None:
