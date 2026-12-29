@@ -29,7 +29,7 @@ ignores.
 Dependencies point inwards only. `adapters` and `synthetic` do not import each other. `domain` and
 `application` never import `boto3`, `botocore` or `sqlite3`, and do no I/O.
 
-Only tests and the wiring modules choose concrete adapters. The wiring modules are
+Only tests and the wiring modules build the adapters of `src/adapters`. The wiring modules are
 `entrypoints/lambda_wiring.py`, `entrypoints/bench/wiring.py` and `entrypoints/aws_check/stack.py`.
 A new one needs an entry in `ignored_imports` in `pyproject.toml`. The only other entry there is for
 `entrypoints.lambdas`, which imports `created_names`.
@@ -40,17 +40,19 @@ layers contract. `tests/unit/test_packages.py` fails until it is.
 
 ## New features
 
-These rules apply SOLID to this code. The reasons are in `docs/architecture.md`. A feature that
-changes the structure updates that page.
+These rules apply SOLID to this code. `docs/architecture.md` gives the reasons, and lists what else
+a new use case, adapter or command needs. A feature that changes the structure updates that page.
 
 - Write one class per use case, in a file of its own in `application/use_cases/`. The constructor
   takes its ports and other use cases, and calling the object runs it.
-- Keep ports small, one per role. A use case takes only the roles it calls.
-- Let an adapter inherit every port it implements.
-- Keep the limits of a service in its adapter. `application` holds only our own limits, each with
-  its reason.
-- Keep wiring in a module of its own, apart from handlers and commands.
-- Keep measuring, checking and printing apart in a command, in a module each.
+- Keep ports small, one per role, in `application/ports.py`. A use case takes only the roles it
+  calls.
+- Every adapter inherits each port it implements.
+- Put a limit of a service in its adapter. A new limit in `application` is one of our own, and
+  states its reason.
+- Build the adapters of `src/adapters` only in a wiring module, never in a handler or a command.
+- Keep measuring, checking and reporting apart in a command, in a module each. Progress lines may
+  stay with the measuring.
 - Keep a step without ports of its own a function, like `match()`.
 - Give every pattern and interface a purpose you can name. No microservices, no dependency injection
   framework, no interface or factory for everything.

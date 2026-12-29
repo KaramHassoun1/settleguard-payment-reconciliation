@@ -28,9 +28,9 @@ flowchart TD
 ```
 
 An arrow means that one side imports the other. Only the main imports are shown. No arrow leads from
-the application to an adapter: a use case knows its ports, and wiring decides what is behind them.
-Outside wiring, one module imports an adapter: `lambdas` uses `created_names` of
-`adapters/s3/files.py`, which reads the message format of S3.
+the application to an adapter: a use case knows its ports, and whoever builds it decides what is
+behind them. Outside wiring, one module in `src` imports from `src/adapters`: `lambdas` uses
+`created_names` of `adapters/s3/files.py`, which reads the message format of S3.
 
 The table of what each layer may import is in [CLAUDE.md](../CLAUDE.md#layers). `lint-imports`
 checks it for the packages in `src`.
@@ -118,23 +118,28 @@ use case can stand in for another, and the reason is that time limit.
 
 **The limits of a service live in its adapter.** SQS allows a delay of 900 seconds, and `SqsSender`
 shortens a longer one. `deliver_event.py` also holds 900 seconds, but as a rule of ours: the longest
-time between two looks at a window. That a window is given up after 100 waits, or about 24 hours,
-follows from it and must not depend on the adapter. The size and the characters that `messages.py`
-allows in a message are also our rule. Rejected: a method on `MessageSender` that says what its
-queue takes. Only `SplitFile` decides by it whether to send a line, and every sender would need the
-method.
+time between two looks at a window. A close event is set aside if facts are still missing after 100
+waits, which is a constant of its own, `MAX_WAITS`. 100 waits of up to 900 seconds come to about 24
+hours. The dead letter names that time, so it must not depend on the adapter.
+
+The size and the characters that `messages.py` allows in a message are also our rule. Rejected: a
+method on `MessageSender` that tells whether a queue takes a text. Every sender would have to
+implement that method, and only `SplitFile` needs the answer to choose between sending a line and
+setting it aside.
 
 **Wiring in modules of its own.** `entrypoints/lambda_wiring.py`, `entrypoints/bench/wiring.py` and
-`entrypoints/aws_check/stack.py` are the only modules in `src` that build adapters. A function on
-AWS builds its use case at the first call and keeps it for the life of the process. The benchmark
-builds its use cases itself, on the stores that its wiring gives it. `stack.py` also reads the
-outputs, the metrics and the leftovers of a stack, because that takes AWS clients too. Rejected: a
-framework for dependency injection. The wiring is a few dozen lines of constructor calls, and mypy
-checks them.
+`entrypoints/aws_check/stack.py` are the only modules in `src` that build the adapters of
+`src/adapters`. A function on AWS builds its use case at the first call and keeps it for the life of
+the process. The benchmark builds its use cases itself, in `measure.py`, on the stores that its
+wiring gives it. It also keeps a sender of its own there, which holds the messages in memory in
+place of a queue. `stack.py` also reads the outputs, the metrics and the leftovers of a stack,
+because that takes AWS clients too. Rejected: a framework for dependency injection. The wiring is a
+few dozen lines of constructor calls, and mypy checks them.
 
 **Measuring, checking and reporting apart.** Both commands have a module for each. The checks take a
-ledger and what is expected of it, so they can be called without a run. Rejected: all three in one
-module, which is what they were.
+ledger and what is expected of it, so they can be called without a run. The report is made when the
+run is over. Lines about its progress come from the measuring. Rejected: all three in one module,
+which is what they were.
 
 **One package, three functions.** `RecordEvents` and `PostParts` work on one table, and a part can
 only be posted once its window is frozen. All three functions share the rules for dead letters. Each
@@ -147,9 +152,9 @@ copied over the network before a part can be posted.
 The rules are in [CLAUDE.md](../CLAUDE.md#new-features). These places are easy to miss:
 
 - **A use case** that takes a store in several roles gets a builder in `tests/assembly.py`.
-- **A store or a local queue** gets an in-memory version in `tests/fakes.py`, and tests in
-  `tests/contract` that run against both.
+- **An adapter** for a store or a local queue gets an in-memory version in `tests/fakes.py`, and
+  tests in `tests/contract` that run against both. The adapters for SQS and S3 are tested against
+  `moto` instead, in `tests/integration`.
 - **A command** is a package in `entrypoints` with a `__main__.py`. Add it to
   `tests/integration/test_commands.py`, and to the import of the built wheel in
   `.github/workflows/ci.yml`.
-- **A wiring module** needs an entry in `ignored_imports` in `pyproject.toml`.
