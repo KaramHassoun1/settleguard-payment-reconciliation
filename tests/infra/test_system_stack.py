@@ -16,15 +16,97 @@ from entrypoints.lambdas import settings
 from entrypoints.lambdas.post_parts import wiring as post_parts_wiring
 from entrypoints.lambdas.record_events import wiring as record_events_wiring
 from entrypoints.lambdas.split_files import wiring as split_files_wiring
-from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack, arn, as_list, key, names_in, ref
+from tests.infra.synthesized import (
+    ALERT_EMAIL,
+    SUB_STACK,
+    SynthesizedStack,
+    arn,
+    as_list,
+    dependencies_in,
+    key,
+    names_in,
+    ref,
+)
 
 SRC = Path(__file__).parents[2] / "src"
 
 FUNCTIONS = ("split_files", "record_events", "post_parts")
+# The sub-stack of each function.
+SUB_STACKS = {
+    "split_files": "SplitFiles",
+    "record_events": "RecordEvents",
+    "post_parts": "PostParts",
+}
 
 # What a function uses to receive from its own queue and to send to another.
 RECEIVE = {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"}
 SEND = {"sqs:SendMessage"}
+
+
+def test_the_data_and_each_function_have_a_sub_stack(system: SynthesizedStack) -> None:
+    assert set(system.sub_stacks) == {"Storage", *SUB_STACKS.values()}
+    table, _ = system.only("AWS::DynamoDB::Table")
+    assert system.sub_stacks["Storage"] == {table}
+    types = {resource["Type"] for resource in system.parent["Resources"].values()}
+    assert types == {"AWS::SNS::Topic", "AWS::SNS::Subscription", SUB_STACK}
+
+
+def test_a_sub_stack_holds_its_function_and_everything_only_that_needs(
+    system: SynthesizedStack,
+) -> None:
+    for function, sub_stack in SUB_STACKS.items():
+        id, properties = system.functions()[function]
+        dead_letters = system.dead_letters(function)
+        [source] = [
+            name
+            for name, source in system.resources("AWS::Lambda::EventSourceMapping").items()
+            if source["FunctionName"] == ref(id)
+        ]
+        watched = {"Name": "QueueName", "Value": {"Fn::GetAtt": [dead_letters, "QueueName"]}}
+        [alarm] = [
+            name
+            for name, alarm in system.resources("AWS::CloudWatch::Alarm").items()
+            if alarm["Dimensions"] == [watched]
+        ]
+        assert system.sub_stacks[sub_stack] >= {
+            id,
+            system.queue(function),
+            dead_letters,
+            system.role(function),
+            properties["LoggingConfig"]["LogGroup"]["Ref"],
+            source,
+            alarm,
+        }
+
+    # Only split_files reads the files.
+    bucket, _ = system.only("AWS::S3::Bucket")
+    assert bucket in system.sub_stacks["SplitFiles"]
+
+
+def test_no_sub_stacks_wait_for_each_other(system: SynthesizedStack) -> None:
+    dependencies = dependencies_in(system.parent)
+    stacks = sub_stacks_in(system.parent)
+    # They do refer to each other, so there is something to look at.
+    assert any(dependencies[id] & set(stacks) for id in stacks)
+    # CloudFormation would refuse them, but only when the stack is deployed. Raises CycleError.
+    TopologicalSorter(dependencies).prepare()
+
+
+def test_sub_stacks_are_deleted_with_the_system(system: SynthesizedStack) -> None:
+    stacks = sub_stacks_in(system.parent)
+    assert stacks
+    for id, stack in stacks.items():
+        for policy in ("DeletionPolicy", "UpdateReplacePolicy"):
+            assert stack.get(policy, "Delete") == "Delete", f"{id} outlives the system"
+
+
+def sub_stacks_in(parent: Any) -> dict[str, Any]:
+    """The sub-stacks as resources of their parent, by logical ID."""
+    return {
+        id: resource
+        for id, resource in parent["Resources"].items()
+        if resource["Type"] == SUB_STACK
+    }
 
 
 def test_no_vpc_nat_gateway_or_provisioned_capacity(system: SynthesizedStack) -> None:
