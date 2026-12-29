@@ -219,6 +219,8 @@ def _outgoing(message: QueuedMessage) -> OutgoingMessage:
 
 
 def _refuse_if_invalid(message: OutgoingMessage) -> None:
+    # Stricter than the port on purpose: SqsSender shortens a longer delay without a word, so only
+    # this refusal shows that a wait of our own has grown beyond what SQS allows.
     if not 0 <= message.delay_seconds <= _MAX_DELAY_SECONDS:
         raise Refused(f"a delay of {message.delay_seconds} seconds")
     if len(message.attributes) > _MAX_ATTRIBUTES:

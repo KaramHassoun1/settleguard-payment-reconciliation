@@ -11,7 +11,8 @@ MAX_WAITS = 100
 WAITS = "waits"
 
 # The longest time between two looks at a window, so that one whose last fact arrives after hours is
-# still closed soon. MAX_WAITS and the text of the dead letter ("about 24 hours") follow from it.
+# still closed soon. A rule of ours: with MAX_WAITS it gives the "about 24 hours" in the dead
+# letter, so they change together.
 _LONGEST_WAIT_SECONDS = 900
 _FIRST_WAIT_SECONDS = 30
 
