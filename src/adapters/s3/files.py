@@ -8,14 +8,16 @@ from contextlib import closing
 from typing import TYPE_CHECKING
 from urllib.parse import unquote_plus
 
+from application.ports import FileStore
+
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
 _CHUNK_BYTES = 64 * 1024
 
 
-class S3Files:
-    """Implements the FileStore port. `put` is for the AWS check, as no function writes files."""
+class S3Files(FileStore):
+    """`put` is for the AWS check, as no function writes files."""
 
     def __init__(self, client: S3Client, bucket: str) -> None:
         self._client = client

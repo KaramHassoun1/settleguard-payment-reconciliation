@@ -5,16 +5,25 @@ from collections.abc import Iterable
 from dataclasses import replace
 from threading import Lock
 
+from adapters.sqlite.queue import SqliteQueue
 from application.parts import Part
 from application.ports import (
     AddResult,
+    ExceptionWriter,
     Fact,
-    Ledger,
+    FactReader,
+    FactRecorder,
+    JournalWriter,
+    LedgerReader,
     Message,
+    MessageQueue,
+    MessageSender,
     OutgoingMessage,
+    PartProgress,
     PostResult,
+    WindowState,
 )
-from application.windows import record_fact
+from application.use_cases.record_fact import RecordFact
 from domain.digest import ledger_digest
 from domain.errors import FactConflict, PostingConflict
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
@@ -23,7 +32,7 @@ from domain.matching import ReconException
 from synthetic.generator import Dataset
 
 
-class InMemoryLedger:
+class InMemoryLedger(JournalWriter, ExceptionWriter, LedgerReader):
     def __init__(self) -> None:
         self._lock = Lock()
         self._entries: dict[str, Entry] = {}
@@ -61,7 +70,7 @@ class InMemoryLedger:
             return list(self._exceptions.values())
 
 
-class InMemoryFactStore:
+class InMemoryFactStore(FactRecorder, WindowState, FactReader, PartProgress):
     def __init__(self) -> None:
         self._lock = Lock()
         self._facts: defaultdict[str, dict[str, Fact]] = defaultdict(dict)
@@ -117,7 +126,7 @@ class InMemoryFactStore:
             return {part for part in self._posted if part.window_id == window_id}
 
 
-class InMemoryQueue:
+class InMemoryQueue(MessageQueue):
     def __init__(self) -> None:
         self._messages: dict[str, Message] = {}
         self._ready: deque[str] = deque()
@@ -157,9 +166,11 @@ class InMemoryQueue:
         return list(self._dead)
 
 
-class RecordingSender:
-    """Implements the MessageSender port."""
+# The two queues, for tests that also send and count, which the MessageQueue port has no method for.
+Queue = InMemoryQueue | SqliteQueue
 
+
+class RecordingSender(MessageSender):
     def __init__(self) -> None:
         self.messages: list[OutgoingMessage] = []
 
@@ -216,11 +227,11 @@ class LosesFacts(InMemoryFactStore):
 def stored(facts: Iterable[Fact]) -> InMemoryFactStore:
     store = InMemoryFactStore()
     for fact in facts:
-        assert record_fact(store, fact)
+        assert RecordFact(store)(fact)
     return store
 
 
-def is_empty(ledger: Ledger) -> bool:
+def is_empty(ledger: LedgerReader) -> bool:
     return not (ledger.entries() or ledger.payment_statuses() or ledger.exceptions())
 
 
@@ -228,5 +239,5 @@ def facts_of(data: Dataset) -> list[Fact]:
     return [*data.captures, *data.rows]
 
 
-def digest_of(ledger: Ledger) -> str:
+def digest_of(ledger: LedgerReader) -> str:
     return ledger_digest(ledger.entries(), ledger.payment_statuses(), ledger.exceptions())

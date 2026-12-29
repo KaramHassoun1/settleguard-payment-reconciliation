@@ -5,7 +5,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from application.ports import Message
+from application.ports import Message, MessageQueue
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -26,8 +26,8 @@ CREATE TABLE IF NOT EXISTS dead_letters (
 _BACK = "(SELECT coalesce(max(position), 0) + 1 FROM messages)"
 
 
-class SqliteQueue:
-    """Implements the MessageQueue port, for one consumer process at a time.
+class SqliteQueue(MessageQueue):
+    """For one consumer process at a time.
 
     Opening the file makes every message that was not released available again, which would
     take messages away from a second consumer that was still running.
@@ -46,6 +46,7 @@ class SqliteQueue:
         self._connection.close()
 
     def send(self, bodies: Iterable[str]) -> None:
+        """Add the messages to the back, all or none."""
         with self._transaction():
             self._connection.executemany(
                 f"INSERT INTO messages (body, position) VALUES (?, {_BACK})",  # noqa: S608 - _BACK is a constant
@@ -82,6 +83,7 @@ class SqliteQueue:
             self.ack(id)
 
     def pending(self) -> int:
+        """How many messages are waiting or in flight."""
         count: int = self._connection.execute("SELECT count(*) FROM messages").fetchone()[0]
         return count
 

@@ -8,7 +8,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
-from functools import partial
 from threading import Barrier, Event
 from typing import Any, cast
 
@@ -19,11 +18,12 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.parts import split
-from application.ports import FactStore, Ledger, PostResult
-from application.windows import close_in_parts, close_window, post_part, record_fact
+from application.ports import PostResult
+from application.use_cases.record_fact import RecordFact
 from domain.errors import PostingConflict
 from domain.journal import Entry
 from synthetic.generator import Dataset, generate
+from tests.assembly import close_in_parts, close_window, post_part
 from tests.contention import ContendedClient
 from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, digest_of, facts_of
 
@@ -36,11 +36,10 @@ def stores_on(client: ContendedClient, table: str) -> tuple[DynamoFactStore, Dyn
 
 
 def digest_of_a_quiet_run(data: Dataset) -> str:
-    facts: FactStore = InMemoryFactStore()
-    ledger: Ledger = InMemoryLedger()
+    facts, ledger = InMemoryFactStore(), InMemoryLedger()
     for fact in facts_of(data):
-        assert record_fact(facts, fact)
-    assert close_window(facts, ledger, data.close, workers=1)
+        assert RecordFact(facts)(fact)
+    assert close_window(facts, ledger, workers=1)(data.close)
     return digest_of(ledger)
 
 
@@ -53,9 +52,9 @@ def test_twenty_writers_on_one_window_give_the_ledger_of_a_quiet_run(
     facts, ledger = stores_on(contended, table_name)
 
     with ThreadPoolExecutor(WRITERS) as pool:
-        assert all(pool.map(partial(record_fact, facts), facts_of(data)))
+        assert all(pool.map(RecordFact(facts), facts_of(data)))
     assert contended.conflicts > 0
-    assert close_window(facts, ledger, data.close)
+    assert close_window(facts, ledger)(data.close)
 
     assert digest_of(ledger) == digest_of_a_quiet_run(data)
 
@@ -68,7 +67,7 @@ def test_a_window_closes_while_its_facts_are_redelivered_without_a_pause(
     facts, ledger = stores_on(ContendedClient(client), table_name)
     stored = facts_of(data)
     with ThreadPoolExecutor(WRITERS) as pool:
-        assert all(pool.map(partial(record_fact, facts), stored))
+        assert all(pool.map(RecordFact(facts), stored))
     start, stop = Barrier(WRITERS), Event()
 
     def redeliver(seed: int) -> int:
@@ -77,12 +76,12 @@ def test_a_window_closes_while_its_facts_are_redelivered_without_a_pause(
         start.wait()
         new = 0
         while not stop.is_set():
-            new += record_fact(facts, rng.choice(stored))
+            new += RecordFact(facts)(rng.choice(stored))
         return new
 
     def close() -> bool:
         start.wait()
-        return close_window(facts, ledger, data.close)
+        return close_window(facts, ledger)(data.close)
 
     with ThreadPoolExecutor(WRITERS) as pool:
         redeliveries = [pool.submit(redeliver, seed) for seed in range(WRITERS - 1)]
@@ -103,15 +102,15 @@ def test_two_workers_that_post_the_same_part_at_once_give_the_ledger_of_a_quiet_
     contended = ContendedClient(client)
     facts, ledger = stores_on(contended, table_name)
     with ThreadPoolExecutor(WRITERS) as pool:
-        assert all(pool.map(partial(record_fact, facts), facts_of(data)))
-    assert close_in_parts(facts, RecordingSender(), data.close)
+        assert all(pool.map(RecordFact(facts), facts_of(data)))
+    assert close_in_parts(facts, RecordingSender())(data.close)
     [part] = split(data.close)
     contended.conflicts = 0
     start = Barrier(2)
 
     def post() -> None:
         start.wait()
-        post_part(facts, ledger, part)
+        post_part(facts, ledger)(part)
 
     with ThreadPoolExecutor(2) as pool:
         for posting in [pool.submit(post) for _ in range(2)]:

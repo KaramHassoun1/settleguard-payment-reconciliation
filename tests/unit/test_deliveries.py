@@ -1,27 +1,23 @@
 """What happens to one delivered message, on in-memory ports."""
 
 import json
+from collections.abc import Callable
 
 import pytest
 
 from application.codec import part_to_json, to_json
-from application.deliveries import (
-    MAX_WAITS,
-    REASON,
-    WAITS,
-    Outcome,
-    deliver_event,
-    deliver_part,
-    wait_seconds,
-)
-from application.messages import MAX_ATTRIBUTE_CHARS, can_carry
+from application.deliveries import PERMANENT_ERRORS, Outcome
+from application.messages import MAX_ATTRIBUTE_CHARS, REASON, can_carry
 from application.parts import Part
 from application.ports import OutgoingMessage, PostResult
-from application.windows import close_window
-from application.worker import PERMANENT_ERRORS
+from application.use_cases.deliver_event import MAX_WAITS, WAITS, DeliverEvent, wait_seconds
+from application.use_cases.deliver_part import DeliverPart
+from application.use_cases.handle_event import HandleEvent
+from application.use_cases.record_fact import RecordFact
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry
 from domain.refs import make_ref
+from tests.assembly import close_window, post_part
 from tests.fakes import (
     InMemoryFactStore,
     InMemoryLedger,
@@ -44,14 +40,16 @@ class Delivery:
         self.events = RecordingSender()
         self.dead_letters = RecordingSender()
 
-    def close(self, event: WindowClosed) -> bool:
-        return close_window(self.facts, self.ledger, event, workers=1)
+    def closing_with(self, close: Callable[[WindowClosed], bool]) -> DeliverEvent:
+        handle_event = HandleEvent(RecordFact(self.facts), close)
+        return DeliverEvent(handle_event, self.events, self.dead_letters)
 
     def event(self, body: str, waits: int = 0) -> Outcome:
-        return deliver_event(body, waits, self.facts, self.close, self.events, self.dead_letters)
+        close = close_window(self.facts, self.ledger, workers=1)
+        return self.closing_with(close)(body, waits)
 
     def part(self, body: str) -> Outcome:
-        return deliver_part(body, self.facts, self.ledger, self.dead_letters, workers=1)
+        return DeliverPart(post_part(self.facts, self.ledger, workers=1), self.dead_letters)(body)
 
     def reason(self) -> str:
         [message] = self.dead_letters.messages
@@ -130,7 +128,7 @@ def test_a_permanent_error_is_a_dead_letter_with_its_reason(error: type[Exceptio
     def close(event: WindowClosed) -> bool:
         raise error("it can never work")
 
-    outcome = deliver_event(body, 3, delivery.facts, close, delivery.events, delivery.dead_letters)
+    outcome = delivery.closing_with(close)(body, 3)
 
     assert outcome is Outcome.DEAD_LETTERED
     assert delivery.dead_letters.messages == [
@@ -148,9 +146,7 @@ def test_an_unexpected_error_passes_through_and_sends_nothing(error: type[Except
         raise error("bug")
 
     with pytest.raises(error, match="bug"):
-        deliver_event(
-            to_json(CLOSE), 0, delivery.facts, close, delivery.events, delivery.dead_letters
-        )
+        delivery.closing_with(close)(to_json(CLOSE), 0)
 
     assert delivery.events.messages == delivery.dead_letters.messages == []
 
@@ -210,7 +206,7 @@ def test_a_part_that_contradicts_the_ledger_is_a_dead_letter() -> None:
     delivery = closed_delivery()
     # The same payment, captured with another amount in an earlier window.
     other = stored([PaymentCaptured("c0", "w0", make_ref(1), 500, "USD", 10)])
-    assert close_window(other, delivery.ledger, WindowClosed("close0", "w0", 1, 0), workers=1)
+    assert close_window(other, delivery.ledger, workers=1)(WindowClosed("close0", "w0", 1, 0))
     body = part_to_json(Part("w1", 0, 1))
 
     assert delivery.part(body) is Outcome.DEAD_LETTERED

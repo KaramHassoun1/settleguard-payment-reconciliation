@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
-from application.ports import OutgoingMessage
+from application.ports import MessageSender, OutgoingMessage
 
 if TYPE_CHECKING:
     from mypy_boto3_sqs import SQSClient
@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 # The limits of one SendMessageBatch request.
 _MAX_ENTRIES = 10
 _MAX_BATCH_BYTES = 1_048_576
+# The longest delay SQS allows. It refuses a message that asks for more.
+_MAX_DELAY_SECONDS = 900
 
 _MAX_ATTEMPTS = 5
 _FIRST_DELAY_SECONDS = 0.1
@@ -27,8 +29,8 @@ class SendFailed(Exception):
     """SQS kept refusing some messages of a batch."""
 
 
-class SqsSender:
-    """Implements the MessageSender port. Several workers send batches at the same time."""
+class SqsSender(MessageSender):
+    """Several workers send batches at the same time."""
 
     def __init__(
         self,
@@ -89,7 +91,7 @@ def _batches(
                 # Unique within its batch, which is all SQS asks.
                 "Id": str(len(batch)),
                 "MessageBody": message.body,
-                "DelaySeconds": message.delay_seconds,
+                "DelaySeconds": min(message.delay_seconds, _MAX_DELAY_SECONDS),
                 "MessageAttributes": {
                     name: {"DataType": _TYPE, "StringValue": value}
                     for name, value in message.attributes.items()

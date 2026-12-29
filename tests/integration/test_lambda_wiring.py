@@ -1,4 +1,4 @@
-"""The functions as Lambda calls them: ports built from the environment, once per process."""
+"""The functions as Lambda calls them: use cases built from the environment, once per process."""
 
 import importlib
 import sys
@@ -12,13 +12,14 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
+import entrypoints
 from adapters import aws as clients
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import to_json
-from application.windows import close_window
 from domain.events import Event
 from synthetic.generator import generate
+from tests.assembly import close_window
 from tests.fakes import InMemoryLedger, digest_of, facts_of, stored
 from tests.simulated_aws import notification, sqs_record
 
@@ -63,7 +64,10 @@ class Deployment:
         for name in ("s3_client", "sqs_client", "dynamodb_client"):
             monkeypatch.setattr(clients, name, self._counted(name, getattr(clients, name)))
 
-        monkeypatch.delitem(sys.modules, LAMBDAS, raising=False)
+        # Both, as the wiring keeps what it has built. The package holds each module as well.
+        for name in ("lambdas", "lambda_wiring"):
+            monkeypatch.delitem(sys.modules, f"entrypoints.{name}", raising=False)
+            monkeypatch.delattr(entrypoints, name, raising=False)
         self.functions: ModuleType = importlib.import_module(LAMBDAS)
 
     def _counted(self, name: str, build: Callable[[], Any]) -> Callable[[], Any]:
@@ -127,7 +131,7 @@ def test_a_window_goes_through_the_three_functions(
     deployment.drain("parts", "post_parts")
 
     expected = InMemoryLedger()
-    assert close_window(stored(facts_of(data)), expected, data.close, workers=1)
+    assert close_window(stored(facts_of(data)), expected, workers=1)(data.close)
     assert digest_of(DynamoLedger(client, table_name)) == digest_of(expected)
     assert len(DynamoFactStore(client, table_name).posted_parts("w1")) == 1
     assert deployment.receive("events-dead-letters") == []

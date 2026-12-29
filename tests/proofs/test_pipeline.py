@@ -1,4 +1,4 @@
-"""Files that go through the three real handlers give the ledger that `close_window` gives.
+"""Files that go through the three real handlers give the ledger that `CloseWindow` gives.
 
 The queues between the handlers reorder, repeat and redeliver messages. The seed in a test's name
 decides every random choice. In memory that repeats a run exactly, while on DynamoDB the handlers
@@ -8,7 +8,7 @@ use several threads, whose timing no seed decides.
 import random
 from collections.abc import Collection, Sequence
 from threading import Lock
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import pytest
 
@@ -16,14 +16,20 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqs.sender import SendFailed
 from application.codec import to_json
-from application.deliveries import REASON
+from application.messages import REASON
 from application.parts import split
-from application.ports import FactStore, Ledger, OutgoingMessage, PostResult
-from application.windows import close_window
+from application.ports import (
+    ExceptionWriter,
+    JournalWriter,
+    LedgerReader,
+    OutgoingMessage,
+    PostResult,
+)
 from domain.events import Event, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
 from synthetic.generator import Dataset, generate
+from tests.assembly import AnyFactStore, AnyLedger, close_window
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of, facts_of, is_empty, stored
 from tests.simulated_aws import MAX_RECEIVES, Clock, Pipeline, Refused, StandardQueue
 
@@ -37,12 +43,12 @@ SECOND = generate(5, 30, window_id="w2", first_ref=1000)
 class Run(NamedTuple):
     """The stores of one run, and what makes the run repeatable."""
 
-    facts: FactStore
-    ledger: Ledger
+    facts: AnyFactStore
+    ledger: AnyLedger
     seed: int
     workers: int
 
-    def pipeline(self, ledger: Ledger | None = None, repeats: float = 0.1) -> Pipeline:
+    def pipeline(self, ledger: AnyLedger | None = None, repeats: float = 0.1) -> Pipeline:
         return Pipeline(
             self.facts,
             ledger or self.ledger,
@@ -96,7 +102,7 @@ def upload(pipeline: Pipeline, seed: int, *windows: Dataset, name: str = "day") 
 def digest_of_close_window(*windows: Dataset) -> str:
     ledger = InMemoryLedger()
     for window in windows:
-        assert close_window(stored(facts_of(window)), ledger, window.close, workers=1)
+        assert close_window(stored(facts_of(window)), ledger, workers=1)(window.close)
     return digest_of(ledger)
 
 
@@ -153,10 +159,10 @@ def test_uploading_a_posted_window_again_changes_nothing(run: Run) -> None:
     check(run, pipeline, DATA)
 
 
-class FailsNowAndThen:
+class FailsNowAndThen(JournalWriter, ExceptionWriter, LedgerReader):
     """A ledger that raises on the given posts, counted over the whole run."""
 
-    def __init__(self, ledger: Ledger, failing: Collection[int]) -> None:
+    def __init__(self, ledger: AnyLedger, failing: Collection[int]) -> None:
         self._ledger = ledger
         self._failing = failing
         self._lock = Lock()
@@ -187,7 +193,8 @@ class FailsNowAndThen:
 def test_a_ledger_that_fails_now_and_then_gives_the_same_ledger(run: Run) -> None:
     # Three failures leave every part under the 5 receives that a queue allows.
     ledger = FailsNowAndThen(run.ledger, failing={5, 40, 90})
-    pipeline = run.pipeline(ledger)
+    # Neither of the two ledgers itself, but it plays every role of the one it wraps.
+    pipeline = run.pipeline(cast(AnyLedger, ledger))
     upload(pipeline, run.seed, DATA)
 
     pipeline.run()

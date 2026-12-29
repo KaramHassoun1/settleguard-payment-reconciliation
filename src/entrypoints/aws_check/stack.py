@@ -15,7 +15,7 @@ from adapters import aws
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.s3.files import S3Files
-from application.ports import FactStore, Ledger
+from application.ports import LedgerReader, PartProgress
 
 if TYPE_CHECKING:
     from mypy_boto3_cloudformation import CloudFormationClient
@@ -60,8 +60,8 @@ class Deployment:
 
     # Writes a file, given its name and lines.
     put: Callable[[str, Iterable[str]], None]
-    facts: FactStore
-    ledger: Ledger
+    facts: PartProgress
+    ledger: LedgerReader
     # How many messages each dead-letter queue holds, without the empty ones.
     dead_letters: Callable[[], dict[str, int]]
     # The sum of each of METRICS between two times, by its ID there. 0 if there is no data, and

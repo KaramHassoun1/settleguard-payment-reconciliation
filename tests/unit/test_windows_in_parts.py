@@ -8,13 +8,14 @@ import pytest
 
 from application.codec import part_from_json, part_to_json
 from application.parts import Part, split
-from application.ports import Fact, FactStore, OutgoingMessage
-from application.windows import close_in_parts, close_window, post_part, record_fact
+from application.ports import Fact, OutgoingMessage
+from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, PostingConflict, WindowOverflow
 from domain.events import PaymentCaptured, WindowClosed
 from domain.journal import capture_entry
 from domain.refs import make_ref
 from synthetic.generator import Dataset, generate
+from tests.assembly import AnyFactStore, close_in_parts, close_window, post_part
 from tests.fakes import (
     AddsBeforeClosing,
     InMemoryFactStore,
@@ -35,10 +36,10 @@ PARTS = split(DATA.close, FACTS_PER_PART)
 LATE = PaymentCaptured("late", "w1", make_ref(9999), 500, "USD", 10)
 
 
-def close(facts: FactStore, event: WindowClosed = DATA.close) -> list[Part] | None:
+def close(facts: AnyFactStore, event: WindowClosed = DATA.close) -> list[Part] | None:
     """The parts that a close sends, or None if it has to wait."""
     sender = RecordingSender()
-    if not close_in_parts(facts, sender, event, FACTS_PER_PART):
+    if not close_in_parts(facts, sender, FACTS_PER_PART)(event):
         assert sender.messages == []
         return None
     parts = [part_from_json(message.body) for message in sender.messages]
@@ -55,7 +56,7 @@ def closed(data: Dataset = DATA) -> InMemoryFactStore:
 
 def digest_in_one_go(data: Dataset = DATA) -> str:
     ledger = InMemoryLedger()
-    assert close_window(stored(facts_of(data)), ledger, data.close, workers=1)
+    assert close_window(stored(facts_of(data)), ledger, workers=1)(data.close)
     return digest_of(ledger)
 
 
@@ -70,7 +71,7 @@ def test_posting_every_part_in_any_order_gives_the_ledger_of_close_window(seed: 
     assert len(parts) > 5
     assert is_empty(ledger)
     for part in rng.sample(parts, len(parts)):
-        post_part(facts, ledger, part)
+        post_part(facts, ledger)(part)
 
     assert digest_of(ledger) == digest_in_one_go(data)
     assert facts.posted_parts("w1") == set(parts)
@@ -85,15 +86,15 @@ def test_a_window_with_a_missing_fact_sends_nothing(missing: Fact) -> None:
     assert close(facts) is None
     assert facts.closed_window("w1") is None
 
-    record_fact(facts, missing)
+    RecordFact(facts)(missing)
     assert close(facts) == PARTS
     assert facts.closed_window("w1") == DATA.close
 
 
-def refuse_to_close(facts: FactStore, event: WindowClosed, error: type[Exception]) -> None:
+def refuse_to_close(facts: AnyFactStore, event: WindowClosed, error: type[Exception]) -> None:
     sender = RecordingSender()
     with pytest.raises(error):
-        close_in_parts(facts, sender, event, FACTS_PER_PART)
+        close_in_parts(facts, sender, FACTS_PER_PART)(event)
     assert sender.messages == []
 
 
@@ -106,7 +107,7 @@ def test_more_facts_than_expected_send_nothing() -> None:
 def test_an_extra_fact_accepted_just_before_the_close_sends_nothing() -> None:
     facts = AddsBeforeClosing(LATE)
     for fact in facts_of(DATA):
-        record_fact(facts, fact)
+        RecordFact(facts)(fact)
     for _ in range(2):
         refuse_to_close(facts, DATA.close, WindowOverflow)
     assert LATE in facts.load("w1")[0]
@@ -115,7 +116,7 @@ def test_an_extra_fact_accepted_just_before_the_close_sends_nothing() -> None:
 def test_facts_lost_after_closing_send_nothing() -> None:
     facts = LosesFacts()
     for fact in facts_of(DATA):
-        record_fact(facts, fact)
+        RecordFact(facts)(fact)
     refuse_to_close(facts, DATA.close, RuntimeError)
 
 
@@ -130,12 +131,12 @@ def test_a_repeated_close_sends_only_the_parts_not_posted_yet() -> None:
     assert close(facts) == PARTS
 
     for part in (PARTS[2], PARTS[0]):
-        post_part(facts, ledger, part)
+        post_part(facts, ledger)(part)
     remaining = [PARTS[1], *PARTS[3:]]
     assert close(facts) == remaining
 
     for part in remaining:
-        post_part(facts, ledger, part)
+        post_part(facts, ledger)(part)
     assert close(facts) == []
 
 
@@ -145,30 +146,30 @@ def test_a_repeated_close_sends_only_the_parts_not_posted_yet() -> None:
 def test_a_part_of_an_open_window_is_refused() -> None:
     facts, ledger = stored(facts_of(DATA)), InMemoryLedger()
     with pytest.raises(RuntimeError):
-        post_part(facts, ledger, PARTS[0])
+        post_part(facts, ledger)(PARTS[0])
     assert is_empty(ledger)
     assert facts.posted_parts("w1") == set()
 
 
 def test_a_posted_part_is_not_posted_again() -> None:
     facts, ledger = closed(), InterruptedLedger(stop_at=0)
-    post_part(facts, ledger, PARTS[0])
+    post_part(facts, ledger)(PARTS[0])
     writes = ledger.writes
     assert writes > 0
-    post_part(facts, ledger, PARTS[0])
+    post_part(facts, ledger)(PARTS[0])
     assert ledger.writes == writes
 
 
-def post_all(facts: FactStore, ledger: InterruptedLedger, parts: Iterable[Part]) -> int:
+def post_all(facts: AnyFactStore, ledger: InterruptedLedger, parts: Iterable[Part]) -> int:
     """Post every part on one thread, again after a stop. Returns how many stops there were."""
     stops = 0
     for part in parts:
         try:
-            post_part(facts, ledger, part, workers=1)
+            post_part(facts, ledger, workers=1)(part)
         except Interrupted:
             stops += 1
             assert part not in facts.posted_parts(part.window_id)
-            post_part(facts, ledger, part, workers=1)
+            post_part(facts, ledger, workers=1)(part)
         assert part in facts.posted_parts(part.window_id)
     return stops
 
@@ -193,10 +194,10 @@ def test_a_conflict_in_one_part_leaves_the_others_to_post() -> None:
 
     [stopped] = [part for part in PARTS if part.holds(taken.payment_ref)]
     with pytest.raises(PostingConflict):
-        post_part(facts, ledger, stopped)
+        post_part(facts, ledger)(stopped)
     others = [part for part in PARTS if part != stopped]
     for part in others:
-        post_part(facts, ledger, part)
+        post_part(facts, ledger)(part)
 
     assert facts.posted_parts("w1") == set(others)
     captured = {entry.payment_ref for entry in ledger.entries() if entry.kind == "capture"}

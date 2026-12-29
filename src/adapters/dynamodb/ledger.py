@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 from adapters.dynamodb.transactions import Item, transact
-from application.ports import PostResult
+from application.ports import ExceptionWriter, JournalWriter, LedgerReader, PostResult
 from domain.errors import PostingConflict
 from domain.journal import STATUS_CHANGES, Entry, Line
 from domain.matching import ReasonCode, ReconException
@@ -28,10 +28,8 @@ def _no_hook(point: str) -> None:
     pass
 
 
-class DynamoLedger:
-    """Implements the Ledger port.
-
-    `hook` is called with "before_post" before each post and with "after_post" after each new
+class DynamoLedger(JournalWriter, ExceptionWriter, LedgerReader):
+    """`hook` is called with "before_post" before each post and with "after_post" after each new
     write, so that tests can stop the process at either point.
     """
 

@@ -14,7 +14,12 @@ from urllib.parse import quote_plus
 
 from adapters.sqs.sender import SendFailed
 from application.parts import FACTS_PER_PART
-from application.ports import FactStore, Ledger, OutgoingMessage
+from application.ports import (
+    FileStore,
+    MessageSender,
+    OutgoingMessage,
+)
+from application.use_cases.split_file import SplitFile
 from entrypoints.lambdas import (
     BatchResponse,
     SqsEvent,
@@ -23,6 +28,7 @@ from entrypoints.lambdas import (
     handle_files,
     handle_parts,
 )
+from tests.assembly import AnyFactStore, AnyLedger, deliver_event, deliver_part
 
 MAX_RECEIVES = 5
 
@@ -97,8 +103,8 @@ class QueuedMessage:
     repeated: bool = False
 
 
-class StandardQueue:
-    """A standard SQS queue in memory. Implements the MessageSender port.
+class StandardQueue(MessageSender):
+    """A standard SQS queue in memory.
 
     Messages arrive in random order. A share of them, `repeats`, arrives again after it was
     handled. A message that was received MAX_RECEIVES times and is still there moves to the
@@ -213,6 +219,8 @@ def _outgoing(message: QueuedMessage) -> OutgoingMessage:
 
 
 def _refuse_if_invalid(message: OutgoingMessage) -> None:
+    # Stricter than the port on purpose: SqsSender shortens a longer delay without a word, so only
+    # this refusal shows that a wait of our own has grown beyond what SQS allows.
     if not 0 <= message.delay_seconds <= _MAX_DELAY_SECONDS:
         raise Refused(f"a delay of {message.delay_seconds} seconds")
     if len(message.attributes) > _MAX_ATTRIBUTES:
@@ -229,9 +237,7 @@ def _refuse_if_invalid(message: OutgoingMessage) -> None:
         raise Refused(f"{size} bytes")
 
 
-class InMemoryFiles:
-    """Implements the FileStore port."""
-
+class InMemoryFiles(FileStore):
     def __init__(self) -> None:
         self._files: dict[str, bytes] = {}
 
@@ -263,8 +269,8 @@ class Pipeline:
 
     def __init__(
         self,
-        facts: FactStore,
-        ledger: Ledger,
+        facts: AnyFactStore,
+        ledger: AnyLedger,
         seed: int,
         *,
         facts_per_part: int = FACTS_PER_PART,
@@ -284,32 +290,15 @@ class Pipeline:
         self.events = queue("events", self.events_dead_letters)
         self.parts = queue("parts", self.parts_dead_letters)
         self._inbox = InMemoryFiles()
+        split_file = SplitFile(self._inbox, self.events, self.events_dead_letters)
+        record = deliver_event(
+            facts, self.events, self.parts, self.events_dead_letters, facts_per_part
+        )
+        post = deliver_part(facts, ledger, self.parts_dead_letters, workers)
         self._functions = [
-            _Function(
-                self.files,
-                1,
-                lambda event: handle_files(
-                    event, self._inbox, self.events, self.events_dead_letters
-                ),
-            ),
-            _Function(
-                self.events,
-                10,
-                lambda event: handle_events(
-                    event,
-                    facts,
-                    self.events,
-                    self.parts,
-                    self.events_dead_letters,
-                    workers,
-                    facts_per_part,
-                ),
-            ),
-            _Function(
-                self.parts,
-                1,
-                lambda event: handle_parts(event, facts, ledger, self.parts_dead_letters, workers),
-            ),
+            _Function(self.files, 1, lambda event: handle_files(event, split_file)),
+            _Function(self.events, 10, lambda event: handle_events(event, record, workers)),
+            _Function(self.parts, 1, lambda event: handle_parts(event, post)),
         ]
         self.files.send([OutgoingMessage(S3_TEST_MESSAGE)])
 

@@ -15,7 +15,10 @@ from adapters.dynamodb.client import make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqlite.queue import SqliteQueue
-from application.worker import drain
+from application.use_cases.close_window import CloseWindow
+from application.use_cases.drain_queue import DrainQueue
+from application.use_cases.handle_event import HandleEvent
+from application.use_cases.record_fact import RecordFact
 
 
 def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:
@@ -31,10 +34,12 @@ def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:
             os.kill(os.getpid(), signal.SIGKILL)
 
     client = make_client()
+    facts, ledger = DynamoFactStore(client, table), DynamoLedger(client, table, crash)
+    # One thread, so that the nth call is the same write on every run.
+    close_window = CloseWindow(facts, facts, ledger, ledger, workers=1)
+    handle_event = HandleEvent(RecordFact(facts), close_window)
     with closing(SqliteQueue(queue_path)) as queue:
-        ledger = DynamoLedger(client, table, crash)
-        # One thread, so that the nth call is the same write on every run.
-        drain(queue, DynamoFactStore(client, table), ledger, workers=1, hook=crash)
+        DrainQueue(queue, handle_event, crash)()
 
 
 if __name__ == "__main__":

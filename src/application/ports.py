@@ -24,37 +24,12 @@ class AddResult(StrEnum):
     WINDOW_CLOSED = auto()
 
 
-class Ledger(Protocol):
-    def post(self, entry: Entry) -> PostResult:
-        """Write the entry and move its payment to the next status, both or neither.
-
-        An identical entry that is already there is left alone. Raises PostingConflict if the
-        entry ID holds other content, or if the payment is not in the status the entry requires.
-        """
-        ...
-
-    def entries(self) -> list[Entry]:
-        """Every entry, in no particular order."""
-        ...
-
-    def payment_statuses(self) -> dict[str, str]:
-        """Status by payment reference."""
-        ...
-
-    def put_exception(self, e: ReconException) -> None:
-        """Store an exception. Storing it again changes nothing."""
-        ...
-
-    def exceptions(self) -> list[ReconException]:
-        """Every exception, in no particular order."""
-        ...
-
-
-class FactStore(Protocol):
-    """Facts by window. What a late or an extra fact means is decided by the use cases.
+class FactRecorder(Protocol):
+    """Takes facts into their windows. What a late or an extra fact means is decided by the
+    use cases.
 
     An event ID is unique within its window, across captures and rows. A stored fact is never
-    removed, and closing a window freezes its facts.
+    removed.
     """
 
     def add(self, fact: Fact) -> AddResult:
@@ -65,16 +40,15 @@ class FactStore(Protocol):
         """
         ...
 
+
+class WindowState(Protocol):
+    """How full each window is, and whether it is closed.
+
+    Closing a window freezes its facts.
+    """
+
     def counts(self, window_id: str) -> tuple[int, int]:
         """How many captures and how many rows the window holds."""
-        ...
-
-    def load(self, window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
-        """Every capture and every row of the window, in no particular order."""
-        ...
-
-    def load_part(self, part: Part) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
-        """The captures and rows whose payment reference the part holds, in no particular order."""
         ...
 
     def closed_window(self, window_id: str) -> WindowClosed | None:
@@ -88,6 +62,18 @@ class FactStore(Protocol):
         """
         ...
 
+
+class FactReader(Protocol):
+    def load(self, window_id: str) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
+        """Every capture and every row of the window, in no particular order."""
+        ...
+
+    def load_part(self, part: Part) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
+        """The captures and rows whose payment reference the part holds, in no particular order."""
+        ...
+
+
+class PartProgress(Protocol):
     def mark_posted(self, part: Part) -> None:
         """Record that everything in the part is in the ledger. Again changes nothing."""
         ...
@@ -97,10 +83,41 @@ class FactStore(Protocol):
         ...
 
 
+class JournalWriter(Protocol):
+    def post(self, entry: Entry) -> PostResult:
+        """Write the entry and move its payment to the next status, both or neither.
+
+        An identical entry that is already there is left alone. Raises PostingConflict if the
+        entry ID holds other content, or if the payment is not in the status the entry requires.
+        """
+        ...
+
+
+class ExceptionWriter(Protocol):
+    def put_exception(self, e: ReconException) -> None:
+        """Store an exception. Storing it again changes nothing."""
+        ...
+
+
+class LedgerReader(Protocol):
+    def entries(self) -> list[Entry]:
+        """Every entry, in no particular order."""
+        ...
+
+    def payment_statuses(self) -> dict[str, str]:
+        """Status by payment reference."""
+        ...
+
+    def exceptions(self) -> list[ReconException]:
+        """Every exception, in no particular order."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class OutgoingMessage:
     body: str
-    # How long the queue holds the message back before it can be received.
+    # How long the queue holds the message back before it can be received. A queue that cannot hold
+    # a message that long holds it as long as it can.
     delay_seconds: int = 0
     attributes: Mapping[str, str] = field(default_factory=dict)
 
@@ -138,10 +155,6 @@ class MessageQueue(Protocol):
     consumer stopped, is delivered again.
     """
 
-    def send(self, bodies: Iterable[str]) -> None:
-        """Add the messages to the back, all or none."""
-        ...
-
     def receive(self) -> Message | None:
         """The front message that is not in flight, or None if there is none."""
         ...
@@ -156,8 +169,4 @@ class MessageQueue(Protocol):
 
     def dead_letter(self, id: str, error: str) -> None:
         """Set the message aside with the reason, never to be delivered again."""
-        ...
-
-    def pending(self) -> int:
-        """How many messages are waiting or in flight."""
         ...

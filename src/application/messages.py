@@ -1,10 +1,11 @@
-"""What text a queue can carry, and the dead letters built from it."""
+"""Our rule for the text that a message can carry, and the dead letters built from it."""
 
 import re
 
 from application.ports import OutgoingMessage
 
-# Below the 1 MiB of SQS, to leave room for attributes.
+# Below 1 MiB, which the queues we use allow for the body and the attributes together, so that
+# there is room for the attributes.
 MAX_BODY_BYTES = 1_000_000
 MAX_ATTRIBUTE_CHARS = 1_000
 # The name of the attribute that says why a message is a dead letter.
@@ -12,7 +13,7 @@ REASON = "reason"
 
 _MAX_ESCAPED_BODY_CHARS = 100_000
 _CUT = "..."
-# SQS refuses every character outside these ranges.
+# Every character outside those that XML 1.0 allows. Some queues accept no others.
 _REFUSED = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
@@ -41,7 +42,7 @@ def dead_letter(body: str, reason: str, **details: str) -> OutgoingMessage:
     return OutgoingMessage(
         body,
         attributes={
-            # SQS refuses an empty attribute.
+            # An empty attribute says nothing, and a queue can refuse it.
             name: escape(value, MAX_ATTRIBUTE_CHARS)
             for name, value in attributes.items()
             if value

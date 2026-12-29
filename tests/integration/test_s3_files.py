@@ -8,7 +8,7 @@ from mypy_boto3_s3 import S3Client
 
 from adapters.aws import s3_client
 from adapters.s3.files import S3Files, created_names
-from application.files import SplitReport, split_file
+from application.use_cases.split_file import SplitFile, SplitReport
 from tests.fakes import RecordingSender
 from tests.simulated_aws import S3_TEST_MESSAGE, notification
 
@@ -105,7 +105,7 @@ def test_a_file_from_windows_in_the_bucket_is_read_whole(client: S3Client) -> No
     client.put_object(Bucket=BUCKET, Key="inbox/f.jsonl", Body=b"\xef\xbb\xbf{a}\r\n{b}")
     events, dead_letters = RecordingSender(), RecordingSender()
 
-    report = split_file(S3Files(client, BUCKET), "inbox/f.jsonl", events, dead_letters)
+    report = SplitFile(S3Files(client, BUCKET), events, dead_letters)("inbox/f.jsonl")
 
     assert report == SplitReport(sent=2, refused=0)
     assert [message.body for message in events.messages] == ["{a}", "{b}"]

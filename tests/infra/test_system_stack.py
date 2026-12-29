@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from entrypoints import bench, lambdas
+from entrypoints import lambda_wiring
+from entrypoints.bench import report as bench_report
 from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack, arn, as_list, key, names_in, ref
 
 SRC = Path(__file__).parents[2] / "src"
@@ -137,8 +138,8 @@ def test_the_benchmark_compares_with_the_time_limits_of_the_functions(
     system: SynthesizedStack,
 ) -> None:
     limits = {name: function["Timeout"] for name, (_, function) in system.functions().items()}
-    assert limits["record_events"] == bench.RECORD_EVENTS_TIMEOUT_SECONDS
-    assert limits["post_parts"] == bench.POST_PARTS_TIMEOUT_SECONDS
+    assert limits["record_events"] == bench_report.RECORD_EVENTS_TIMEOUT_SECONDS
+    assert limits["post_parts"] == bench_report.POST_PARTS_TIMEOUT_SECONDS
 
 
 def test_every_event_source_has_these_settings_and_no_others(system: SynthesizedStack) -> None:
@@ -393,11 +394,11 @@ def test_each_function_has_its_own_role_without_managed_policies(system: Synthes
 
 
 @pytest.mark.parametrize(
-    ("function", "build_ports"),
+    ("function", "wiring"),
     [
-        ("split_files", lambdas._ports_for_files),
-        ("record_events", lambdas._ports_for_events),
-        ("post_parts", lambdas._ports_for_parts),
+        ("split_files", lambda_wiring.split_file),
+        ("record_events", lambda_wiring.deliver_event),
+        ("post_parts", lambda_wiring.deliver_part),
     ],
     ids=FUNCTIONS,
 )
@@ -406,18 +407,18 @@ def test_functions_get_the_environment_the_handlers_read(
     aws: None,
     monkeypatch: pytest.MonkeyPatch,
     function: str,
-    build_ports: Any,
+    wiring: Any,
 ) -> None:
     bucket, _ = system.only("AWS::S3::Bucket")
     table, _ = system.only("AWS::DynamoDB::Table")
     # The URL of a queue is what a reference to it gives.
     resources = {
-        lambdas.INBOX_BUCKET: ref(bucket),
-        lambdas.TABLE_NAME: ref(table),
-        lambdas.EVENTS_QUEUE_URL: ref(system.queue("record_events")),
-        lambdas.EVENTS_DEAD_LETTERS_URL: ref(system.dead_letters("record_events")),
-        lambdas.PARTS_QUEUE_URL: ref(system.queue("post_parts")),
-        lambdas.PARTS_DEAD_LETTERS_URL: ref(system.dead_letters("post_parts")),
+        lambda_wiring.INBOX_BUCKET: ref(bucket),
+        lambda_wiring.TABLE_NAME: ref(table),
+        lambda_wiring.EVENTS_QUEUE_URL: ref(system.queue("record_events")),
+        lambda_wiring.EVENTS_DEAD_LETTERS_URL: ref(system.dead_letters("record_events")),
+        lambda_wiring.PARTS_QUEUE_URL: ref(system.queue("post_parts")),
+        lambda_wiring.PARTS_DEAD_LETTERS_URL: ref(system.dead_letters("post_parts")),
     }
     read = []
 
@@ -425,9 +426,9 @@ def test_functions_get_the_environment_the_handlers_read(
         read.append(name)
         return "set"
 
-    monkeypatch.setattr(lambdas, "_setting", setting)
-    # Past the cache, which would keep these ports for the tests that follow.
-    build: Callable[[], object] = build_ports.__wrapped__
+    monkeypatch.setattr(lambda_wiring, "_setting", setting)
+    # Past the cache, which would keep this use case for the tests that follow.
+    build: Callable[[], object] = wiring.__wrapped__
     build()
 
     _, properties = system.functions()[function]

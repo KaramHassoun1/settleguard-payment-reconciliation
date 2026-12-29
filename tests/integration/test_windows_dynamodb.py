@@ -5,7 +5,6 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from functools import partial
 from threading import Barrier
 from typing import Any, cast
 
@@ -18,9 +17,9 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import part_from_json, to_json
 from application.parts import Part
-from application.ports import AddResult, Fact, FactStore, Ledger
-from application.windows import close_in_parts, close_window, post_part, record_fact
-from application.worker import DrainReport, drain
+from application.ports import AddResult, Fact
+from application.use_cases.drain_queue import DrainReport
+from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
 from domain.events import (
     MAX_AMOUNT_MINOR,
@@ -35,6 +34,14 @@ from domain.journal import capture_entry, settlement_entry
 from domain.matching import Match, ReasonCode, ReconException
 from domain.refs import make_ref
 from synthetic.generator import Dataset, generate
+from tests.assembly import (
+    AnyFactStore,
+    AnyLedger,
+    close_in_parts,
+    close_window,
+    drain_queue,
+    post_part,
+)
 from tests.fakes import (
     InMemoryFactStore,
     InMemoryLedger,
@@ -49,10 +56,10 @@ from tests.faults import FaultyClient, cancelled
 pytestmark = pytest.mark.db
 
 
-def reconcile(facts: FactStore, ledger: Ledger, data: Dataset) -> str:
+def reconcile(facts: AnyFactStore, ledger: AnyLedger, data: Dataset) -> str:
     for fact in facts_of(data):
-        assert record_fact(facts, fact)
-    assert close_window(facts, ledger, data.close)
+        assert RecordFact(facts)(fact)
+    assert close_window(facts, ledger)(data.close)
     return digest_of(ledger)
 
 
@@ -63,7 +70,7 @@ def test_dynamodb_and_memory_give_the_same_ledger(client: DynamoDBClient, table_
     assert set(ledger.exceptions()) == data.answer_key
     assert digest == reconcile(InMemoryFactStore(), InMemoryLedger(), data)
 
-    assert close_window(facts, ledger, data.close)
+    assert close_window(facts, ledger)(data.close)
     assert digest_of(ledger) == digest
 
 
@@ -85,7 +92,9 @@ def test_messages_at_every_limit_are_stored_posted_and_read_back(
     events: list[Event] = [capture, row, unknown, close]
     queue.send(map(to_json, events))
 
-    assert drain(queue, facts, ledger) == DrainReport(processed=4, dead_lettered=0, waiting=0)
+    assert drain_queue(queue, facts, ledger)() == DrainReport(
+        processed=4, dead_lettered=0, waiting=0
+    )
 
     captures, rows = facts.load(window)
     assert (captures, set(rows)) == ([capture], {row, unknown})
@@ -101,12 +110,12 @@ def test_a_payment_captured_in_two_windows_stops_the_second(
 ) -> None:
     facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
     first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
-    record_fact(facts, first)
-    record_fact(facts, replace(first, event_id="c2", window_id="w2"))
-    assert close_window(facts, ledger, WindowClosed("x1", "w1", 1, 0))
+    RecordFact(facts)(first)
+    RecordFact(facts)(replace(first, event_id="c2", window_id="w2"))
+    assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0))
     before = digest_of(ledger)
     with pytest.raises(PostingConflict):
-        close_window(facts, ledger, WindowClosed("x2", "w2", 1, 0))
+        close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0))
     assert digest_of(ledger) == before
 
 
@@ -123,17 +132,17 @@ def test_thousands_of_rows_that_share_a_reference_are_posted_in_parts(
     close = WindowClosed("close", "w1", 2, len(rows))
     facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
     with ThreadPoolExecutor(8) as pool:
-        assert all(pool.map(partial(record_fact, facts), everything))
+        assert all(pool.map(RecordFact(facts), everything))
 
     sender = RecordingSender()
-    assert close_in_parts(facts, sender, close, facts_per_part=1000)
+    assert close_in_parts(facts, sender, facts_per_part=1000)(close)
     parts = [part_from_json(message.body) for message in sender.messages]
     assert len(parts) == 6
     for part in parts:
-        post_part(facts, ledger, part)
+        post_part(facts, ledger)(part)
 
     in_memory = InMemoryLedger()
-    assert close_window(stored(everything), in_memory, close, workers=1)
+    assert close_window(stored(everything), in_memory, workers=1)(close)
     assert digest_of(ledger) == digest_of(in_memory)
     assert facts.posted_parts("w1") == set(parts)
 
@@ -397,14 +406,14 @@ def test_facts_racing_a_close_are_all_kept_or_refused(
         start.wait()
         time.sleep(delay)
         try:
-            return record_fact(facts, fact)
+            return RecordFact(facts)(fact)
         except LateFact:
             return False
 
     def keep_closing() -> bool:
         start.wait()
         try:
-            while not close_window(facts, ledger, close, workers=1):
+            while not close_window(facts, ledger, workers=1)(close):
                 pass
             return True
         except WindowOverflow:

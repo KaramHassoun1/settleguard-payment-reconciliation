@@ -18,9 +18,10 @@ from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqlite.queue import SqliteQueue
 from application.codec import part_from_json, to_json
 from application.parts import Part, split
-from application.windows import close_window, record_fact
+from application.use_cases.record_fact import RecordFact
 from domain.matching import match
 from synthetic.generator import generate
+from tests.assembly import close_window
 from tests.conftest import temporary_table
 from tests.fakes import digest_of, facts_of
 from tests.proofs.crash_lambda_worker import DEAD_LETTERS, EVENTS, FACTS_PER_PART, PARTS
@@ -53,7 +54,7 @@ def prepare(client: DynamoDBClient, table: str, queues: Path) -> None:
     """Record every fact, and put the close event on its queue."""
     facts = DynamoFactStore(client, table)
     for fact in facts_of(DATA):
-        assert record_fact(facts, fact)
+        assert RecordFact(facts)(fact)
     with closing(SqliteQueue(queues / EVENTS)) as events:
         events.send([to_json(DATA.close)])
 
@@ -66,8 +67,8 @@ def reference(client: DynamoDBClient, tmp_path_factory: pytest.TempPathFactory) 
     with temporary_table(client) as table:
         facts, ledger = DynamoFactStore(client, table), DynamoLedger(client, table)
         for fact in facts_of(DATA):
-            assert record_fact(facts, fact)
-        assert close_window(facts, ledger, DATA.close)
+            assert RecordFact(facts)(fact)
+        assert close_window(facts, ledger)(DATA.close)
         assert set(ledger.exceptions()) == DATA.answer_key
         digest, entry_count = digest_of(ledger), len(ledger.entries())
 

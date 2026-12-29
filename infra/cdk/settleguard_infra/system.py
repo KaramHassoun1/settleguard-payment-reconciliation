@@ -21,7 +21,7 @@ from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
-from entrypoints import lambdas
+from entrypoints import lambda_wiring, lambdas
 
 _SRC = Path(__file__).resolve().parents[3] / "src"
 
@@ -93,10 +93,10 @@ class SystemStack(cdk.Stack):
         self._function(
             _SPLIT_FILES,
             files.main,
-            settings={lambdas.INBOX_BUCKET: inbox.bucket_name},
+            settings={lambda_wiring.INBOX_BUCKET: inbox.bucket_name},
             sends_to={
-                lambdas.EVENTS_QUEUE_URL: events.main,
-                lambdas.EVENTS_DEAD_LETTERS_URL: events.dead_letters,
+                lambda_wiring.EVENTS_QUEUE_URL: events.main,
+                lambda_wiring.EVENTS_DEAD_LETTERS_URL: events.dead_letters,
             },
             # Not `grant_read`, which also allows to list the bucket and adds wildcards.
             permissions=[_allow(["s3:GetObject"], inbox.arn_for_objects("inbox/*"))],
@@ -104,11 +104,11 @@ class SystemStack(cdk.Stack):
         self._function(
             _RECORD_EVENTS,
             events.main,
-            settings={lambdas.TABLE_NAME: table.table_name},
+            settings={lambda_wiring.TABLE_NAME: table.table_name},
             sends_to={
-                lambdas.EVENTS_QUEUE_URL: events.main,
-                lambdas.PARTS_QUEUE_URL: parts.main,
-                lambdas.EVENTS_DEAD_LETTERS_URL: events.dead_letters,
+                lambda_wiring.EVENTS_QUEUE_URL: events.main,
+                lambda_wiring.PARTS_QUEUE_URL: parts.main,
+                lambda_wiring.EVENTS_DEAD_LETTERS_URL: events.dead_letters,
             },
             permissions=[
                 _allow(
@@ -125,8 +125,8 @@ class SystemStack(cdk.Stack):
         self._function(
             _POST_PARTS,
             parts.main,
-            settings={lambdas.TABLE_NAME: table.table_name},
-            sends_to={lambdas.PARTS_DEAD_LETTERS_URL: parts.dead_letters},
+            settings={lambda_wiring.TABLE_NAME: table.table_name},
+            sends_to={lambda_wiring.PARTS_DEAD_LETTERS_URL: parts.dead_letters},
             permissions=[
                 _allow(
                     [

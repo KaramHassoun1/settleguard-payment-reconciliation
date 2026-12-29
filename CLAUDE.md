@@ -19,20 +19,43 @@ ignores.
 | Path | Holds | May depend on |
 |---|---|---|
 | `src/domain` | Events, matcher, journal rules, errors | Standard library |
-| `src/application` | Use cases, ports, event codec | `domain` |
+| `src/application` | Use cases in `use_cases/`, ports, shared steps, event codec | `domain` |
 | `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
 | `src/synthetic` | Data generator | `domain` |
-| `src/entrypoints` | Commands and Lambda handlers | all of the above |
-| `infra/cdk` | The AWS stacks. Deployment only | `entrypoints.lambdas`, for the handler names |
+| `src/entrypoints` | Commands, Lambda handlers and wiring | all of the above |
+| `infra/cdk` | The AWS stacks. Deployment only | `entrypoints.lambdas`, for the handler names, and `entrypoints.lambda_wiring`, for the names of the environment variables |
 | `infra/local` | DynamoDB Local | |
 
 Dependencies point inwards only. `adapters` and `synthetic` do not import each other. `domain` and
-`application` never import `boto3`, `botocore` or `sqlite3`, and do no I/O. Only `entrypoints` and
-tests choose concrete adapters.
+`application` never import `boto3`, `botocore` or `sqlite3`, and do no I/O.
 
-`lint-imports` enforces the import rules (not the I/O rule). A new package in `src` must be added to
-`pyproject.toml` in four places: the build, the coverage source, the root packages and the layers
-contract. `tests/unit/test_packages.py` fails until it is.
+Only tests and the wiring modules build the adapters of `src/adapters`. The wiring modules are
+`entrypoints/lambda_wiring.py`, `entrypoints/bench/wiring.py` and `entrypoints/aws_check/stack.py`.
+A new one needs an entry in `ignored_imports` in `pyproject.toml`. The only other entry there is for
+`entrypoints.lambdas`, which imports `created_names`.
+
+`lint-imports` enforces the import rules in `src` (not the I/O rule). A new package in `src` must be
+added to `pyproject.toml` in four places: the build, the coverage source, the root packages and the
+layers contract. `tests/unit/test_packages.py` fails until it is.
+
+## New features
+
+These rules apply SOLID to this code. `docs/architecture.md` gives the reasons, and lists what else
+a new use case, adapter or command needs. A feature that changes the structure updates that page.
+
+- Write one class per use case, in a file of its own in `application/use_cases/`. The constructor
+  takes its ports and other use cases, and calling the object runs it.
+- Keep ports small, one per role, in `application/ports.py`. A use case takes only the roles it
+  calls.
+- Every adapter inherits each port it implements.
+- Put a limit of a service in its adapter. A new limit in `application` is one of our own, and
+  states its reason.
+- Build the adapters of `src/adapters` only in a wiring module, never in a handler or a command.
+- Keep measuring, checking and reporting apart in a command, in a module each. Progress lines may
+  stay with the measuring.
+- Keep a step without ports of its own a function, like `match()`.
+- Give every pattern and interface a purpose you can name. No microservices, no dependency injection
+  framework, no interface or factory for everything.
 
 ## Checks
 
