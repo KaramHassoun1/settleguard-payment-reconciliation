@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
-from application.ports import OutgoingMessage
+from application.ports import MessageSender, OutgoingMessage
 
 if TYPE_CHECKING:
     from mypy_boto3_sqs import SQSClient
@@ -27,8 +27,8 @@ class SendFailed(Exception):
     """SQS kept refusing some messages of a batch."""
 
 
-class SqsSender:
-    """Implements the MessageSender port. Several workers send batches at the same time."""
+class SqsSender(MessageSender):
+    """Several workers send batches at the same time."""
 
     def __init__(
         self,

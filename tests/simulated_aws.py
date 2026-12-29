@@ -14,7 +14,13 @@ from urllib.parse import quote_plus
 
 from adapters.sqs.sender import SendFailed
 from application.parts import FACTS_PER_PART
-from application.ports import FactStore, Ledger, OutgoingMessage
+from application.ports import (
+    FactStore,
+    FileStore,
+    Ledger,
+    MessageSender,
+    OutgoingMessage,
+)
 from entrypoints.lambdas import (
     BatchResponse,
     SqsEvent,
@@ -97,8 +103,8 @@ class QueuedMessage:
     repeated: bool = False
 
 
-class StandardQueue:
-    """A standard SQS queue in memory. Implements the MessageSender port.
+class StandardQueue(MessageSender):
+    """A standard SQS queue in memory.
 
     Messages arrive in random order. A share of them, `repeats`, arrives again after it was
     handled. A message that was received MAX_RECEIVES times and is still there moves to the
@@ -229,9 +235,7 @@ def _refuse_if_invalid(message: OutgoingMessage) -> None:
         raise Refused(f"{size} bytes")
 
 
-class InMemoryFiles:
-    """Implements the FileStore port."""
-
+class InMemoryFiles(FileStore):
     def __init__(self) -> None:
         self._files: dict[str, bytes] = {}
 

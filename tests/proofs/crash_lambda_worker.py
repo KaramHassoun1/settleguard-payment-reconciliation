@@ -22,7 +22,7 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqlite.queue import SqliteQueue
 from application.parts import Part
-from application.ports import OutgoingMessage
+from application.ports import MessageSender, OutgoingMessage
 from entrypoints.lambdas import BatchResponse, SqsEvent, handle_events, handle_parts
 from tests.simulated_aws import sqs_record
 
@@ -33,8 +33,8 @@ DEAD_LETTERS = "dead-letters.db"
 FACTS_PER_PART = 20
 
 
-class QueueSender:
-    """Implements the MessageSender port on a SqliteQueue file, one send per message.
+class QueueSender(MessageSender):
+    """Sends to a SqliteQueue file, one send per message.
 
     The file is opened for each send, because the handlers send from a thread of their own and a
     SQLite connection stays with its thread. Opening releases what is in flight, so the file must

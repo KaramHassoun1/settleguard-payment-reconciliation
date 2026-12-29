@@ -15,13 +15,13 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqlite.queue import SqliteQueue
 from application.codec import to_json
-from application.ports import FactStore, Ledger, MessageQueue
+from application.ports import FactStore, Ledger
 from application.worker import DrainReport, drain
 from domain.events import Event
 from domain.matching import ReconException
 from synthetic.generator import Dataset, generate
 from tests.conftest import temporary_table
-from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of, facts_of
+from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, Queue, digest_of, facts_of
 from tests.strategies import deliveries
 
 DATA = generate(3, 60)
@@ -55,7 +55,7 @@ def new_books(request: pytest.FixtureRequest) -> Iterator[Callable[[], Books]]:
         yield lambda: dynamo_books(client, tables.enter_context(temporary_table(client)))
 
 
-def deliver(books: Books, queue: MessageQueue, events: Sequence[Event]) -> str:
+def deliver(books: Books, queue: Queue, events: Sequence[Event]) -> str:
     """Send the events through the worker and return the digest of the ledger."""
     queue.send(map(to_json, events))
     report = drain(queue, books.facts, books.ledger)

@@ -18,7 +18,15 @@ from adapters.sqs.sender import SendFailed
 from application.codec import to_json
 from application.deliveries import REASON
 from application.parts import split
-from application.ports import FactStore, Ledger, OutgoingMessage, PostResult
+from application.ports import (
+    ExceptionWriter,
+    FactStore,
+    JournalWriter,
+    Ledger,
+    LedgerReader,
+    OutgoingMessage,
+    PostResult,
+)
 from application.windows import close_window
 from domain.events import Event, WindowClosed
 from domain.journal import Entry
@@ -153,7 +161,7 @@ def test_uploading_a_posted_window_again_changes_nothing(run: Run) -> None:
     check(run, pipeline, DATA)
 
 
-class FailsNowAndThen:
+class FailsNowAndThen(JournalWriter, ExceptionWriter, LedgerReader):
     """A ledger that raises on the given posts, counted over the whole run."""
 
     def __init__(self, ledger: Ledger, failing: Collection[int]) -> None:

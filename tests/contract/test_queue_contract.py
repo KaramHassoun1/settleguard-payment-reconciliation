@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 
 from adapters.sqlite.queue import SqliteQueue
-from application.ports import Message, MessageQueue
-from tests.fakes import InMemoryQueue
+from application.ports import Message
+from tests.fakes import InMemoryQueue, Queue
 
 
 @pytest.fixture(params=["memory", "sqlite"])
-def queue(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[MessageQueue]:
+def queue(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Queue]:
     if request.param == "memory":
         yield InMemoryQueue()
         return
@@ -20,13 +20,13 @@ def queue(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[MessageQue
         yield queue
 
 
-def take(queue: MessageQueue) -> Message:
+def take(queue: Queue) -> Message:
     message = queue.receive()
     assert message is not None
     return message
 
 
-def test_messages_arrive_in_the_order_they_were_sent(queue: MessageQueue) -> None:
+def test_messages_arrive_in_the_order_they_were_sent(queue: Queue) -> None:
     queue.send(["a", "b"])
     queue.send(iter(["c"]))
 
@@ -38,7 +38,7 @@ def test_messages_arrive_in_the_order_they_were_sent(queue: MessageQueue) -> Non
     assert queue.receive() is None
 
 
-def test_a_received_message_is_pending_until_acknowledged(queue: MessageQueue) -> None:
+def test_a_received_message_is_pending_until_acknowledged(queue: Queue) -> None:
     queue.send(["a"])
     message = take(queue)
 
@@ -48,7 +48,7 @@ def test_a_received_message_is_pending_until_acknowledged(queue: MessageQueue) -
     assert queue.pending() == 0
 
 
-def test_requeue_moves_a_message_to_the_back(queue: MessageQueue) -> None:
+def test_requeue_moves_a_message_to_the_back(queue: Queue) -> None:
     queue.send(["a", "b"])
     queue.requeue(take(queue).id)
 
@@ -57,7 +57,7 @@ def test_requeue_moves_a_message_to_the_back(queue: MessageQueue) -> None:
     assert (again.body, again.receives) == ("a", 2)
 
 
-def test_a_dead_lettered_message_is_not_delivered_again(queue: MessageQueue) -> None:
+def test_a_dead_lettered_message_is_not_delivered_again(queue: Queue) -> None:
     queue.send(["a", "b"])
 
     queue.dead_letter(take(queue).id, "broken")

@@ -16,7 +16,14 @@ from typing import TYPE_CHECKING, Any
 
 from adapters.dynamodb.transactions import Item, transact
 from application.parts import Part, bucket_of
-from application.ports import AddResult, Fact
+from application.ports import (
+    AddResult,
+    Fact,
+    FactReader,
+    FactRecorder,
+    PartProgress,
+    WindowState,
+)
 from domain.errors import FactConflict
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 
@@ -31,9 +38,7 @@ SHARDS = 16
 GATES = 99
 
 
-class DynamoFactStore:
-    """Implements the FactStore port."""
-
+class DynamoFactStore(FactRecorder, WindowState, FactReader, PartProgress):
     def __init__(
         self,
         client: DynamoDBClient,

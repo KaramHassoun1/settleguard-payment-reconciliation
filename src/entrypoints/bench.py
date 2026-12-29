@@ -36,7 +36,7 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import part_from_json
 from application.parts import require_facts_per_part
-from application.ports import FactStore, OutgoingMessage
+from application.ports import FactStore, MessageSender, OutgoingMessage
 from application.windows import close_in_parts, close_window, post_part, record_fact
 from domain.events import WindowClosed
 from domain.matching import ReconException, match
@@ -314,7 +314,7 @@ def _count_posted(posted: _Tally, point: str) -> None:
         posted.add()
 
 
-class _Outbox:
+class _Outbox(MessageSender):
     """Keeps the messages that are sent, in place of a queue."""
 
     def __init__(self) -> None:

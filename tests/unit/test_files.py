@@ -4,12 +4,12 @@ import pytest
 
 from application.files import SplitReport, split_file
 from application.messages import can_carry
-from application.ports import OutgoingMessage
+from application.ports import FileStore, MessageSender, OutgoingMessage
 from tests.fakes import RecordingSender
 
 
-class Files:
-    """Implements the FileStore port for one file, counting the lines that were read."""
+class Files(FileStore):
+    """Holds one file, counting the lines that were read."""
 
     def __init__(self, content: bytes) -> None:
         self.read = 0
@@ -84,7 +84,7 @@ def test_a_file_of_2_500_lines_is_sent_in_groups() -> None:
     ahead: list[int] = []
     bodies: list[str] = []
 
-    class Watching:
+    class Watching(MessageSender):
         def send(self, messages: Iterable[OutgoingMessage]) -> None:
             ahead.append(files.read - len(bodies))
             bodies.extend(message.body for message in messages)
@@ -99,7 +99,7 @@ def test_a_file_of_2_500_lines_is_sent_in_groups() -> None:
 def test_a_failed_send_stops_the_file() -> None:
     files = Files(b"{a}\n" * 2500)
 
-    class Failing:
+    class Failing(MessageSender):
         def send(self, messages: Iterable[OutgoingMessage]) -> None:
             raise ConnectionError("queue unreachable")
 
