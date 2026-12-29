@@ -20,7 +20,10 @@ from application.use_cases.close_window import CloseWindow
 from application.use_cases.post_part import PostPart
 from domain.events import WindowClosed
 from domain.journal import Entry
-from entrypoints import bench
+from entrypoints.bench import command as command_line
+from entrypoints.bench import measure, wiring
+from entrypoints.bench.environment import Environment
+from entrypoints.bench.report import BenchReport, StageResult
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
@@ -28,7 +31,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.db
 def test_run_reports_every_stage_and_check() -> None:
-    report = bench.run(rows=400, post_rows=100, seed=1)
+    report = measure.run(rows=400, post_rows=100, seed=1)
 
     assert (report.rows, report.post_rows, report.seed) == (400, 100, 1)
     assert report.answer_key_ok is True
@@ -66,10 +69,10 @@ def test_posting_in_parts_passes_every_check(monkeypatch: pytest.MonkeyPatch) ->
             closes.append(("in parts", event.window_id))
             return super().__call__(event)
 
-    monkeypatch.setattr(bench, "CloseWindow", InOneGo)
-    monkeypatch.setattr(bench, "CloseInParts", InParts)
+    monkeypatch.setattr(measure, "CloseWindow", InOneGo)
+    monkeypatch.setattr(measure, "CloseInParts", InParts)
 
-    report = bench.run(rows=400, post_rows=100, seed=1, facts_per_part=50)
+    report = measure.run(rows=400, post_rows=100, seed=1, facts_per_part=50)
 
     assert closes == [
         ("in parts", "repeat"),
@@ -106,11 +109,11 @@ def test_the_close_and_the_slowest_part_of_the_sample_are_reported(
             super().__call__(part)
 
     clock = SimpleNamespace(perf_counter=lambda: time.perf_counter() + jumped)
-    monkeypatch.setattr(bench, "time", clock)
-    monkeypatch.setattr(bench, "CloseInParts", SlowClose)
-    monkeypatch.setattr(bench, "PostPart", SlowPost)
+    monkeypatch.setattr(measure, "time", clock)
+    monkeypatch.setattr(measure, "CloseInParts", SlowClose)
+    monkeypatch.setattr(measure, "PostPart", SlowPost)
 
-    report = bench.run(rows=100, post_rows=40, seed=1, facts_per_part=20)
+    report = measure.run(rows=100, post_rows=40, seed=1, facts_per_part=20)
 
     assert report.parts == len(for_parts)
     assert 50 <= report.close_in_parts_seconds < 60
@@ -122,10 +125,10 @@ def test_parts_that_are_too_small_are_refused(
     facts_per_part: int, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(ValueError, match="facts_per_part"):
-        bench.run(rows=100, post_rows=40, seed=1, facts_per_part=facts_per_part)
+        measure.run(rows=100, post_rows=40, seed=1, facts_per_part=facts_per_part)
 
     with pytest.raises(SystemExit) as stopped:
-        bench.main(["--facts-per-part", str(facts_per_part)])
+        command_line.main(["--facts-per-part", str(facts_per_part)])
 
     assert stopped.value.code == 2
     assert "facts_per_part must be at least 1" in capsys.readouterr().err
@@ -133,7 +136,7 @@ def test_parts_that_are_too_small_are_refused(
 
 def test_posting_more_rows_than_are_matched_is_refused() -> None:
     with pytest.raises(ValueError, match="post_rows"):
-        bench.run(rows=100, post_rows=101, seed=1)
+        measure.run(rows=100, post_rows=101, seed=1)
 
 
 @pytest.mark.db
@@ -151,11 +154,11 @@ def test_the_table_is_deleted_when_a_run_is_stopped(
         def __call__(self, event: WindowClosed) -> bool:
             raise failure
 
-    monkeypatch.setattr(bench, "create_table", remember)
-    monkeypatch.setattr(bench, "CloseWindow", Stops)
+    monkeypatch.setattr(wiring, "create_table", remember)
+    monkeypatch.setattr(measure, "CloseWindow", Stops)
 
     with pytest.raises(failure):
-        bench.run(rows=100, post_rows=40, seed=1)
+        measure.run(rows=100, post_rows=40, seed=1)
 
     assert len(tables) == 1
     with pytest.raises(client.exceptions.ResourceNotFoundException):
@@ -206,9 +209,9 @@ class PostsWithoutConditions(DynamoLedger):
 def test_a_settlement_that_is_never_written_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(bench, "DynamoLedger", SkipsASettlement)
+    monkeypatch.setattr(wiring, "DynamoLedger", SkipsASettlement)
 
-    report = bench.run(rows=100, post_rows=40, seed=1)
+    report = measure.run(rows=100, post_rows=40, seed=1)
 
     assert report.posted_entries == report.expected_entries - 1
     assert report.all_entries_posted is False
@@ -221,9 +224,9 @@ def test_a_settlement_that_is_never_written_fails_the_run(
 def test_an_entry_posted_twice_is_counted_and_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(bench, "DynamoLedger", PostsAgain)
+    monkeypatch.setattr(wiring, "DynamoLedger", PostsAgain)
 
-    report = bench.run(rows=100, post_rows=40, seed=1)
+    report = measure.run(rows=100, post_rows=40, seed=1)
 
     # Every entry of the repeat window, which is as large as the sample here.
     assert report.double_posts > 40
@@ -236,9 +239,9 @@ def test_an_entry_posted_twice_is_counted_and_fails_the_run(
 def test_posting_without_conditions_fails_the_run(
     facts_per_part: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(bench, "DynamoLedger", PostsWithoutConditions)
+    monkeypatch.setattr(wiring, "DynamoLedger", PostsWithoutConditions)
 
-    report = bench.run(rows=100, post_rows=40, seed=1, facts_per_part=facts_per_part)
+    report = measure.run(rows=100, post_rows=40, seed=1, facts_per_part=facts_per_part)
 
     # Every entry of the repeat window is written again, over the first copy.
     assert report.double_posts > 40
@@ -248,7 +251,7 @@ def test_posting_without_conditions_fails_the_run(
     assert report.all_entries_posted is True
 
 
-PASSING = bench.BenchReport(
+PASSING = BenchReport(
     rows=400,
     post_rows=100,
     seed=1,
@@ -261,14 +264,14 @@ PASSING = bench.BenchReport(
     match_runs=3,
     run_date="2026-12-27",
     total_seconds=3.5,
-    stages={"match": bench.StageResult(rows=400, count=400, unit="rows", seconds=2.0)},
+    stages={"match": StageResult(rows=400, count=400, unit="rows", seconds=2.0)},
     answer_key_ok=True,
     trial_balance_ok=True,
     double_posts=0,
     expected_entries=196,
     posted_entries=196,
     all_entries_posted=True,
-    environment=bench.Environment("3.13.0", "test machine", 4, "3.3.2"),
+    environment=Environment("3.13.0", "test machine", 4, "3.3.2"),
 )
 
 
@@ -283,16 +286,16 @@ PASSING = bench.BenchReport(
     ],
 )
 def test_the_command_writes_json_and_fails_on_a_failed_check(
-    report: bench.BenchReport,
+    report: BenchReport,
     status: int,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(bench, "run", lambda rows, post_rows, seed, facts_per_part: report)
+    monkeypatch.setattr(command_line, "run", lambda rows, post_rows, seed, facts_per_part: report)
     path = tmp_path / "report.json"
 
-    assert bench.main(["--json", str(path)]) == status
+    assert command_line.main(["--json", str(path)]) == status
 
     written = json.loads(path.read_text())
     assert written["stages"]["match"] == {
@@ -328,15 +331,15 @@ def test_the_command_reports_the_close_and_the_slowest_part(
         slowest_part_seconds=6.08,
     )
 
-    def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None) -> bench.BenchReport:
+    def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None) -> BenchReport:
         asked.append(facts_per_part)
         return report
 
-    monkeypatch.setattr(bench, "run", run)
+    monkeypatch.setattr(command_line, "run", run)
 
     path = tmp_path / "report.json"
 
-    assert bench.main(["--facts-per-part", "10000", "--json", str(path)]) == 0
+    assert command_line.main(["--facts-per-part", "10000", "--json", str(path)]) == 0
 
     assert asked == [10_000]
     written = json.loads(path.read_text())

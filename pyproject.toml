@@ -104,6 +104,12 @@ source_modules = [
     "entrypoints.aws_check.command",
     "entrypoints.aws_check.measure",
     "entrypoints.aws_check.report",
+    "entrypoints.bench.__main__",
+    "entrypoints.bench.checks",
+    "entrypoints.bench.command",
+    "entrypoints.bench.environment",
+    "entrypoints.bench.measure",
+    "entrypoints.bench.report",
     "entrypoints.lambdas",
 ]
 forbidden_modules = ["adapters"]

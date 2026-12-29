@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from entrypoints import bench, lambda_wiring
+from entrypoints import lambda_wiring
+from entrypoints.bench import report as bench_report
 from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack, arn, as_list, key, names_in, ref
 
 SRC = Path(__file__).parents[2] / "src"
@@ -137,8 +138,8 @@ def test_the_benchmark_compares_with_the_time_limits_of_the_functions(
     system: SynthesizedStack,
 ) -> None:
     limits = {name: function["Timeout"] for name, (_, function) in system.functions().items()}
-    assert limits["record_events"] == bench.RECORD_EVENTS_TIMEOUT_SECONDS
-    assert limits["post_parts"] == bench.POST_PARTS_TIMEOUT_SECONDS
+    assert limits["record_events"] == bench_report.RECORD_EVENTS_TIMEOUT_SECONDS
+    assert limits["post_parts"] == bench_report.POST_PARTS_TIMEOUT_SECONDS
 
 
 def test_every_event_source_has_these_settings_and_no_others(system: SynthesizedStack) -> None:
