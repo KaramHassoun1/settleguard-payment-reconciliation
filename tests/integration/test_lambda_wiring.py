@@ -63,7 +63,8 @@ class Deployment:
         for name in ("s3_client", "sqs_client", "dynamodb_client"):
             monkeypatch.setattr(clients, name, self._counted(name, getattr(clients, name)))
 
-        # All of them, as the wiring keeps what it has built. The package above holds the first.
+        # All of them, as the wiring keeps what it has built. `entrypoints` also holds `lambdas` as
+        # an attribute, which has to go too.
         for module in [name for name in sys.modules if f"{name}.".startswith(f"{LAMBDAS}.")]:
             monkeypatch.delitem(sys.modules, module)
         monkeypatch.delattr(entrypoints, "lambdas", raising=False)

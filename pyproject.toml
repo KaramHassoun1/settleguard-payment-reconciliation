@@ -109,8 +109,8 @@ ignored_imports = [
     "entrypoints.lambdas.split_files.handler -> adapters.s3.files",
 ]
 
-# Each function is deployed and changed on its own, so none imports another. A new function has to
-# be listed here, or the contract fails.
+# Each function changes for its own reasons, so none imports another. What they share is in `batch`
+# and `settings`. A new function has to be listed here, or the contract fails.
 [[tool.importlinter.contracts]]
 name = "Functions do not depend on each other"
 type = "layers"

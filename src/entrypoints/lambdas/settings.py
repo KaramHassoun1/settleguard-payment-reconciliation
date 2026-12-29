@@ -1,8 +1,7 @@
-"""The environment variables that the functions get, and how they are read."""
+"""The environment variables that name what the functions work on, and how they are read."""
 
 import os
 
-# The environment variables that name what the functions work on.
 INBOX_BUCKET = "INBOX_BUCKET"
 TABLE_NAME = "TABLE_NAME"
 EVENTS_QUEUE_URL = "EVENTS_QUEUE_URL"
