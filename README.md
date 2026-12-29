@@ -168,25 +168,29 @@ operation see [docs/aws.md](docs/aws.md).
 | Path | Holds | May depend on |
 |---|---|---|
 | `src/domain` | Events, matcher, journal rules, errors | Standard library |
-| `src/application` | Use cases, ports, event encoding | `domain` |
+| `src/application` | Use cases, ports, shared steps, event encoding | `domain` |
 | `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
 | `src/synthetic` | Seeded data generator with an answer key | `domain` |
-| `src/entrypoints` | The Lambda handlers, the benchmark and the check of a deployed stack | All of the above |
-| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints`, for the names of the handlers |
+| `src/entrypoints` | The Lambda handlers, the benchmark, the check of a deployed stack, and the wiring that builds their adapters | All of the above |
+| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints`, for the names of the handlers and of their environment variables |
 | `infra/local` | Docker Compose file for DynamoDB Local | |
 
-`uv run lint-imports` fails if an import points outwards, or if `domain` or `application` imports
-`boto3`, `botocore` or `sqlite3`.
+`uv run lint-imports` fails if an import in `src` points outwards, if `domain` or `application`
+imports `boto3`, `botocore` or `sqlite3`, or if a module of `entrypoints` imports an adapter without
+being listed for it in `pyproject.toml`.
 
-The use cases see five interfaces, defined in `application/ports.py`: `Ledger`, `FactStore`,
-`MessageQueue`, `MessageSender` and `FileStore`. Rules such as "a late fact is rejected" live in the
-use cases, not in the database code. The tests in `tests/contract` run against each implementation
-of the first three, including the in-memory ones used by fast tests. A replacement adapter has to
-pass the same tests. The SQS and S3 adapters are tested against `moto`, which imitates both inside
-the test process.
+Each use case is a class that is given the interfaces it needs and no others. They are defined in
+`application/ports.py`, one for each role, such as `JournalWriter` or `FactReader`. Rules such as "a
+late fact is rejected" live in the use cases, not in the database code. The tests in
+`tests/contract` run against each implementation of the fact store, the ledger and the queue,
+including the in-memory ones used by fast tests. A replacement adapter has to pass the same tests.
+The SQS and S3 adapters are tested against `moto`, which imitates both inside the test process.
 
-The local worker and the Lambda handlers share the rules for a single message, in `handle_message`.
-The loops around them differ, because the local queue is first in, first out, and SQS is not.
+The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
+around them differ, because the local queue is first in, first out, and SQS is not.
+
+[docs/architecture.md](docs/architecture.md) lists the ports and the use cases, and gives the
+reasons for this structure.
 
 ## Automated checks
 
