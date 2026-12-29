@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 # The limits of one SendMessageBatch request.
 _MAX_ENTRIES = 10
 _MAX_BATCH_BYTES = 1_048_576
+# The longest delay SQS allows. It refuses a message that asks for more.
+_MAX_DELAY_SECONDS = 900
 
 _MAX_ATTEMPTS = 5
 _FIRST_DELAY_SECONDS = 0.1
@@ -89,7 +91,7 @@ def _batches(
                 # Unique within its batch, which is all SQS asks.
                 "Id": str(len(batch)),
                 "MessageBody": message.body,
-                "DelaySeconds": message.delay_seconds,
+                "DelaySeconds": min(message.delay_seconds, _MAX_DELAY_SECONDS),
                 "MessageAttributes": {
                     name: {"DataType": _TYPE, "StringValue": value}
                     for name, value in message.attributes.items()

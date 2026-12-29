@@ -7,13 +7,14 @@ from dataclasses import replace
 import pytest
 
 from application.ports import Fact, PostResult
-from application.windows import close_window, record_fact
+from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
 from domain.events import PaymentCaptured, WindowClosed
 from domain.journal import Entry, trial_balance
 from domain.matching import match
 from domain.refs import make_ref
 from synthetic.generator import generate
+from tests.assembly import close_window
 from tests.fakes import (
     AddsBeforeClosing,
     InMemoryFactStore,
@@ -39,14 +40,14 @@ LATE = PaymentCaptured("late", "w1", make_ref(9999), 500, "USD", 10)
 def test_a_window_waits_for_its_last_fact(missing: Fact) -> None:
     facts = stored(fact for fact in facts_of(DATA) if fact != missing)
     ledger = InMemoryLedger()
-    assert close_window(facts, ledger, DATA.close) is False
+    assert close_window(facts, ledger)(DATA.close) is False
     assert is_empty(ledger)
     assert facts.closed_window("w1") is None
 
-    assert record_fact(facts, missing) is True
-    assert close_window(facts, ledger, DATA.close) is True
+    assert RecordFact(facts)(missing) is True
+    assert close_window(facts, ledger)(DATA.close) is True
     before = digest_of(ledger)
-    assert close_window(facts, ledger, DATA.close) is True
+    assert close_window(facts, ledger)(DATA.close) is True
     assert digest_of(ledger) == before
 
 
@@ -54,27 +55,27 @@ def test_a_window_waits_for_its_last_fact(missing: Fact) -> None:
 def test_more_facts_than_expected_post_nothing(extra: Fact) -> None:
     facts, ledger = stored([*facts_of(DATA), extra]), InMemoryLedger()
     with pytest.raises(WindowOverflow):
-        close_window(facts, ledger, DATA.close)
+        close_window(facts, ledger)(DATA.close)
     assert is_empty(ledger)
 
 
 def test_too_many_captures_are_an_error_even_while_rows_are_missing() -> None:
     facts, ledger = stored([*DATA.captures, LATE]), InMemoryLedger()
     with pytest.raises(WindowOverflow):
-        close_window(facts, ledger, DATA.close)
+        close_window(facts, ledger)(DATA.close)
     assert is_empty(ledger)
 
 
 def test_an_empty_window_closes() -> None:
     ledger = InMemoryLedger()
-    assert close_window(InMemoryFactStore(), ledger, WindowClosed("close", "w1", 0, 0)) is True
+    assert close_window(InMemoryFactStore(), ledger)(WindowClosed("close", "w1", 0, 0)) is True
     assert is_empty(ledger)
 
 
 @pytest.mark.parametrize("workers", [1, 8])
 def test_closing_reconciles_the_window(workers: int) -> None:
     facts, ledger = stored(facts_of(DATA)), InMemoryLedger()
-    assert close_window(facts, ledger, DATA.close, workers) is True
+    assert close_window(facts, ledger, workers)(DATA.close) is True
 
     assert set(ledger.exceptions()) == DATA.answer_key
     expected = match(DATA.captures, DATA.rows)
@@ -92,10 +93,10 @@ def test_a_payment_captured_in_two_windows_stops_the_second() -> None:
     first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
     facts = stored([first, replace(first, event_id="c2", window_id="w2")])
     ledger = InMemoryLedger()
-    assert close_window(facts, ledger, WindowClosed("x1", "w1", 1, 0))
+    assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0))
     before = digest_of(ledger)
     with pytest.raises(PostingConflict):
-        close_window(facts, ledger, WindowClosed("x2", "w2", 1, 0))
+        close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0))
     assert digest_of(ledger) == before
 
 
@@ -103,10 +104,10 @@ def test_a_payment_captured_in_two_windows_stops_the_second() -> None:
 def test_closing_a_closed_window_with_other_counts_is_a_conflict(expected_captures: int) -> None:
     facts, ledger = stored([LATE]), InMemoryLedger()
     close = WindowClosed("close", "w1", 1, 0)
-    assert close_window(facts, ledger, close) is True
+    assert close_window(facts, ledger)(close) is True
     before = digest_of(ledger)
     with pytest.raises(FactConflict):
-        close_window(facts, ledger, replace(close, expected_captures=expected_captures))
+        close_window(facts, ledger)(replace(close, expected_captures=expected_captures))
     assert digest_of(ledger) == before
 
 
@@ -124,15 +125,15 @@ class ClosedAfterCounting(InMemoryFactStore):
 def test_a_close_that_another_worker_overtakes_is_not_a_conflict() -> None:
     facts, ledger = ClosedAfterCounting(), InMemoryLedger()
     close = WindowClosed("close", "w1", 1, 0)
-    assert close_window(facts, ledger, close) is False
-    assert close_window(facts, ledger, close) is True
+    assert close_window(facts, ledger)(close) is False
+    assert close_window(facts, ledger)(close) is True
 
 
 def test_facts_lost_after_closing_are_an_error_and_not_a_reason_to_wait() -> None:
     facts, ledger = LosesFacts(), InMemoryLedger()
-    record_fact(facts, LATE)
+    RecordFact(facts)(LATE)
     with pytest.raises(RuntimeError):
-        close_window(facts, ledger, WindowClosed("close", "w1", 1, 0))
+        close_window(facts, ledger)(WindowClosed("close", "w1", 1, 0))
     assert is_empty(ledger)
 
 
@@ -141,27 +142,27 @@ def test_facts_lost_after_closing_are_an_error_and_not_a_reason_to_wait() -> Non
 
 def test_closing_can_be_rerun_after_stopping_at_any_write() -> None:
     whole = InterruptedLedger(stop_at=0)
-    close_window(stored(facts_of(SMALL)), whole, SMALL.close, workers=1)
+    close_window(stored(facts_of(SMALL)), whole, workers=1)(SMALL.close)
     assert whole.writes > 20
 
     for stop_at in range(1, whole.writes + 1):
         facts, ledger = stored(facts_of(SMALL)), InterruptedLedger(stop_at)
         with pytest.raises(Interrupted):
-            close_window(facts, ledger, SMALL.close, workers=1)
-        assert close_window(facts, ledger, SMALL.close, workers=1) is True
+            close_window(facts, ledger, workers=1)(SMALL.close)
+        assert close_window(facts, ledger, workers=1)(SMALL.close) is True
         assert digest_of(ledger) == digest_of(whole)
 
 
 def test_a_late_fact_cannot_block_a_half_posted_window() -> None:
     whole = InMemoryLedger()
-    close_window(stored(facts_of(DATA)), whole, DATA.close)
+    close_window(stored(facts_of(DATA)), whole)(DATA.close)
 
     facts, ledger = stored(facts_of(DATA)), InterruptedLedger(stop_at=3)
     with pytest.raises(Interrupted):
-        close_window(facts, ledger, DATA.close)
+        close_window(facts, ledger)(DATA.close)
     with pytest.raises(LateFact):
-        record_fact(facts, LATE)
-    assert close_window(facts, ledger, DATA.close) is True
+        RecordFact(facts)(LATE)
+    assert close_window(facts, ledger)(DATA.close) is True
     assert digest_of(ledger) == digest_of(whole)
 
 
@@ -170,7 +171,7 @@ def test_a_late_fact_cannot_block_a_half_posted_window() -> None:
 
 def closed_store() -> InMemoryFactStore:
     facts = stored(facts_of(DATA))
-    assert close_window(facts, InMemoryLedger(), DATA.close)
+    assert close_window(facts, InMemoryLedger())(DATA.close)
     return facts
 
 
@@ -178,35 +179,35 @@ def test_a_new_fact_after_close_is_rejected() -> None:
     facts = closed_store()
     before = facts.counts("w1")
     with pytest.raises(LateFact):
-        record_fact(facts, LATE)
+        RecordFact(facts)(LATE)
     assert facts.counts("w1") == before
     assert LATE not in facts.load("w1")[0]
 
 
 def test_a_redelivery_is_not_new_before_or_after_close() -> None:
     facts = stored(facts_of(DATA))
-    assert record_fact(facts, DATA.rows[0]) is False
-    close_window(facts, InMemoryLedger(), DATA.close)
-    assert record_fact(facts, DATA.rows[0]) is False
+    assert RecordFact(facts)(DATA.rows[0]) is False
+    close_window(facts, InMemoryLedger())(DATA.close)
+    assert RecordFact(facts)(DATA.rows[0]) is False
 
 
 def test_a_reused_id_is_a_conflict_before_and_after_close() -> None:
     facts = stored(facts_of(DATA))
     reused = replace(LATE, event_id=DATA.rows[0].event_id)
     with pytest.raises(FactConflict):
-        record_fact(facts, reused)
-    close_window(facts, InMemoryLedger(), DATA.close)
+        RecordFact(facts)(reused)
+    close_window(facts, InMemoryLedger())(DATA.close)
     with pytest.raises(FactConflict):
-        record_fact(facts, reused)
+        RecordFact(facts)(reused)
 
 
 def test_an_extra_fact_accepted_just_before_the_close_is_an_overflow() -> None:
     facts, ledger = AddsBeforeClosing(LATE), InMemoryLedger()
     for fact in facts_of(DATA):
-        record_fact(facts, fact)
+        RecordFact(facts)(fact)
     for _ in range(2):
         with pytest.raises(WindowOverflow):
-            close_window(facts, ledger, DATA.close)
+            close_window(facts, ledger)(DATA.close)
         assert is_empty(ledger)
     assert LATE in facts.load("w1")[0]
 
@@ -233,7 +234,7 @@ class SlowCaptures(InMemoryLedger):
 
 def test_settlements_wait_for_every_capture() -> None:
     ledger = SlowCaptures(len(DATA.captures))
-    close_window(stored(facts_of(DATA)), ledger, DATA.close, workers=8)
+    close_window(stored(facts_of(DATA)), ledger, workers=8)(DATA.close)
     assert ledger.missing_at_settlement
     assert set(ledger.missing_at_settlement) == {0}
 
@@ -242,7 +243,7 @@ def test_settlements_wait_for_every_capture() -> None:
 def test_a_failed_capture_reaches_the_caller_before_any_settlement(workers: int) -> None:
     ledger = InterruptedLedger(stop_at=5)
     with pytest.raises(Interrupted):
-        close_window(stored(facts_of(DATA)), ledger, DATA.close, workers)
+        close_window(stored(facts_of(DATA)), ledger, workers)(DATA.close)
     assert {e.kind for e in ledger.entries()} == {"capture"}
     assert ledger.exceptions() == []
 
@@ -259,7 +260,7 @@ class RecordsThreads(InMemoryLedger):
 
 def test_one_worker_posts_in_order_on_the_calling_thread() -> None:
     ledger = RecordsThreads()
-    close_window(stored(facts_of(DATA)), ledger, DATA.close, workers=1)
+    close_window(stored(facts_of(DATA)), ledger, workers=1)(DATA.close)
     expected = match(DATA.captures, DATA.rows)
     assert [entry_id for entry_id, _ in ledger.posts] == [
         *(f"capture:{c.payment_ref}" for c in expected.postable_captures),

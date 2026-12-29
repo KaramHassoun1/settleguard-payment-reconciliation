@@ -14,8 +14,10 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from adapters.dynamodb.client import create_table
 from adapters.dynamodb.ledger import DynamoLedger
 from application.parts import Part
-from application.ports import FactStore, Ledger, MessageSender, PostResult
-from application.windows import close_in_parts, close_window, post_part
+from application.ports import PostResult
+from application.use_cases.close_in_parts import CloseInParts
+from application.use_cases.close_window import CloseWindow
+from application.use_cases.post_part import PostPart
 from domain.events import WindowClosed
 from domain.journal import Entry
 from entrypoints import bench
@@ -54,18 +56,18 @@ def test_run_reports_every_stage_and_check() -> None:
 def test_posting_in_parts_passes_every_check(monkeypatch: pytest.MonkeyPatch) -> None:
     closes: list[tuple[str, str]] = []
 
-    def in_one_go(facts: FactStore, ledger: Ledger, event: WindowClosed, workers: int = 8) -> bool:
-        closes.append(("in one go", event.window_id))
-        return close_window(facts, ledger, event, workers)
+    class InOneGo(CloseWindow):
+        def __call__(self, event: WindowClosed) -> bool:
+            closes.append(("in one go", event.window_id))
+            return super().__call__(event)
 
-    def in_parts(
-        facts: FactStore, parts: MessageSender, event: WindowClosed, facts_per_part: int
-    ) -> bool:
-        closes.append(("in parts", event.window_id))
-        return close_in_parts(facts, parts, event, facts_per_part)
+    class InParts(CloseInParts):
+        def __call__(self, event: WindowClosed) -> bool:
+            closes.append(("in parts", event.window_id))
+            return super().__call__(event)
 
-    monkeypatch.setattr(bench, "close_window", in_one_go)
-    monkeypatch.setattr(bench, "close_in_parts", in_parts)
+    monkeypatch.setattr(bench, "CloseWindow", InOneGo)
+    monkeypatch.setattr(bench, "CloseInParts", InParts)
 
     report = bench.run(rows=400, post_rows=100, seed=1, facts_per_part=50)
 
@@ -91,22 +93,22 @@ def test_the_close_and_the_slowest_part_of_the_sample_are_reported(
     jumped = 0.0
     for_parts = {0: 200.0, 1: 500.0, 2: 100.0, 3: 300.0}
 
-    def in_parts(
-        facts: FactStore, parts: MessageSender, event: WindowClosed, facts_per_part: int
-    ) -> bool:
-        nonlocal jumped
-        jumped += 50 if event.window_id == "sample" else 5000
-        return close_in_parts(facts, parts, event, facts_per_part)
+    class SlowClose(CloseInParts):
+        def __call__(self, event: WindowClosed) -> bool:
+            nonlocal jumped
+            jumped += 50 if event.window_id == "sample" else 5000
+            return super().__call__(event)
 
-    def post(facts: FactStore, ledger: Ledger, part: Part, workers: int = 8) -> None:
-        nonlocal jumped
-        jumped += for_parts[part.index] if part.window_id == "sample" else 5000
-        post_part(facts, ledger, part, workers)
+    class SlowPost(PostPart):
+        def __call__(self, part: Part) -> None:
+            nonlocal jumped
+            jumped += for_parts[part.index] if part.window_id == "sample" else 5000
+            super().__call__(part)
 
     clock = SimpleNamespace(perf_counter=lambda: time.perf_counter() + jumped)
     monkeypatch.setattr(bench, "time", clock)
-    monkeypatch.setattr(bench, "close_in_parts", in_parts)
-    monkeypatch.setattr(bench, "post_part", post)
+    monkeypatch.setattr(bench, "CloseInParts", SlowClose)
+    monkeypatch.setattr(bench, "PostPart", SlowPost)
 
     report = bench.run(rows=100, post_rows=40, seed=1, facts_per_part=20)
 
@@ -145,11 +147,12 @@ def test_the_table_is_deleted_when_a_run_is_stopped(
         tables.append(name)
         create_table(client, name)
 
-    def stop(*args: object, **kwargs: object) -> bool:
-        raise failure
+    class Stops(CloseWindow):
+        def __call__(self, event: WindowClosed) -> bool:
+            raise failure
 
     monkeypatch.setattr(bench, "create_table", remember)
-    monkeypatch.setattr(bench, "close_window", stop)
+    monkeypatch.setattr(bench, "CloseWindow", Stops)
 
     with pytest.raises(failure):
         bench.run(rows=100, post_rows=40, seed=1)

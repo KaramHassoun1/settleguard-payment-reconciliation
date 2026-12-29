@@ -36,8 +36,11 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import part_from_json
 from application.parts import require_facts_per_part
-from application.ports import FactStore, MessageSender, OutgoingMessage
-from application.windows import close_in_parts, close_window, post_part, record_fact
+from application.ports import FactRecorder, MessageSender, OutgoingMessage
+from application.use_cases.close_in_parts import CloseInParts
+from application.use_cases.close_window import CloseWindow
+from application.use_cases.post_part import PostPart
+from application.use_cases.record_fact import RecordFact
 from domain.events import WindowClosed
 from domain.matching import ReconException, match
 from entrypoints.reports import balances_to_zero, verdict
@@ -92,7 +95,7 @@ class BenchReport:
     workers: int
     # None if each window was closed in one go, and then the next three are 0.
     facts_per_part: int | None
-    # Of the sample window: the wall time of `close_in_parts`, with nothing sent to SQS, how many
+    # Of the sample window: the wall time of `CloseInParts`, with nothing sent to SQS, how many
     # parts it gave, and the wall time of the slowest one.
     close_in_parts_seconds: float
     parts: int
@@ -284,20 +287,20 @@ class _Window:
 
 
 def _record_window(
-    facts: FactStore, seed: int, rows: int, window_id: str, first_ref: int
+    facts: FactRecorder, seed: int, rows: int, window_id: str, first_ref: int
 ) -> _Window:
     """Record the facts of a new window."""
     data = generate(seed, rows, window_id, first_ref)
     total = len(data.captures) + len(data.rows)
     recorded = _Tally()
-    add = partial(record_fact, facts)
+    record_fact = RecordFact(facts)
     with (
         _stage(f"record {window_id}", recorded, total) as timer,
         ThreadPoolExecutor(WORKERS) as pool,
     ):
         # In batches, so that little is left to cancel after a failure or Ctrl-C.
         for batch in batched(chain(data.captures, data.rows), 1000, strict=False):
-            for _ in pool.map(add, batch):
+            for _ in pool.map(record_fact, batch):
                 recorded.add()
     # Matched here, from the generated data, so that the expectation does not come from the store.
     result = match(data.captures, data.rows)
@@ -333,7 +336,7 @@ class _Times(NamedTuple):
 
 
 def _close(
-    facts: FactStore, ledger: DynamoLedger, event: WindowClosed, facts_per_part: int | None
+    facts: DynamoFactStore, ledger: DynamoLedger, event: WindowClosed, facts_per_part: int | None
 ) -> _Times:
     """Reconcile the window, and return what each step took, if it went in parts.
 
@@ -342,19 +345,21 @@ def _close(
     outbox = _Outbox()
     close_seconds = 0.0
     if facts_per_part is None:
-        closed = close_window(facts, ledger, event, WORKERS)
+        closed = CloseWindow(facts, facts, ledger, ledger, WORKERS)(event)
     else:
+        close_in_parts = CloseInParts(facts, facts, outbox, facts_per_part)
         start = time.perf_counter()
-        closed = close_in_parts(facts, outbox, event, facts_per_part)
+        closed = close_in_parts(event)
         close_seconds = time.perf_counter() - start
     if not closed:
         raise RuntimeError(f"window {event.window_id} is missing facts that were recorded")
+    post_part = PostPart(facts, facts, facts, ledger, ledger, WORKERS)
     seconds = []
     for message in outbox.messages:
         # Decoded from the message, as the function that posts a part gets it.
         part = part_from_json(message.body)
         start = time.perf_counter()
-        post_part(facts, ledger, part, WORKERS)
+        post_part(part)
         seconds.append(time.perf_counter() - start)
     return _Times(close_seconds, seconds)
 

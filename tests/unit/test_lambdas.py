@@ -9,9 +9,9 @@ import pytest
 
 from adapters.sqs.sender import SendFailed
 from application.codec import part_to_json, to_json
-from application.deliveries import WAITS, wait_seconds
 from application.parts import Part
 from application.ports import AddResult, Fact, OutgoingMessage, PostResult
+from application.use_cases.deliver_event import WAITS, wait_seconds
 from domain.events import PaymentCaptured, WindowClosed
 from domain.journal import Entry
 from domain.refs import make_ref

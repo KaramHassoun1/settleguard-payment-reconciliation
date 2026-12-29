@@ -1,6 +1,6 @@
-"""What happens to one delivered message: it is done, it waits, or it is set aside.
+"""What can become of one delivered message, and the rules that every consumer shares.
 
-Whatever has to be sent is sent before these functions return, and the caller acknowledges the
+Whatever has to be sent is sent before an Outcome is returned, and the caller acknowledges the
 message only after that. A stop in between repeats a message and never loses one. An error that
 passes through leaves the message unacknowledged.
 """
@@ -8,27 +8,7 @@ passes through leaves the message unacknowledged.
 from collections.abc import Callable
 from enum import StrEnum, auto
 
-from application.codec import part_from_json
-from application.messages import REASON as REASON
-from application.messages import dead_letter
-from application.ports import FactStore, Ledger, MessageSender, OutgoingMessage
-from application.windows import post_part
-from application.worker import (
-    PERMANENT_ERRORS,
-    dead_letter_reason,
-    handle_message,
-    read_body,
-)
-from domain.events import WindowClosed
-
-# With the delays of `wait_seconds`, about 24 hours.
-MAX_WAITS = 100
-# The name of the attribute that counts how often a close event has waited.
-WAITS = "waits"
-
-# The longest delay SQS allows.
-_MAX_DELAY_SECONDS = 900
-_FIRST_DELAY_SECONDS = 30
+from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
 
 
 class Outcome(StrEnum):
@@ -37,49 +17,27 @@ class Outcome(StrEnum):
     DEAD_LETTERED = auto()
 
 
-def wait_seconds(waits: int) -> int:
-    """The delay for a close event that has already waited `waits` times."""
-    return min(_MAX_DELAY_SECONDS, _FIRST_DELAY_SECONDS * 2**waits)
+class UnreadableMessage(Exception):
+    """The body is not a valid message of the kind expected."""
 
 
-def deliver_event(
-    body: str,
-    waits: int,
-    facts: FactStore,
-    close: Callable[[WindowClosed], bool],
-    events: MessageSender,
-    dead_letters: MessageSender,
-) -> Outcome:
-    """Act on a message that holds an event.
+# Trying again cannot help with these, so a consumer should set the message aside. Any other error
+# may pass, or is a bug, so the message has to be kept.
+PERMANENT_ERRORS = (UnreadableMessage, FactConflict, LateFact, WindowOverflow, PostingConflict)
 
-    A close event that has to wait is sent to `events` again as a new message, so that waiting does
-    not use up the receives that a queue allows for errors.
-    """
+
+def dead_letter_reason(error: Exception) -> str:
+    """Why a message was set aside, as text that any store can hold."""
+    cause = error.__cause__ if isinstance(error, UnreadableMessage) else None
+    shown = cause or error
+    # An error can quote half of a surrogate pair from the body, which has no UTF-8 form.
+    return f"{type(shown).__name__}: {shown}".encode(errors="backslashreplace").decode()
+
+
+def read_body[T](body: str, decode: Callable[[str], T]) -> T:
+    """What the body holds, by a decoder of the codec. Raises UnreadableMessage if it cannot."""
     try:
-        done = handle_message(body, facts, close)
-    except PERMANENT_ERRORS as error:
-        return _set_aside(dead_letters, body, dead_letter_reason(error))
-    if done:
-        return Outcome.DONE
-    if waits >= MAX_WAITS:
-        # Without the count, so that sending it back starts the wait again.
-        reason = f"still waiting for facts after {MAX_WAITS} checks over about 24 hours"
-        return _set_aside(dead_letters, body, reason)
-    events.send([OutgoingMessage(body, wait_seconds(waits), {WAITS: str(waits + 1)})])
-    return Outcome.WAITING
-
-
-def deliver_part(
-    body: str, facts: FactStore, ledger: Ledger, dead_letters: MessageSender, workers: int = 8
-) -> Outcome:
-    """Act on a message that holds a part of a window."""
-    try:
-        post_part(facts, ledger, read_body(body, part_from_json), workers)
-    except PERMANENT_ERRORS as error:
-        return _set_aside(dead_letters, body, dead_letter_reason(error))
-    return Outcome.DONE
-
-
-def _set_aside(dead_letters: MessageSender, body: str, reason: str) -> Outcome:
-    dead_letters.send([dead_letter(body, reason)])
-    return Outcome.DEAD_LETTERED
+        return decode(body)
+    except (ValueError, TypeError, KeyError, RecursionError) as error:
+        # Only here: the same errors from a use case are bugs, and must not discard the message.
+        raise UnreadableMessage("the body could not be decoded") from error

@@ -16,8 +16,9 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqlite.queue import SqliteQueue
 from application.codec import to_json
-from application.worker import DrainReport, drain
+from application.use_cases.drain_queue import DrainReport
 from synthetic.generator import generate
+from tests.assembly import drain_queue
 from tests.conftest import temporary_table
 from tests.fakes import digest_of
 from tests.proofs.killing import (
@@ -60,7 +61,7 @@ def reference(client: DynamoDBClient, tmp_path_factory: pytest.TempPathFactory) 
 
     with temporary_table(client) as table, closing(SqliteQueue(path)) as queue:
         ledger = DynamoLedger(client, table, count)
-        report = drain(queue, DynamoFactStore(client, table), ledger, workers=1, hook=count)
+        report = drain_queue(queue, DynamoFactStore(client, table), ledger, workers=1, hook=count)()
 
         assert report == DrainReport(processed=len(DATA.events()), dead_lettered=0, waiting=0)
         assert set(ledger.exceptions()) == DATA.answer_key

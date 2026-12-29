@@ -16,9 +16,9 @@ from adapters import aws as clients
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import to_json
-from application.windows import close_window
 from domain.events import Event
 from synthetic.generator import generate
+from tests.assembly import close_window
 from tests.fakes import InMemoryLedger, digest_of, facts_of, stored
 from tests.simulated_aws import notification, sqs_record
 
@@ -127,7 +127,7 @@ def test_a_window_goes_through_the_three_functions(
     deployment.drain("parts", "post_parts")
 
     expected = InMemoryLedger()
-    assert close_window(stored(facts_of(data)), expected, data.close, workers=1)
+    assert close_window(stored(facts_of(data)), expected, workers=1)(data.close)
     assert digest_of(DynamoLedger(client, table_name)) == digest_of(expected)
     assert len(DynamoFactStore(client, table_name).posted_parts("w1")) == 1
     assert deployment.receive("events-dead-letters") == []

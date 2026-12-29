@@ -29,13 +29,13 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.s3.files import S3Files
 from application.codec import from_json
-from application.ports import FactStore, Ledger
 from domain.events import Event, PaymentCaptured, SettlementRow
 from domain.journal import Entry
 from domain.matching import ReasonCode, ReconException
 from domain.refs import is_valid_ref, make_ref
 from entrypoints import aws_check, deployed_stack
 from synthetic.generator import generate
+from tests.assembly import AnyFactStore, AnyLedger
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of
 from tests.simulated_aws import Pipeline
 
@@ -101,8 +101,8 @@ class ImitatedStack:
         self,
         monkeypatch: pytest.MonkeyPatch,
         report: Path,
-        facts: FactStore,
-        ledger: Ledger,
+        facts: AnyFactStore,
+        ledger: AnyLedger,
         table: str = "table",
     ) -> None:
         self.table = table
@@ -286,14 +286,14 @@ def stack_description(outputs: Mapping[str, str], status: str = "CREATE_COMPLETE
     }
 
 
-type MakeStack = Callable[[Ledger], ImitatedStack]
+type MakeStack = Callable[[AnyLedger], ImitatedStack]
 
 
 @pytest.fixture
 def make_stack(aws: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> MakeStack:
     """Makes a stack that keeps its table in memory."""
 
-    def make(ledger: Ledger) -> ImitatedStack:
+    def make(ledger: AnyLedger) -> ImitatedStack:
         return ImitatedStack(monkeypatch, tmp_path / "report.json", InMemoryFactStore(), ledger)
 
     return make

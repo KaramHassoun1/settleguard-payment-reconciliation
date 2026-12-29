@@ -15,9 +15,7 @@ from urllib.parse import quote_plus
 from adapters.sqs.sender import SendFailed
 from application.parts import FACTS_PER_PART
 from application.ports import (
-    FactStore,
     FileStore,
-    Ledger,
     MessageSender,
     OutgoingMessage,
 )
@@ -29,6 +27,7 @@ from entrypoints.lambdas import (
     handle_files,
     handle_parts,
 )
+from tests.assembly import AnyFactStore, AnyLedger
 
 MAX_RECEIVES = 5
 
@@ -267,8 +266,8 @@ class Pipeline:
 
     def __init__(
         self,
-        facts: FactStore,
-        ledger: Ledger,
+        facts: AnyFactStore,
+        ledger: AnyLedger,
         seed: int,
         *,
         facts_per_part: int = FACTS_PER_PART,

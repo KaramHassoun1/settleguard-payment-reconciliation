@@ -4,22 +4,17 @@ import json
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import asdict
-from functools import partial
 from pathlib import Path
 
 import pytest
 
 from adapters.sqlite.queue import SqliteQueue
 from application.codec import to_json
+from application.deliveries import PERMANENT_ERRORS, dead_letter_reason
 from application.ports import PostResult
-from application.windows import close_window
-from application.worker import (
-    PERMANENT_ERRORS,
-    DrainReport,
-    dead_letter_reason,
-    drain,
-    handle_message,
-)
+from application.use_cases.drain_queue import DrainReport
+from application.use_cases.handle_event import HandleEvent
+from application.use_cases.record_fact import RecordFact
 from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
@@ -31,6 +26,7 @@ from domain.events import (
 from domain.journal import Entry
 from domain.refs import make_ref
 from synthetic.generator import generate
+from tests.assembly import close_window, drain_queue
 from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of
 
 FIRST = generate(1, 20, window_id="w1")
@@ -47,7 +43,7 @@ class Books:
 
     def drain(self, events: Iterable[Event] = ()) -> DrainReport:
         self.queue.send(map(to_json, events))
-        return drain(self.queue, self.facts, self.ledger)
+        return drain_queue(self.queue, self.facts, self.ledger)()
 
     def errors(self) -> list[str]:
         return [error.partition(":")[0] for _, error in self.queue.dead_letters()]
@@ -130,7 +126,7 @@ def test_a_malformed_row_does_not_block_the_durable_queue(
     with closing(SqliteQueue(tmp_path / "queue.db")) as queue:
         queue.send([body, *map(to_json, FIRST.events())])
 
-        report = drain(queue, InMemoryFactStore(), ledger)
+        report = drain_queue(queue, InMemoryFactStore(), ledger)()
 
         assert report == DrainReport(processed=len(FIRST.events()), dead_lettered=1, waiting=0)
         [(dead_body, reason)] = queue.dead_letters()
@@ -243,12 +239,12 @@ def test_the_hook_runs_before_each_acknowledgement() -> None:
     books.queue.send(map(to_json, FIRST.captures))
     seen: list[tuple[str, int]] = []
 
-    drain(
+    drain_queue(
         books.queue,
         books.facts,
         books.ledger,
         hook=lambda point: seen.append((point, books.queue.pending())),
-    )
+    )()
 
     count = len(FIRST.captures)
     assert seen == [("before_ack", left) for left in range(count, 0, -1)]
@@ -256,17 +252,17 @@ def test_the_hook_runs_before_each_acknowledgement() -> None:
 
 def test_one_message_can_be_handled_without_the_loop() -> None:
     facts, ledger = InMemoryFactStore(), InMemoryLedger()
-    close_action = partial(close_window, facts, ledger)
+    handle_event = HandleEvent(RecordFact(facts), close_window(facts, ledger))
     capture = to_json(PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30))
     close = to_json(WindowClosed("close", "w1", 1, 0))
 
-    assert handle_message(close, facts, close_action) is False
-    assert handle_message(capture, facts, close_action) is True
-    assert handle_message(close, facts, close_action) is True
+    assert handle_event(close) is False
+    assert handle_event(capture) is True
+    assert handle_event(close) is True
     assert len(ledger.entries()) == 1
     with pytest.raises(PERMANENT_ERRORS) as unreadable:
-        handle_message("not json", facts, close_action)
+        handle_event("not json")
     assert dead_letter_reason(unreadable.value).startswith("JSONDecodeError: ")
     with pytest.raises(PERMANENT_ERRORS) as late:
-        handle_message(capture.replace("c1", "c2"), facts, close_action)
+        handle_event(capture.replace("c1", "c2"))
     assert dead_letter_reason(late.value).startswith("LateFact: ")

@@ -2,9 +2,9 @@ from collections.abc import Iterable, Iterator
 
 import pytest
 
-from application.files import SplitReport, split_file
 from application.messages import can_carry
 from application.ports import FileStore, MessageSender, OutgoingMessage
+from application.use_cases.split_file import SplitFile, SplitReport
 from tests.fakes import RecordingSender
 
 
@@ -25,7 +25,7 @@ class Files(FileStore):
 
 def split(content: bytes) -> tuple[SplitReport, list[str], list[OutgoingMessage]]:
     events, dead_letters = RecordingSender(), RecordingSender()
-    report = split_file(Files(content), "inbox/day.jsonl", events, dead_letters)
+    report = SplitFile(Files(content), events, dead_letters)("inbox/day.jsonl")
     return report, [message.body for message in events.messages], dead_letters.messages
 
 
@@ -89,7 +89,7 @@ def test_a_file_of_2_500_lines_is_sent_in_groups() -> None:
             ahead.append(files.read - len(bodies))
             bodies.extend(message.body for message in messages)
 
-    report = split_file(files, "inbox/day.jsonl", Watching(), RecordingSender())
+    report = SplitFile(files, Watching(), RecordingSender())("inbox/day.jsonl")
 
     assert report == SplitReport(sent=2500, refused=0)
     assert bodies == [str(number) for number in range(2500)]
@@ -104,6 +104,6 @@ def test_a_failed_send_stops_the_file() -> None:
             raise ConnectionError("queue unreachable")
 
     with pytest.raises(ConnectionError):
-        split_file(files, "inbox/day.jsonl", Failing(), RecordingSender())
+        SplitFile(files, Failing(), RecordingSender())("inbox/day.jsonl")
 
     assert files.read == 1000

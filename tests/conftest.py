@@ -12,11 +12,11 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from adapters.dynamodb.client import create_table, make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
-from application.ports import FactStore, Ledger
 from domain.events import PaymentCaptured, SettlementRow
 from domain.journal import Entry, capture_entry, settlement_entry
 from domain.matching import Match
 from domain.refs import make_ref
+from tests.assembly import AnyFactStore, AnyLedger
 from tests.fakes import InMemoryFactStore, InMemoryLedger
 
 
@@ -48,7 +48,7 @@ def table_name(client: DynamoDBClient) -> Iterator[str]:
 
 
 @pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
-def ledger(request: pytest.FixtureRequest) -> Ledger:
+def ledger(request: pytest.FixtureRequest) -> AnyLedger:
     if request.param == "memory":
         return InMemoryLedger()
     # Looked up here so that the in-memory runs do not need Docker.
@@ -56,7 +56,7 @@ def ledger(request: pytest.FixtureRequest) -> Ledger:
 
 
 @pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
-def facts(request: pytest.FixtureRequest) -> FactStore:
+def facts(request: pytest.FixtureRequest) -> AnyFactStore:
     if request.param == "memory":
         return InMemoryFactStore()
     return DynamoFactStore(request.getfixturevalue("client"), request.getfixturevalue("table_name"))

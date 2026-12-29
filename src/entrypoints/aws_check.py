@@ -31,7 +31,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from application.codec import to_json
 from application.parts import split
-from application.ports import Fact, Ledger
+from application.ports import Fact, LedgerReader
 from domain.digest import ledger_digest
 from domain.journal import STATUS_CHANGES, Entry, capture_entry, settlement_entry
 from domain.matching import ReconException, match
@@ -297,7 +297,7 @@ def _upload(deployment: Deployment, window: Window, patience: _Patience) -> int:
     return len(events)
 
 
-def _check_ledger(ledger: Ledger, data: Dataset) -> LedgerResult:
+def _check_ledger(ledger: LedgerReader, data: Dataset) -> LedgerResult:
     expected, stored = _expected(data), _stored(ledger, data)
     return LedgerResult(
         expected_digest=ledger_digest(*expected),
@@ -322,7 +322,7 @@ def _expected(data: Dataset) -> _Contents:
     return _Contents(entries, statuses, result.exceptions)
 
 
-def _stored(ledger: Ledger, data: Dataset) -> _Contents:
+def _stored(ledger: LedgerReader, data: Dataset) -> _Contents:
     """Everything that belongs to the window, whether or not it should be there.
 
     An entry does not name its window. It is found by its payment or by an event behind it, also

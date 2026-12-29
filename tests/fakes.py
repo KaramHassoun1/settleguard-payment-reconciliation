@@ -14,7 +14,6 @@ from application.ports import (
     FactReader,
     FactRecorder,
     JournalWriter,
-    Ledger,
     LedgerReader,
     Message,
     MessageQueue,
@@ -24,7 +23,7 @@ from application.ports import (
     PostResult,
     WindowState,
 )
-from application.windows import record_fact
+from application.use_cases.record_fact import RecordFact
 from domain.digest import ledger_digest
 from domain.errors import FactConflict, PostingConflict
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
@@ -228,11 +227,11 @@ class LosesFacts(InMemoryFactStore):
 def stored(facts: Iterable[Fact]) -> InMemoryFactStore:
     store = InMemoryFactStore()
     for fact in facts:
-        assert record_fact(store, fact)
+        assert RecordFact(store)(fact)
     return store
 
 
-def is_empty(ledger: Ledger) -> bool:
+def is_empty(ledger: LedgerReader) -> bool:
     return not (ledger.entries() or ledger.payment_statuses() or ledger.exceptions())
 
 
@@ -240,5 +239,5 @@ def facts_of(data: Dataset) -> list[Fact]:
     return [*data.captures, *data.rows]
 
 
-def digest_of(ledger: Ledger) -> str:
+def digest_of(ledger: LedgerReader) -> str:
     return ledger_digest(ledger.entries(), ledger.payment_statuses(), ledger.exceptions())

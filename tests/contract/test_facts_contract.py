@@ -1,4 +1,4 @@
-"""What every implementation of the FactStore port must do."""
+"""What every fact store must do, in all of its roles."""
 
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -7,10 +7,11 @@ from dataclasses import replace
 import pytest
 
 from application.parts import BUCKETS, Part, bucket_of
-from application.ports import AddResult, Fact, FactStore
+from application.ports import AddResult, Fact
 from domain.errors import FactConflict
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.refs import make_ref
+from tests.assembly import AnyFactStore
 
 CAPTURE = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
 ROW = SettlementRow("r1", "w1", make_ref(1), 1000, 30, 970, "USD")
@@ -18,13 +19,13 @@ CLOSE = WindowClosed("close", "w1", 1, 1)
 
 
 @pytest.mark.parametrize("fact", [CAPTURE, ROW])
-def test_a_fact_is_added_once(facts: FactStore, fact: Fact) -> None:
+def test_a_fact_is_added_once(facts: AnyFactStore, fact: Fact) -> None:
     assert facts.add(fact) is AddResult.ADDED
     assert facts.add(fact) is AddResult.EXISTS
     assert sum(facts.counts("w1")) == 1
 
 
-def test_eight_racing_adds_store_once(facts: FactStore) -> None:
+def test_eight_racing_adds_store_once(facts: AnyFactStore) -> None:
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(facts.add, [CAPTURE] * 8))
     assert results.count(AddResult.ADDED) == 1
@@ -32,7 +33,7 @@ def test_eight_racing_adds_store_once(facts: FactStore) -> None:
     assert facts.counts("w1") == (1, 0)
 
 
-def test_a_closed_window_stores_no_new_fact(facts: FactStore) -> None:
+def test_a_closed_window_stores_no_new_fact(facts: AnyFactStore) -> None:
     facts.add(CAPTURE)
     facts.add(ROW)
     facts.mark_closed(CLOSE)
@@ -44,7 +45,7 @@ def test_a_closed_window_stores_no_new_fact(facts: FactStore) -> None:
     assert facts.add(replace(CAPTURE, window_id="w2")) is AddResult.ADDED
 
 
-def test_closing_freezes_a_window_that_is_still_receiving(facts: FactStore) -> None:
+def test_closing_freezes_a_window_that_is_still_receiving(facts: AnyFactStore) -> None:
     arriving = [replace(CAPTURE, event_id=f"c{n}") for n in range(400)]
     with ThreadPoolExecutor(8) as pool:
         results = pool.map(facts.add, arriving)
@@ -63,7 +64,7 @@ def test_closing_freezes_a_window_that_is_still_receiving(facts: FactStore) -> N
 
 
 @pytest.mark.parametrize("fact", [CAPTURE, ROW])
-def test_a_stored_fact_exists_even_after_close(facts: FactStore, fact: Fact) -> None:
+def test_a_stored_fact_exists_even_after_close(facts: AnyFactStore, fact: Fact) -> None:
     facts.add(fact)
     facts.mark_closed(CLOSE)
     assert facts.add(fact) is AddResult.EXISTS
@@ -80,7 +81,7 @@ def test_a_stored_fact_exists_even_after_close(facts: FactStore, fact: Fact) -> 
     ],
 )
 def test_same_id_with_other_content_is_a_conflict(
-    facts: FactStore, stored: Fact, other: Fact, closed: bool
+    facts: AnyFactStore, stored: Fact, other: Fact, closed: bool
 ) -> None:
     facts.add(stored)
     if closed:
@@ -91,7 +92,7 @@ def test_same_id_with_other_content_is_a_conflict(
     assert facts.load("w1") == before
 
 
-def test_facts_are_read_back_for_their_own_window_only(facts: FactStore) -> None:
+def test_facts_are_read_back_for_their_own_window_only(facts: AnyFactStore) -> None:
     captures = [replace(CAPTURE, event_id=f"c{n}", payment_ref=make_ref(n)) for n in range(40)]
     # Rows keep whatever the provider claims.
     rows = [replace(ROW, event_id=f"r{n}", net_minor=-n, payment_ref="") for n in range(30)]
@@ -111,7 +112,7 @@ def test_facts_are_read_back_for_their_own_window_only(facts: FactStore) -> None
     assert facts.load("w3") == ([], [])
 
 
-def test_a_window_is_closed_once(facts: FactStore) -> None:
+def test_a_window_is_closed_once(facts: AnyFactStore) -> None:
     assert facts.closed_window("w1") is None
     facts.mark_closed(CLOSE)
     facts.mark_closed(CLOSE)
@@ -124,14 +125,14 @@ def test_a_window_is_closed_once(facts: FactStore) -> None:
 @pytest.mark.parametrize(
     "other", [replace(CLOSE, expected_captures=2), replace(CLOSE, expected_rows=2)]
 )
-def test_closing_with_other_counts_is_a_conflict(facts: FactStore, other: WindowClosed) -> None:
+def test_closing_with_other_counts_is_a_conflict(facts: AnyFactStore, other: WindowClosed) -> None:
     facts.mark_closed(CLOSE)
     with pytest.raises(FactConflict):
         facts.mark_closed(other)
     assert facts.closed_window("w1") == CLOSE
 
 
-def test_the_parts_of_a_window_hold_every_fact_once(facts: FactStore) -> None:
+def test_the_parts_of_a_window_hold_every_fact_once(facts: AnyFactStore) -> None:
     captures = [replace(CAPTURE, event_id=f"c{n}", payment_ref=make_ref(n)) for n in range(80)]
     claims = [make_ref(1), "", "Zahlung-ü", "支払い-1", "PAY-garbled"]
     rows = [
@@ -159,7 +160,7 @@ def test_the_parts_of_a_window_hold_every_fact_once(facts: FactStore) -> None:
     assert facts.load_part(Part("w3", 0, 1)) == ([], [])
 
 
-def test_a_part_includes_its_first_and_its_last_bucket(facts: FactStore) -> None:
+def test_a_part_includes_its_first_and_its_last_bucket(facts: AnyFactStore) -> None:
     facts.add(CAPTURE)
     facts.add(ROW)
     # With as many parts as buckets, a part is one bucket, which is both its first and its last.
@@ -169,7 +170,7 @@ def test_a_part_includes_its_first_and_its_last_bucket(facts: FactStore) -> None
         assert facts.load_part(Part("w1", neighbour, BUCKETS)) == ([], [])
 
 
-def test_posted_parts_are_remembered_per_window(facts: FactStore) -> None:
+def test_posted_parts_are_remembered_per_window(facts: AnyFactStore) -> None:
     assert facts.posted_parts("w1") == set()
     first, last = Part("w1", 0, 2), Part("w1", BUCKETS - 1, BUCKETS)
     facts.mark_posted(first)
@@ -184,7 +185,7 @@ def test_posted_parts_are_remembered_per_window(facts: FactStore) -> None:
     assert facts.posted_parts("w3") == set()
 
 
-def test_recording_a_part_changes_neither_facts_nor_the_closed_window(facts: FactStore) -> None:
+def test_recording_a_part_changes_neither_facts_nor_the_closed_window(facts: AnyFactStore) -> None:
     facts.add(CAPTURE)
     facts.add(ROW)
     facts.mark_posted(Part("w1", 0, 2))

@@ -20,12 +20,16 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.s3.files import S3Files, created_names
 from adapters.sqs.sender import SqsSender
-from application.deliveries import WAITS, Outcome, deliver_event, deliver_part
-from application.files import split_file
+from application.deliveries import Outcome
 from application.parts import FACTS_PER_PART
 from application.ports import FactStore, FileStore, Ledger, MessageSender
-from application.windows import close_in_parts
-from domain.events import WindowClosed
+from application.use_cases.close_in_parts import CloseInParts
+from application.use_cases.deliver_event import WAITS, DeliverEvent
+from application.use_cases.deliver_part import DeliverPart
+from application.use_cases.handle_event import HandleEvent
+from application.use_cases.post_part import PostPart
+from application.use_cases.record_fact import RecordFact
+from application.use_cases.split_file import SplitFile
 
 # The environment variables that name what the functions work on.
 INBOX_BUCKET = "INBOX_BUCKET"
@@ -83,11 +87,12 @@ def handle_files(
     event: SqsEvent, files: FileStore, events: MessageSender, dead_letters: MessageSender
 ) -> BatchResponse:
     """Split the files that each notification from S3 names."""
+    split_file = SplitFile(files, events, dead_letters)
 
     def split_all(record: SqsRecord) -> Counter[str]:
         counts: Counter[str] = Counter()
         for name in created_names(record["body"]):
-            report = split_file(files, name, events, dead_letters)
+            report = split_file(name)
             counts.update(files=1, sent=report.sent, refused=report.refused)
         return counts
 
@@ -104,14 +109,11 @@ def handle_events(
     facts_per_part: int = FACTS_PER_PART,
 ) -> BatchResponse:
     """Record facts, `workers` at a time, and send the parts of the windows that can close."""
-
-    def close(closed: WindowClosed) -> bool:
-        return close_in_parts(facts, parts, closed, facts_per_part)
+    close = CloseInParts(facts, facts, parts, facts_per_part)
+    deliver_event = DeliverEvent(HandleEvent(RecordFact(facts), close), events, dead_letters)
 
     def deliver(record: SqsRecord) -> Counter[str]:
-        waits = _count_of_waits(record)
-        outcome = deliver_event(record["body"], waits, facts, close, events, dead_letters)
-        return Counter([outcome])
+        return Counter([deliver_event(record["body"], _count_of_waits(record))])
 
     return _handle_each(event, deliver, Outcome, workers)
 
@@ -124,9 +126,11 @@ def handle_parts(
     workers: int = 8,
 ) -> BatchResponse:
     """Post one part after the other, each with `workers` threads."""
+    post_part = PostPart(facts, facts, facts, ledger, ledger, workers)
+    deliver_part = DeliverPart(post_part, dead_letters)
 
     def deliver(record: SqsRecord) -> Counter[str]:
-        return Counter([deliver_part(record["body"], facts, ledger, dead_letters, workers)])
+        return Counter([deliver_part(record["body"])])
 
     return _handle_each(event, deliver, Outcome)
 

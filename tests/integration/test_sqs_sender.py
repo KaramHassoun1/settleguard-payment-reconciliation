@@ -33,11 +33,14 @@ class Queue:
         self.delays: list[float] = []
         # How many more times to fail the message with this body.
         self.failures: dict[str, int] = {}
+        # The delay that each message asked SQS for, by its body.
+        self.delay_seconds: dict[str, int] = {}
         self._send = self.client.send_message_batch
         monkeypatch.setattr(self.client, "send_message_batch", self._send_some)
 
     def _send_some(self, *, QueueUrl: str, Entries: list[Any]) -> Any:
         self.requests.append([entry["MessageBody"] for entry in Entries])
+        self.delay_seconds |= {entry["MessageBody"]: entry["DelaySeconds"] for entry in Entries}
         passed, failed = [], []
         for entry in Entries:
             if self.failures.get(entry["MessageBody"], 0):
@@ -161,6 +164,18 @@ def test_delay_and_attributes_arrive(queue: Queue) -> None:
     }
     counts = queue.client.get_queue_attributes(QueueUrl=queue.url, AttributeNames=["All"])
     assert counts["Attributes"]["ApproximateNumberOfMessagesDelayed"] == "1"
+
+
+def test_a_delay_over_the_limit_is_shortened(queue: Queue) -> None:
+    messages = [
+        OutgoingMessage("now"),
+        OutgoingMessage("longest", delay_seconds=900),
+        OutgoingMessage("longer", delay_seconds=901),
+    ]
+
+    queue.sender().send(messages)
+
+    assert queue.delay_seconds == {"now": 0, "longest": 900, "longer": 900}
 
 
 @pytest.mark.parametrize(

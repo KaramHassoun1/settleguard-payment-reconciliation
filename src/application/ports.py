@@ -114,17 +114,18 @@ class LedgerReader(Protocol):
 
 
 class FactStore(FactRecorder, WindowState, FactReader, PartProgress, Protocol):
-    """Every role of the fact store, for a use case that takes them as one."""
+    """Every role of the fact store, for a handler that takes them as one."""
 
 
 class Ledger(JournalWriter, ExceptionWriter, LedgerReader, Protocol):
-    """Every role of the ledger, for a use case that takes them as one."""
+    """Every role of the ledger, for a handler that takes them as one."""
 
 
 @dataclass(frozen=True, slots=True)
 class OutgoingMessage:
     body: str
-    # How long the queue holds the message back before it can be received.
+    # How long the queue holds the message back before it can be received. A queue that cannot hold
+    # a message that long holds it as long as it can.
     delay_seconds: int = 0
     attributes: Mapping[str, str] = field(default_factory=dict)
 
