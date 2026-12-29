@@ -98,7 +98,14 @@ forbidden_modules = ["application"]
 [[tool.importlinter.contracts]]
 name = "Only wiring chooses adapters"
 type = "forbidden"
-source_modules = ["entrypoints.lambdas"]
+source_modules = [
+    "entrypoints.aws_check.__main__",
+    "entrypoints.aws_check.checks",
+    "entrypoints.aws_check.command",
+    "entrypoints.aws_check.measure",
+    "entrypoints.aws_check.report",
+    "entrypoints.lambdas",
+]
 forbidden_modules = ["adapters"]
 allow_indirect_imports = true
 ignored_imports = ["entrypoints.lambdas -> adapters.s3.files"]

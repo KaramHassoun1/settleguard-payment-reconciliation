@@ -33,7 +33,9 @@ from domain.events import Event, PaymentCaptured, SettlementRow
 from domain.journal import Entry
 from domain.matching import ReasonCode, ReconException
 from domain.refs import is_valid_ref, make_ref
-from entrypoints import aws_check, deployed_stack
+from entrypoints.aws_check import checks, measure
+from entrypoints.aws_check import command as command_line
+from entrypoints.aws_check import stack as deployed_stack
 from synthetic.generator import generate
 from tests.assembly import AnyFactStore, AnyLedger
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of
@@ -189,7 +191,7 @@ class ImitatedStack:
         self._report.unlink(missing_ok=True)
         size = [] if rows is None else ["--rows", str(rows)]
 
-        status = aws_check.main(
+        status = command_line.main(
             ["run", *size, "--json", str(self._report), *options],
             now=self.now,
             sleep=self.sleep,
@@ -387,7 +389,7 @@ def test_two_runs_on_one_stack_both_pass(stack: ImitatedStack) -> None:
 
 def test_windows_made_at_almost_the_same_time_share_nothing() -> None:
     first, second = (
-        aws_check.new_window(40, 1, START + timedelta(milliseconds=number)) for number in range(2)
+        measure.new_window(40, 1, START + timedelta(milliseconds=number)) for number in range(2)
     )
 
     assert first.data.close.window_id != second.data.close.window_id
@@ -463,7 +465,7 @@ def test_the_last_part_can_be_posted_while_the_check_still_looks(stack: Imitated
 def test_by_default_the_wait_ends_after_three_hours(
     stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(aws_check, "POLL_SECONDS", 600)
+    monkeypatch.setattr(measure, "POLL_SECONDS", 600)
     stack.longest_seconds = 24 * 60 * 60
     stack.works = False
 
@@ -573,7 +575,7 @@ def test_a_trial_balance_that_is_not_zero_fails_the_check(
     stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # An entry cannot be made out of balance, so the answer is replaced.
-    monkeypatch.setattr(aws_check, "balances_to_zero", lambda entries: False)
+    monkeypatch.setattr(checks, "balances_to_zero", lambda entries: False)
 
     assert stack.check() == 1
 
@@ -826,7 +828,7 @@ def test_the_verdict_is_said_before_the_metrics_are_asked_for(
     if wrong == "ledger":
         monkeypatch.setattr(ledger, "exceptions", list)
     elif wrong == "trial balance":
-        monkeypatch.setattr(aws_check, "balances_to_zero", lambda entries: False)
+        monkeypatch.setattr(checks, "balances_to_zero", lambda entries: False)
 
     def sleep(seconds: float) -> None:
         ImitatedStack.sleep(stack, seconds)
@@ -1044,7 +1046,7 @@ class Account:
                 {"logGroupNamePrefix": prefix, "nextToken": "more"},
             )
 
-        result = aws_check.main(["leftovers", *(["--stack", stack] if stack else [])])
+        result = command_line.main(["leftovers", *(["--stack", stack] if stack else [])])
 
         for stub in self._stubs.values():
             stub.assert_no_pending_responses()
@@ -1153,7 +1155,7 @@ def test_without_a_region_or_the_profile_it_says_so(
     else:
         monkeypatch.setenv(variable, value)
 
-    assert aws_check.main([command]) == 2
+    assert command_line.main([command]) == 2
 
     assert message in one_line(capsys)
 
@@ -1183,7 +1185,7 @@ def test_what_cloudformation_refuses_is_one_line(
     with Stubber(cloudformation) as stub:
         stub.add_client_error("describe_stacks", code, message)
 
-        assert aws_check.main([command]) == 2
+        assert command_line.main([command]) == 2
 
     assert shown in one_line(capsys)
 
@@ -1196,7 +1198,7 @@ def test_a_stack_that_is_not_finished_is_named_with_its_status(
     with Stubber(cloudformation) as stub:
         stub.add_response("describe_stacks", stack_description({}, "CREATE_IN_PROGRESS"))
 
-        assert aws_check.main(["run"]) == 2
+        assert command_line.main(["run"]) == 2
 
     line = one_line(capsys)
     assert "SettleGuard" in line
@@ -1228,7 +1230,7 @@ def test_a_refusal_during_the_run_is_reported_without_a_traceback(
 )
 def test_options_that_make_no_sense_are_refused(arguments: list[str]) -> None:
     with pytest.raises(SystemExit) as refusal:
-        aws_check.main(arguments)
+        command_line.main(arguments)
 
     assert refusal.value.code == 2
 
@@ -1239,7 +1241,7 @@ def test_a_report_that_cannot_be_written_stops_the_run_before_the_upload(
     path = tmp_path / "missing" / "report.json"
 
     with pytest.raises(SystemExit) as refused:
-        aws_check.main(["run", "--json", str(path)], now=stack.now, sleep=stack.sleep)
+        command_line.main(["run", "--json", str(path)], now=stack.now, sleep=stack.sleep)
 
     assert refused.value.code == 2
     assert str(path) in capsys.readouterr().err
@@ -1252,8 +1254,8 @@ def test_a_run_that_does_not_happen_leaves_the_report_as_it_was(tmp_path: Path) 
     old.write_text("{}")
 
     # There are no credentials.
-    assert aws_check.main(["run", "--json", str(old)]) == 2
-    assert aws_check.main(["run", "--json", str(new)]) == 2
+    assert command_line.main(["run", "--json", str(old)]) == 2
+    assert command_line.main(["run", "--json", str(new)]) == 2
 
     assert old.read_text() == "{}"
     assert not new.exists()
