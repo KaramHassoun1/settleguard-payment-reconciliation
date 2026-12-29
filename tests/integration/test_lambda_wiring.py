@@ -12,6 +12,7 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
+import entrypoints
 from adapters import aws as clients
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
@@ -63,7 +64,10 @@ class Deployment:
         for name in ("s3_client", "sqs_client", "dynamodb_client"):
             monkeypatch.setattr(clients, name, self._counted(name, getattr(clients, name)))
 
-        monkeypatch.delitem(sys.modules, LAMBDAS, raising=False)
+        # Both, as the wiring keeps what it has built. The package holds each module as well.
+        for name in ("lambdas", "lambda_wiring"):
+            monkeypatch.delitem(sys.modules, f"entrypoints.{name}", raising=False)
+            monkeypatch.delattr(entrypoints, name, raising=False)
         self.functions: ModuleType = importlib.import_module(LAMBDAS)
 
     def _counted(self, name: str, build: Callable[[], Any]) -> Callable[[], Any]:

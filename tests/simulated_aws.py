@@ -19,6 +19,7 @@ from application.ports import (
     MessageSender,
     OutgoingMessage,
 )
+from application.use_cases.split_file import SplitFile
 from entrypoints.lambdas import (
     BatchResponse,
     SqsEvent,
@@ -27,7 +28,7 @@ from entrypoints.lambdas import (
     handle_files,
     handle_parts,
 )
-from tests.assembly import AnyFactStore, AnyLedger
+from tests.assembly import AnyFactStore, AnyLedger, deliver_event, deliver_part
 
 MAX_RECEIVES = 5
 
@@ -287,32 +288,15 @@ class Pipeline:
         self.events = queue("events", self.events_dead_letters)
         self.parts = queue("parts", self.parts_dead_letters)
         self._inbox = InMemoryFiles()
+        split_file = SplitFile(self._inbox, self.events, self.events_dead_letters)
+        record = deliver_event(
+            facts, self.events, self.parts, self.events_dead_letters, facts_per_part
+        )
+        post = deliver_part(facts, ledger, self.parts_dead_letters, workers)
         self._functions = [
-            _Function(
-                self.files,
-                1,
-                lambda event: handle_files(
-                    event, self._inbox, self.events, self.events_dead_letters
-                ),
-            ),
-            _Function(
-                self.events,
-                10,
-                lambda event: handle_events(
-                    event,
-                    facts,
-                    self.events,
-                    self.parts,
-                    self.events_dead_letters,
-                    workers,
-                    facts_per_part,
-                ),
-            ),
-            _Function(
-                self.parts,
-                1,
-                lambda event: handle_parts(event, facts, ledger, self.parts_dead_letters, workers),
-            ),
+            _Function(self.files, 1, lambda event: handle_files(event, split_file)),
+            _Function(self.events, 10, lambda event: handle_events(event, record, workers)),
+            _Function(self.parts, 1, lambda event: handle_parts(event, post)),
         ]
         self.files.send([OutgoingMessage(S3_TEST_MESSAGE)])
 

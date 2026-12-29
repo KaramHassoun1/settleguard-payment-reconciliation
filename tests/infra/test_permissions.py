@@ -12,6 +12,7 @@ from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import to_json
 from entrypoints.lambdas import SqsEvent, handle_events, handle_parts
 from synthetic.generator import generate
+from tests.assembly import deliver_event, deliver_part
 from tests.fakes import RecordingSender, facts_of
 from tests.infra.synthesized import SynthesizedStack
 from tests.simulated_aws import sqs_record
@@ -61,16 +62,16 @@ def test_the_roles_allow_exactly_the_calls_that_the_handlers_make(
     ledger = DynamoLedger(parts_client, table_name)
     waiting, parts, dead_letters = RecordingSender(), RecordingSender(), RecordingSender()
     data = generate(1, 20)
+    record = deliver_event(facts, waiting, parts, dead_letters)
+    post = deliver_part(facts_for_parts, ledger, dead_letters)
 
     # A window with every kind of problem. Then everything again, as SQS may deliver it twice.
     for _ in range(2):
         for events in ([data.close], facts_of(data), [data.close]):
-            response = handle_events(
-                batch([to_json(event) for event in events]), facts, waiting, parts, dead_letters
-            )
+            response = handle_events(batch([to_json(event) for event in events]), record)
             assert response == {"batchItemFailures": []}
         bodies = [message.body for message in parts.messages]
-        response = handle_parts(batch(bodies), facts_for_parts, ledger, dead_letters)
+        response = handle_parts(batch(bodies), post)
         assert response == {"batchItemFailures": []}
 
     # The first close event came too early, and the window was posted.

@@ -24,6 +24,7 @@ from adapters.sqlite.queue import SqliteQueue
 from application.parts import Part
 from application.ports import MessageSender, OutgoingMessage
 from entrypoints.lambdas import BatchResponse, SqsEvent, handle_events, handle_parts
+from tests.assembly import deliver_event, deliver_part
 from tests.simulated_aws import sqs_record
 
 EVENTS = "events.db"
@@ -97,13 +98,10 @@ def main(queues: Path, table: str, crash_point: str, nth: int) -> None:
         to_parts = QueueSender(queues / PARTS, lambda: reach("after_send"))
         set_aside = QueueSender(queues / DEAD_LETTERS)
         # One thread, so that the nth call is the same one on every run.
-        consume(
-            events,
-            lambda event: handle_events(
-                event, facts, to_events, to_parts, set_aside, 1, FACTS_PER_PART
-            ),
-        )
-        consume(parts, lambda event: handle_parts(event, facts, ledger, set_aside, workers=1))
+        record = deliver_event(facts, to_events, to_parts, set_aside, FACTS_PER_PART)
+        post = deliver_part(facts, ledger, set_aside, workers=1)
+        consume(events, lambda event: handle_events(event, record, workers=1))
+        consume(parts, lambda event: handle_parts(event, post))
     print(json.dumps(calls))
 
 

@@ -8,6 +8,8 @@ from application.parts import FACTS_PER_PART
 from application.ports import MessageQueue, MessageSender
 from application.use_cases.close_in_parts import CloseInParts
 from application.use_cases.close_window import CloseWindow
+from application.use_cases.deliver_event import DeliverEvent
+from application.use_cases.deliver_part import DeliverPart
 from application.use_cases.drain_queue import DrainQueue
 from application.use_cases.handle_event import HandleEvent
 from application.use_cases.post_part import PostPart
@@ -30,6 +32,24 @@ def close_in_parts(
 
 def post_part(facts: AnyFactStore, ledger: AnyLedger, workers: int = 8) -> PostPart:
     return PostPart(facts, facts, facts, ledger, ledger, workers)
+
+
+def deliver_event(
+    facts: AnyFactStore,
+    events: MessageSender,
+    parts: MessageSender,
+    dead_letters: MessageSender,
+    facts_per_part: int = FACTS_PER_PART,
+) -> DeliverEvent:
+    """For a function with a time limit, which closes each window in parts."""
+    close = close_in_parts(facts, parts, facts_per_part)
+    return DeliverEvent(HandleEvent(RecordFact(facts), close), events, dead_letters)
+
+
+def deliver_part(
+    facts: AnyFactStore, ledger: AnyLedger, dead_letters: MessageSender, workers: int = 8
+) -> DeliverPart:
+    return DeliverPart(post_part(facts, ledger, workers), dead_letters)
 
 
 def drain_queue(

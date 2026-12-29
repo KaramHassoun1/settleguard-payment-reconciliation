@@ -113,14 +113,6 @@ class LedgerReader(Protocol):
         ...
 
 
-class FactStore(FactRecorder, WindowState, FactReader, PartProgress, Protocol):
-    """Every role of the fact store, for a handler that takes them as one."""
-
-
-class Ledger(JournalWriter, ExceptionWriter, LedgerReader, Protocol):
-    """Every role of the ledger, for a handler that takes them as one."""
-
-
 @dataclass(frozen=True, slots=True)
 class OutgoingMessage:
     body: str

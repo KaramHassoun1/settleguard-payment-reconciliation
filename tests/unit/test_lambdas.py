@@ -12,6 +12,7 @@ from application.codec import part_to_json, to_json
 from application.parts import Part
 from application.ports import AddResult, Fact, OutgoingMessage, PostResult
 from application.use_cases.deliver_event import WAITS, wait_seconds
+from application.use_cases.split_file import SplitFile
 from domain.events import PaymentCaptured, WindowClosed
 from domain.journal import Entry
 from domain.refs import make_ref
@@ -23,6 +24,7 @@ from entrypoints.lambdas import (
     handle_files,
     handle_parts,
 )
+from tests.assembly import deliver_event, deliver_part
 from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, stored
 from tests.simulated_aws import S3_TEST_MESSAGE, InMemoryFiles, notification, sqs_record
 
@@ -64,15 +66,16 @@ class Function:
         self.dead_letters = RecordingSender()
 
     def split(self, *bodies: str) -> BatchResponse:
-        return handle_files(event(bodies), self.files, self.events, self.dead_letters)
+        split_file = SplitFile(self.files, self.events, self.dead_letters)
+        return handle_files(event(bodies), split_file)
 
     def record(self, *records: SqsRecord) -> BatchResponse:
-        return handle_events(
-            {"Records": list(records)}, self.facts, self.events, self.parts, self.dead_letters
-        )
+        deliver = deliver_event(self.facts, self.events, self.parts, self.dead_letters)
+        return handle_events({"Records": list(records)}, deliver)
 
     def post(self, *bodies: str) -> BatchResponse:
-        return handle_parts(event(bodies), self.facts, self.ledger, self.dead_letters)
+        deliver = deliver_part(self.facts, self.ledger, self.dead_letters)
+        return handle_parts(event(bodies), deliver)
 
 
 def records(bodies: Iterable[str]) -> list[SqsRecord]:

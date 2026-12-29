@@ -93,6 +93,16 @@ type = "forbidden"
 source_modules = ["synthetic"]
 forbidden_modules = ["application"]
 
+# The modules listed here are handed what they work on. They may reach adapters through their
+# wiring. The one exception is `created_names` in lambdas, which reads the message format of S3.
+[[tool.importlinter.contracts]]
+name = "Only wiring chooses adapters"
+type = "forbidden"
+source_modules = ["entrypoints.lambdas"]
+forbidden_modules = ["adapters"]
+allow_indirect_imports = true
+ignored_imports = ["entrypoints.lambdas -> adapters.s3.files"]
+
 [dependency-groups]
 dev = [
     "boto3-stubs[cloudformation,cloudwatch,dynamodb,logs,resourcegroupstaggingapi,s3,sqs]>=1.45.8",
