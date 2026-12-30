@@ -210,9 +210,16 @@ npx cdk deploy SettleGuard -c alert_email=<address>
 
 It lists the permissions it will create and asks whether to deploy. The list has a part for each
 stack. The first two, `SettleGuard` itself and `Storage`, say
-`There were no security-related changes`, because all permissions are in the other three. Answer
-`y`. It should end with `✅  SettleGuard` and seven outputs, from `EventsDeadLettersUrl` to
-`TableName`.
+`There were no security-related changes`, because all permissions are in the other three. If they
+are listed, answer `y`. It should end with `✅  SettleGuard` and seven outputs, from
+`EventsDeadLettersUrl` to `TableName`.
+
+If no permissions are listed before the question, answer `n`, because an update of the CDK may have
+changed what the command shows. List them with:
+
+```sh
+npx cdk diff SettleGuard --security-only --method=template -c alert_email=<address>
+```
 
 If it asks whether the environment has been bootstrapped, do step 1 in this Region. If it fails for
 another reason, it names the resource and the cause. Delete what was created with step 5, and try
@@ -283,10 +290,12 @@ npx cdk destroy SettleGuard -c alert_email=<address>
 ```
 
 Answer `y`. It should end with `✅  SettleGuard: destroyed`. If it fails, run it again. It names the
-resource that could not be deleted. The nested stacks are deleted one after the other, so those that
-come later are then still there too. If it says `not deployed, nothing to destroy`, the stack is
-already deleted, or you are in another account or Region than the one you deployed to. Compare them
-with step 1 before you go on:
+resource that could not be deleted. The nested stacks are deleted one after the other, in the order
+`SplitFiles`, `RecordEvents`, `PostParts`, `Storage`. If one cannot be deleted, those after it are
+still there too.
+
+If it says `not deployed, nothing to destroy`, the stack is already deleted, or you are in another
+account or Region than the one you deployed to. Compare them with step 1 before you go on:
 
 ```sh
 aws sts get-caller-identity

@@ -173,7 +173,7 @@ The reasons behind these choices are in the
 | `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
 | `src/synthetic` | Seeded data generator with an answer key | `domain` |
 | `src/entrypoints` | The Lambda handlers, the benchmark, the check of a deployed stack, and the wiring that connects them to the adapters | All of the above |
-| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints`, for the names of the handlers and of their environment variables |
+| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints.lambdas`, for the handlers, the names of their environment variables, and types |
 | `infra/local` | Docker Compose file for DynamoDB Local | |
 
 `uv run lint-imports` fails if an import in `src` points outwards, if `domain` or `application`

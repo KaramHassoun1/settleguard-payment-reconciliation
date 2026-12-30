@@ -183,11 +183,14 @@ where different teams own the parts. CloudFormation advises to [divide by lifecy
 ownership](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/best-practices.html#organizingstacks).
 
 **The table apart from the functions.** Moving or renaming the code of a function never replaces the
-table. AWS
-[gives the same advice](https://docs.aws.amazon.com/cdk/v2/guide/best-practices.html#best-practices-apps-separate)
-for everything that holds data. The inbox is an exception. The bucket names the queue, and the
-function names the bucket, so in two sub-stacks they would wait for each other. CloudFormation
-refuses that, but `cdk synth` only warns, so `test_no_sub_stacks_wait_for_each_other` looks for it.
+table. AWS advises to
+[keep data in a separate stack](https://docs.aws.amazon.com/cdk/v2/guide/best-practices.html#best-practices-apps-separate),
+which also protects it when the rest is deleted. A sub-stack does not do that:
+`cdk destroy SettleGuard` deletes the table too, on purpose.
+
+The inbox is not with the table. The bucket names the queue, and the function names the bucket, so
+in two sub-stacks they would wait for each other. CloudFormation refuses that, but `cdk synth` only
+warns, so `test_no_sub_stacks_wait_for_each_other` looks for it.
 
 **One deployment.** Rejected: a stack of its own for each part. `cdk destroy SettleGuard` would no
 longer remove everything.
@@ -197,7 +200,7 @@ longer remove everything.
 and all resources would fit into one stack. Sub-stacks group them in the AWS console. The price:
 
 - The names of the resources are longer, because they contain the name of the sub-stack.
-- A deployment is slower, because one sub-stack waits for the other.
+- A deployment should be slower, because each sub-stack waits for the one before it.
 - By default, `cdk deploy` looks for new permissions only in the template of `SettleGuard` itself.
   It finds none there, and starts without a list or a question. With `requireApproval` and
   `allowChange` in `infra/cdk/cdk.json` it lists those of the sub-stacks and asks.
@@ -234,5 +237,13 @@ The rules are in [CLAUDE.md](../CLAUDE.md#new-features). These places are easy t
   - a `max_concurrency` within the 10 for all functions. The present three use all of them, so one
     has to give some up.
   - in `.github/workflows/ci.yml`, its handler in the import of the built wheel
-  - in the tests, `SUB_STACKS` in `tests/infra/test_system_stack.py`, `NEEDED` in
-    `tests/integration/test_lambda_wiring.py`, and the list in `tests/unit/test_runtime_imports.py`
+  - in `tests/infra/test_system_stack.py`, its line in `SUB_STACKS`, its rights, settings and
+    environment, its output, and the numbers of functions and queues
+  - in `tests/integration/test_lambda_wiring.py`, `NEEDED`, and `QUEUES` if it adds a queue
+  - in `tests/integration/test_aws_check.py`, `DEAD_LETTERS`, and the seconds that a look at all
+    dead-letter queues takes in one test
+  - in `tests/infra/test_permissions.py`, its calls to the table, if it makes any
+  - in `tests/unit/test_runtime_imports.py`, the list of functions
+
+  A check fails if one of these places is forgotten, except for three: `ci.yml`,
+  `test_permissions.py` and `test_runtime_imports.py`.
