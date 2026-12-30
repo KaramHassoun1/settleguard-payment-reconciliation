@@ -198,9 +198,9 @@ and all resources would fit into one stack. Sub-stacks group them in the AWS con
 
 - The names of the resources are longer, because they contain the name of the sub-stack.
 - A deployment is slower, because one sub-stack waits for the other.
-- `cdk deploy` starts without listing the permissions and without a question, because it looks for
-  them only in the template of `SettleGuard` itself. Another command
-  [shows them](aws.md#3-deploy-the-system).
+- By default, `cdk deploy` looks for new permissions only in the template of `SettleGuard` itself.
+  It finds none there, and starts without a list or a question. With `requireApproval` and
+  `allowChange` in `infra/cdk/cdk.json` it lists those of the sub-stacks and asks.
 - The tests have to join the templates, in `tests/infra/synthesized.py`.
 
 **Decide where a resource goes before it is deployed.** If a sub-stack is renamed later, or a

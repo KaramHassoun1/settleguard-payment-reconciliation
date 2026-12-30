@@ -2,6 +2,8 @@
   "app": "uv run --project ../.. python app.py",
   "versionReporting": false,
   "notices": false,
+  "requireApproval": "any-change",
+  "allowChange": ["any-change=AWS::CDK::Metadata"],
   "context": {
     "cli-telemetry": false
   }

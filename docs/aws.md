@@ -178,9 +178,12 @@ In `infra/cdk`:
 npx cdk deploy SettleGuardBudget -c alert_email=<address>
 ```
 
-It should end with `✅  SettleGuardBudget`. The budget is $10 a month, with an email at 25%, 50% and
-100%. It also counts what free credits pay for, which would otherwise hide the spending. For another
-amount add `-c monthly_usd=<whole dollars>`, now and whenever you deploy this stack again.
+It shows the budget as a new resource and asks whether to deploy. Answer `y`. It should end with
+`✅  SettleGuardBudget`. Every later `cdk deploy` that changes something asks in the same way.
+
+The budget is $10 a month, with an email at 25%, 50% and 100%. It also counts what free credits pay
+for, which would otherwise hide the spending. For another amount add
+`-c monthly_usd=<whole dollars>`, now and whenever you deploy this stack again.
 
 **Confirm the address.** AWS sends budget emails only to
 [verified addresses](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-email-recipients.html).
@@ -199,20 +202,17 @@ Do not go on until it is `Active`.
 
 ### 3. Deploy the system
 
-**The deploy command starts at once, without a question.** It asks only about new permissions in
-`SettleGuard` itself, and all of them are in the nested stacks. To read them first, in `infra/cdk`:
-
-```sh
-npx cdk diff SettleGuard --security-only --method=template -c alert_email=<address>
-```
-
-This lists the permissions of each nested stack and changes nothing. Then, in the same folder:
+In `infra/cdk`:
 
 ```sh
 npx cdk deploy SettleGuard -c alert_email=<address>
 ```
 
-It should end with `✅  SettleGuard` and seven outputs, from `EventsDeadLettersUrl` to `TableName`.
+It lists the permissions it will create and asks whether to deploy. The list has a part for each
+stack. The first two, `SettleGuard` itself and `Storage`, say
+`There were no security-related changes`, because all permissions are in the other three. Answer
+`y`. It should end with `✅  SettleGuard` and seven outputs, from `EventsDeadLettersUrl` to
+`TableName`.
 
 If it asks whether the environment has been bootstrapped, do step 1 in this Region. If it fails for
 another reason, it names the resource and the cause. Delete what was created with step 5, and try

@@ -34,7 +34,8 @@ from tests.infra.synthesized import (
 if TYPE_CHECKING:
     from aws_cdk.cx_api import CloudAssembly
 
-SRC = Path(__file__).parents[2] / "src"
+ROOT = Path(__file__).parents[2]
+SRC = ROOT / "src"
 
 # The sub-stack of each function.
 SUB_STACKS = {
@@ -114,6 +115,26 @@ def test_sub_stacks_are_deleted_with_the_system(system: SynthesizedStack) -> Non
     for id, stack in stacks.items():
         for policy in ("DeletionPolicy", "UpdateReplacePolicy"):
             assert stack.get(policy, "Delete") == "Delete", f"{id} outlives the system"
+
+
+def test_a_deployment_lists_the_permissions_and_asks_before_it_starts(
+    system: SynthesizedStack, budget: SynthesizedStack
+) -> None:
+    # By default `cdk deploy` looks for permissions only in the parent, which has none, and starts
+    # without a question. It asks with `any-change`, and with an `allowChange` for that check it
+    # reads the sub-stacks and lists their permissions. Tried with version 2.1152.0 of the command.
+    options = json.loads((ROOT / "infra/cdk/cdk.json").read_text())
+    assert options["requireApproval"] == "any-change"
+    [allowed] = options["allowChange"]
+    check, _, type = allowed.partition("=")
+    assert check == "any-change"
+
+    # The entry must allow nothing, so it names a type that is in no template. The command would add
+    # it for its version report, which the templates of the tests never have.
+    assert type == "AWS::CDK::Metadata"
+    assert options["versionReporting"] is False
+    for stack in (system, budget):
+        assert type not in {resource["Type"] for resource in stack.template["Resources"].values()}
 
 
 def test_no_vpc_nat_gateway_or_provisioned_capacity(system: SynthesizedStack) -> None:
