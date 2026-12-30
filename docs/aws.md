@@ -221,9 +221,9 @@ changed what the command shows. List them with:
 npx cdk diff SettleGuard --security-only --method=template -c alert_email=<address>
 ```
 
-If it asks whether the environment has been bootstrapped, do step 1 in this Region. If it fails for
-another reason, it names the resource and the cause. Delete what was created with step 5, and try
-again once the cause is fixed.
+If the deployment asks whether the environment has been bootstrapped, do step 1 in this Region. If
+the deployment fails for another reason, it names the resource and the cause. Delete what was
+created with step 5, and try again once the cause is fixed.
 
 **Confirm the alerts.** AWS sends a second email, to confirm the subscription to the alarms. Without
 that, no alarm reaches you. This is needed after every new deploy, and within 48 hours. To check:
