@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from entrypoints.aws_check import stack as deployed_stack
 from entrypoints.bench import report as bench_report
 from entrypoints.lambdas import settings
 from entrypoints.lambdas.post_parts import wiring as post_parts_wiring
@@ -63,6 +64,27 @@ def test_the_data_and_each_function_have_a_sub_stack(system: SynthesizedStack) -
     assert system.sub_stacks["Storage"] == {table}
     types = {resource["Type"] for resource in system.parent["Resources"].values()}
     assert types == {"AWS::SNS::Topic", "AWS::SNS::Subscription", SUB_STACK}
+
+
+def test_the_system_has_these_types_of_resources_and_no_others(system: SynthesizedStack) -> None:
+    # The other tests look at the types they know, and would not notice a user with an access key.
+    types = {resource["Type"] for resource in system.template["Resources"].values()}
+    assert types == {
+        "AWS::CloudWatch::Alarm",
+        "AWS::DynamoDB::Table",
+        "AWS::IAM::Role",
+        "AWS::Lambda::EventSourceMapping",
+        "AWS::Lambda::Function",
+        "AWS::Logs::LogGroup",
+        "AWS::S3::Bucket",
+        "AWS::S3::BucketPolicy",
+        "AWS::SNS::Subscription",
+        "AWS::SNS::Topic",
+        "AWS::SQS::Queue",
+        "AWS::SQS::QueuePolicy",
+        # Empties the bucket, so that it can be deleted.
+        "Custom::S3AutoDeleteObjects",
+    }
 
 
 def test_a_function_is_in_one_sub_stack_with_its_queues_role_logs_and_alarm(
@@ -117,7 +139,7 @@ def test_sub_stacks_are_deleted_with_the_system(system: SynthesizedStack) -> Non
             assert stack.get(policy, "Delete") == "Delete", f"{id} outlives the system"
 
 
-def test_a_deployment_lists_the_permissions_and_asks_before_it_starts(
+def test_the_deploy_command_is_set_to_list_the_permissions_and_ask(
     system: SynthesizedStack, budget: SynthesizedStack
 ) -> None:
     # By default `cdk deploy` looks for permissions only in the parent, which has none, and starts
@@ -488,6 +510,8 @@ def test_each_role_allows_what_its_function_needs_and_nothing_else(
             (arn(parts_dead_letters), SEND),
         ],
     }
+    # The loop would pass over a function that is not written out here.
+    assert set(expected) == set(FUNCTIONS)
     for function, rights in expected.items():
         _, properties = system.functions()[function]
         logs = arn(properties["LoggingConfig"]["LogGroup"]["Ref"])
@@ -578,6 +602,14 @@ def test_the_outputs_name_what_the_aws_check_needs(system: SynthesizedStack) -> 
         "EventsQueueUrl": ref(system.queue("record_events")),
         "PartsQueueUrl": ref(system.queue("post_parts")),
     }
+
+
+def test_the_aws_check_looks_at_every_dead_letter_queue(system: SynthesizedStack) -> None:
+    # It would report that there are no dead letters without having looked at a queue left out here.
+    outputs = system.template["Outputs"]
+    watched = [outputs[name]["Value"] for name in deployed_stack.DEAD_LETTER_OUTPUTS]
+    expected = [ref(system.dead_letters(function)) for function in FUNCTIONS]
+    assert sorted(watched, key=key) == sorted(expected, key=key)
 
 
 def test_the_system_stack_is_tagged(system: SynthesizedStack) -> None:

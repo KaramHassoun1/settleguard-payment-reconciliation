@@ -1,6 +1,7 @@
 """The functions as Lambda calls them: use cases built from the environment, once per process."""
 
 import importlib
+import pkgutil
 import sys
 from collections import Counter
 from collections.abc import Callable
@@ -152,6 +153,11 @@ def test_what_can_never_work_goes_to_the_dead_letters_of_its_queue(deployment: D
     deployment.call("post_parts", sqs_record("m2", "not a part"))
     [part] = deployment.receive("parts-dead-letters")
     assert part["body"] == "not a part"
+
+
+def test_the_tests_here_know_every_function() -> None:
+    modules = pkgutil.iter_modules(importlib.import_module(LAMBDAS).__path__)
+    assert {module.name for module in modules if module.ispkg} == set(NEEDED)
 
 
 @pytest.mark.parametrize("function", NEEDED)
