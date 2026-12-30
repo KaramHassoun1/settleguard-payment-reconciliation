@@ -1,10 +1,10 @@
 """The functions as Lambda calls them: use cases built from the environment, once per process."""
 
 import importlib
+import pkgutil
 import sys
 from collections import Counter
 from collections.abc import Callable
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -64,11 +64,15 @@ class Deployment:
         for name in ("s3_client", "sqs_client", "dynamodb_client"):
             monkeypatch.setattr(clients, name, self._counted(name, getattr(clients, name)))
 
-        # Both, as the wiring keeps what it has built. The package holds each module as well.
-        for name in ("lambdas", "lambda_wiring"):
-            monkeypatch.delitem(sys.modules, f"entrypoints.{name}", raising=False)
-            monkeypatch.delattr(entrypoints, name, raising=False)
-        self.functions: ModuleType = importlib.import_module(LAMBDAS)
+        # All of them, as the wiring keeps what it has built. `entrypoints` also holds `lambdas` as
+        # an attribute, which has to go too.
+        for module in [name for name in sys.modules if f"{name}.".startswith(f"{LAMBDAS}.")]:
+            monkeypatch.delitem(sys.modules, module)
+        monkeypatch.delattr(entrypoints, "lambdas", raising=False)
+        self.handlers: dict[str, Callable[[Any, object], Any]] = {
+            name: getattr(importlib.import_module(f"{LAMBDAS}.{name}.handler"), name)
+            for name in NEEDED
+        }
 
     def _counted(self, name: str, build: Callable[[], Any]) -> Callable[[], Any]:
         def counted() -> Any:
@@ -79,7 +83,7 @@ class Deployment:
 
     def call(self, function: str, *messages: Any) -> None:
         """Pass one batch to a function, which has to acknowledge all of it."""
-        response = getattr(self.functions, function)({"Records": list(messages)}, None)
+        response = self.handlers[function]({"Records": list(messages)}, None)
         assert response == {"batchItemFailures": []}
 
     def upload(self, name: str, events: list[Event]) -> None:
@@ -149,6 +153,11 @@ def test_what_can_never_work_goes_to_the_dead_letters_of_its_queue(deployment: D
     deployment.call("post_parts", sqs_record("m2", "not a part"))
     [part] = deployment.receive("parts-dead-letters")
     assert part["body"] == "not a part"
+
+
+def test_the_tests_here_know_every_function() -> None:
+    modules = pkgutil.iter_modules(importlib.import_module(LAMBDAS).__path__)
+    assert {module.name for module in modules if module.ispkg} == set(NEEDED)
 
 
 @pytest.mark.parametrize("function", NEEDED)

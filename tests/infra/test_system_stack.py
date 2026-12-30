@@ -1,5 +1,7 @@
 """The rules that keep the stack cheap, safe and easy to remove, checked on its template."""
 
+from __future__ import annotations
+
 import importlib
 import inspect
 import json
@@ -7,21 +9,154 @@ from collections.abc import Callable
 from fnmatch import fnmatchcase
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from entrypoints import lambda_wiring
+from entrypoints.aws_check import stack as deployed_stack
 from entrypoints.bench import report as bench_report
-from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack, arn, as_list, key, names_in, ref
+from entrypoints.lambdas import settings
+from entrypoints.lambdas.post_parts import wiring as post_parts_wiring
+from entrypoints.lambdas.record_events import wiring as record_events_wiring
+from entrypoints.lambdas.split_files import wiring as split_files_wiring
+from tests.infra.synthesized import (
+    ALERT_EMAIL,
+    SUB_STACK,
+    SynthesizedStack,
+    arn,
+    as_list,
+    dependencies_in,
+    key,
+    names_in,
+    ref,
+    sub_stacks_in,
+)
 
-SRC = Path(__file__).parents[2] / "src"
+if TYPE_CHECKING:
+    from aws_cdk.cx_api import CloudAssembly
 
-FUNCTIONS = ("split_files", "record_events", "post_parts")
+ROOT = Path(__file__).parents[2]
+SRC = ROOT / "src"
+
+# The sub-stack of each function.
+SUB_STACKS = {
+    "split_files": "SplitFiles",
+    "record_events": "RecordEvents",
+    "post_parts": "PostParts",
+}
+FUNCTIONS = tuple(SUB_STACKS)
 
 # What a function uses to receive from its own queue and to send to another.
 RECEIVE = {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"}
 SEND = {"sqs:SendMessage"}
+
+
+def test_the_app_describes_no_stack_that_the_tests_do_not_read(assembly: CloudAssembly) -> None:
+    # A sub-stack written as `cdk.Stack` and not `cdk.NestedStack` becomes a stack of its own, and
+    # nothing here would look into it. `stacks` would leave out those in a `cdk.Stage`.
+    names = {stack.stack_name for stack in assembly.stacks_recursively}
+    assert names == {"SettleGuard", "SettleGuardBudget"}
+
+
+def test_the_data_and_each_function_have_a_sub_stack(system: SynthesizedStack) -> None:
+    assert set(system.sub_stacks) == {"Storage", *SUB_STACKS.values()}
+    table, _ = system.only("AWS::DynamoDB::Table")
+    assert system.sub_stacks["Storage"] == {table}
+    types = {resource["Type"] for resource in system.parent["Resources"].values()}
+    assert types == {"AWS::SNS::Topic", "AWS::SNS::Subscription", SUB_STACK}
+
+
+def test_the_system_has_these_types_of_resources_and_no_others(system: SynthesizedStack) -> None:
+    # The other tests look at the types they know, and would not notice a user with an access key.
+    types = {resource["Type"] for resource in system.template["Resources"].values()}
+    assert types == {
+        "AWS::CloudWatch::Alarm",
+        "AWS::DynamoDB::Table",
+        "AWS::IAM::Role",
+        "AWS::Lambda::EventSourceMapping",
+        "AWS::Lambda::Function",
+        "AWS::Logs::LogGroup",
+        "AWS::S3::Bucket",
+        "AWS::S3::BucketPolicy",
+        "AWS::SNS::Subscription",
+        "AWS::SNS::Topic",
+        "AWS::SQS::Queue",
+        "AWS::SQS::QueuePolicy",
+        # Empties the bucket, so that it can be deleted.
+        "Custom::S3AutoDeleteObjects",
+    }
+
+
+def test_a_function_is_in_one_sub_stack_with_its_queues_role_logs_and_alarm(
+    system: SynthesizedStack,
+) -> None:
+    for function, sub_stack in SUB_STACKS.items():
+        id, properties = system.functions()[function]
+        dead_letters = system.dead_letters(function)
+        [source] = [
+            name
+            for name, source in system.resources("AWS::Lambda::EventSourceMapping").items()
+            if source["FunctionName"] == ref(id)
+        ]
+        watched = {"Name": "QueueName", "Value": {"Fn::GetAtt": [dead_letters, "QueueName"]}}
+        [alarm] = [
+            name
+            for name, alarm in system.resources("AWS::CloudWatch::Alarm").items()
+            if alarm["Dimensions"] == [watched]
+        ]
+        assert system.sub_stacks[sub_stack] >= {
+            id,
+            system.queue(function),
+            dead_letters,
+            system.role(function),
+            properties["LoggingConfig"]["LogGroup"]["Ref"],
+            source,
+            alarm,
+        }
+
+
+def test_the_inbox_is_in_the_sub_stack_of_the_function_that_reads_it(
+    system: SynthesizedStack,
+) -> None:
+    bucket, _ = system.only("AWS::S3::Bucket")
+    assert bucket in system.sub_stacks["SplitFiles"]
+
+
+def test_no_sub_stacks_wait_for_each_other(system: SynthesizedStack) -> None:
+    dependencies = dependencies_in(system.parent)
+    stacks = sub_stacks_in(system.parent)
+    # They do refer to each other, so there is something to look at.
+    assert any(dependencies[id] & set(stacks) for id in stacks)
+    # CloudFormation would refuse them, but only when the stack is deployed. Raises CycleError.
+    TopologicalSorter(dependencies).prepare()
+
+
+def test_sub_stacks_are_deleted_with_the_system(system: SynthesizedStack) -> None:
+    stacks = sub_stacks_in(system.parent)
+    assert stacks
+    for id, stack in stacks.items():
+        for policy in ("DeletionPolicy", "UpdateReplacePolicy"):
+            assert stack.get(policy, "Delete") == "Delete", f"{id} outlives the system"
+
+
+def test_the_deploy_command_is_set_to_list_the_permissions_and_ask(
+    system: SynthesizedStack, budget: SynthesizedStack
+) -> None:
+    # By default `cdk deploy` looks for permissions only in the parent, which has none, and starts
+    # without a question. It asks with `any-change`, and with an `allowChange` for that check it
+    # reads the sub-stacks and lists their permissions. Tried with version 2.1152.0 of the command.
+    options = json.loads((ROOT / "infra/cdk/cdk.json").read_text())
+    assert options["requireApproval"] == "any-change"
+    [allowed] = options["allowChange"]
+    check, _, type = allowed.partition("=")
+    assert check == "any-change"
+
+    # The entry must allow nothing, so it names a type that is in no template. The command would add
+    # it for its version report, which the templates of the tests never have.
+    assert type == "AWS::CDK::Metadata"
+    assert options["versionReporting"] is False
+    for stack in (system, budget):
+        assert type not in {resource["Type"] for resource in stack.template["Resources"].values()}
 
 
 def test_no_vpc_nat_gateway_or_provisioned_capacity(system: SynthesizedStack) -> None:
@@ -375,6 +510,8 @@ def test_each_role_allows_what_its_function_needs_and_nothing_else(
             (arn(parts_dead_letters), SEND),
         ],
     }
+    # The loop would pass over a function that is not written out here.
+    assert set(expected) == set(FUNCTIONS)
     for function, rights in expected.items():
         _, properties = system.functions()[function]
         logs = arn(properties["LoggingConfig"]["LogGroup"]["Ref"])
@@ -396,9 +533,9 @@ def test_each_function_has_its_own_role_without_managed_policies(system: Synthes
 @pytest.mark.parametrize(
     ("function", "wiring"),
     [
-        ("split_files", lambda_wiring.split_file),
-        ("record_events", lambda_wiring.deliver_event),
-        ("post_parts", lambda_wiring.deliver_part),
+        ("split_files", split_files_wiring.split_file),
+        ("record_events", record_events_wiring.deliver_event),
+        ("post_parts", post_parts_wiring.deliver_part),
     ],
     ids=FUNCTIONS,
 )
@@ -413,20 +550,20 @@ def test_functions_get_the_environment_the_handlers_read(
     table, _ = system.only("AWS::DynamoDB::Table")
     # The URL of a queue is what a reference to it gives.
     resources = {
-        lambda_wiring.INBOX_BUCKET: ref(bucket),
-        lambda_wiring.TABLE_NAME: ref(table),
-        lambda_wiring.EVENTS_QUEUE_URL: ref(system.queue("record_events")),
-        lambda_wiring.EVENTS_DEAD_LETTERS_URL: ref(system.dead_letters("record_events")),
-        lambda_wiring.PARTS_QUEUE_URL: ref(system.queue("post_parts")),
-        lambda_wiring.PARTS_DEAD_LETTERS_URL: ref(system.dead_letters("post_parts")),
+        settings.INBOX_BUCKET: ref(bucket),
+        settings.TABLE_NAME: ref(table),
+        settings.EVENTS_QUEUE_URL: ref(system.queue("record_events")),
+        settings.EVENTS_DEAD_LETTERS_URL: ref(system.dead_letters("record_events")),
+        settings.PARTS_QUEUE_URL: ref(system.queue("post_parts")),
+        settings.PARTS_DEAD_LETTERS_URL: ref(system.dead_letters("post_parts")),
     }
     read = []
 
-    def setting(name: str) -> str:
+    def read_setting(name: str) -> str:
         read.append(name)
         return "set"
 
-    monkeypatch.setattr(lambda_wiring, "_setting", setting)
+    monkeypatch.setattr(settings, "read", read_setting)
     # Past the cache, which would keep this use case for the tests that follow.
     build: Callable[[], object] = wiring.__wrapped__
     build()
@@ -437,7 +574,7 @@ def test_functions_get_the_environment_the_handlers_read(
 
 def test_every_handler_name_is_a_real_function(system: SynthesizedStack) -> None:
     for name, (_, properties) in system.functions().items():
-        assert properties["Handler"] == f"entrypoints.lambdas.{name}"
+        assert properties["Handler"] == f"entrypoints.lambdas.{name}.handler.{name}"
         module, _, attribute = properties["Handler"].rpartition(".")
         assert inspect.isfunction(getattr(importlib.import_module(module), attribute))
 
@@ -465,6 +602,14 @@ def test_the_outputs_name_what_the_aws_check_needs(system: SynthesizedStack) -> 
         "EventsQueueUrl": ref(system.queue("record_events")),
         "PartsQueueUrl": ref(system.queue("post_parts")),
     }
+
+
+def test_the_aws_check_looks_at_every_dead_letter_queue(system: SynthesizedStack) -> None:
+    # It would report that there are no dead letters without having looked at a queue left out here.
+    outputs = system.template["Outputs"]
+    watched = [outputs[name]["Value"] for name in deployed_stack.DEAD_LETTER_OUTPUTS]
+    expected = [ref(system.dead_letters(function)) for function in FUNCTIONS]
+    assert sorted(watched, key=key) == sorted(expected, key=key)
 
 
 def test_the_system_stack_is_tagged(system: SynthesizedStack) -> None:

@@ -54,7 +54,7 @@ To deploy the stack on AWS, follow [docs/aws.md](docs/aws.md). It costs money.
 | A worker killed with SIGKILL and restarted gives the same ledger | `uv run pytest tests/proofs/test_crash.py` |
 | So does a Lambda handler that is killed and gets its message again | `uv run pytest tests/proofs/test_crash_in_parts.py` |
 | Many writers that get in each other's way give the same ledger | `uv run pytest tests/proofs/test_contention.py` |
-| The template of the AWS stack keeps the rules on cost, safety and teardown | `uv run pytest tests/infra` |
+| The templates of the AWS stacks keep the rules on cost, safety and teardown | `uv run pytest tests/infra` |
 | 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000` |
 
 "Same ledger" means an equal hash over every journal entry, payment status and exception.
@@ -143,7 +143,7 @@ flowchart TD
 
 `SplitFiles`, `RecordEvents` and `PostParts` are Lambda functions: code that AWS runs when a message
 arrives. S3 stores the files, and SQS queues carry the messages. No function runs while there is no
-work.
+work. Each function has a nested stack of its own, with its queue, and the table has another.
 
 **Posting in parts.** One call of `PostParts` may take 5 minutes, so a window is posted in parts of
 about 10,000 facts. A payment belongs to a part by a hash of its reference. The matcher decides each
@@ -160,8 +160,9 @@ succeed or has failed 5 times, and an alarm that sends an email. One bad message
 the others, except that its window waits if a fact is missing.
 
 The reasons behind these choices are in the
-[design of milestone 2](docs/design/milestone-2-aws-ingestion.md). For deployment, cost and
-operation see [docs/aws.md](docs/aws.md).
+[design of milestone 2](docs/design/milestone-2-aws-ingestion.md), and those for the nested stacks in
+[docs/architecture.md](docs/architecture.md#stacks-on-aws). For deployment, cost and operation see
+[docs/aws.md](docs/aws.md).
 
 ## Layers
 
@@ -172,12 +173,12 @@ operation see [docs/aws.md](docs/aws.md).
 | `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
 | `src/synthetic` | Seeded data generator with an answer key | `domain` |
 | `src/entrypoints` | The Lambda handlers, the benchmark, the check of a deployed stack, and the wiring that connects them to the adapters | All of the above |
-| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints`, for the names of the handlers and of their environment variables |
+| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints.lambdas`, for the handlers, the names of their environment variables, and types |
 | `infra/local` | Docker Compose file for DynamoDB Local | |
 
 `uv run lint-imports` fails if an import in `src` points outwards, if `domain` or `application`
-imports `boto3`, `botocore` or `sqlite3`, or if a module of `entrypoints` imports an adapter without
-being listed for it in `pyproject.toml`.
+imports `boto3`, `botocore` or `sqlite3`, if a module of `entrypoints` imports an adapter without
+being listed for it in `pyproject.toml`, or if one Lambda function imports the code of another.
 
 Each use case is a class that is given the interfaces it needs and no others. They are defined in
 `application/ports.py`, one for each role, such as `JournalWriter` or `FactReader`. Rules such as "a
@@ -189,8 +190,8 @@ The SQS and S3 adapters are tested against `moto`, which imitates both inside th
 The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
 around them differ, because the local queue is first in, first out, and SQS is not.
 
-[docs/architecture.md](docs/architecture.md) lists the ports and the use cases, and gives the
-reasons for this structure.
+[docs/architecture.md](docs/architecture.md) lists the ports, the use cases and the nested stacks,
+and gives the reasons for this structure.
 
 ## Automated checks
 
@@ -200,7 +201,7 @@ GitHub Actions runs these on every pull request and on `main`:
 |---|---|
 | Lint, types and layers | Ruff with its security rules, formatting, strict mypy, import rules |
 | Tests and proofs | Every test and every proof except the benchmark, against DynamoDB Local. Fails below 95% coverage, branches included |
-| Infrastructure synthesizes | The CDK turns both stacks into templates, without AWS credentials |
+| Infrastructure synthesizes | The CDK turns the stacks into templates, without AWS credentials |
 | Package installs without dev tools | The built wheel imports in a clean environment |
 | Dependencies and workflows | Known vulnerabilities in locked packages, and unsafe workflow settings |
 | CodeQL | Static security analysis of the Python code and the workflows |

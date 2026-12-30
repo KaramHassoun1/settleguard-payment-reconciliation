@@ -10,7 +10,9 @@ from adapters.dynamodb.client import make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import to_json
-from entrypoints.lambdas import SqsEvent, handle_events, handle_parts
+from entrypoints.lambdas.batch import SqsEvent
+from entrypoints.lambdas.post_parts.handler import handle_parts
+from entrypoints.lambdas.record_events.handler import handle_events
 from synthetic.generator import generate
 from tests.assembly import deliver_event, deliver_part
 from tests.fakes import RecordingSender, facts_of

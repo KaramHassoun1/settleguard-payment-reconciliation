@@ -16,14 +16,10 @@ from application.use_cases.split_file import SplitFile
 from domain.events import PaymentCaptured, WindowClosed
 from domain.journal import Entry
 from domain.refs import make_ref
-from entrypoints.lambdas import (
-    BatchResponse,
-    SqsEvent,
-    SqsRecord,
-    handle_events,
-    handle_files,
-    handle_parts,
-)
+from entrypoints.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
+from entrypoints.lambdas.post_parts.handler import handle_parts
+from entrypoints.lambdas.record_events.handler import handle_events
+from entrypoints.lambdas.split_files.handler import handle_files
 from tests.assembly import deliver_event, deliver_part
 from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, stored
 from tests.simulated_aws import S3_TEST_MESSAGE, InMemoryFiles, notification, sqs_record

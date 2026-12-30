@@ -20,14 +20,10 @@ from application.ports import (
     OutgoingMessage,
 )
 from application.use_cases.split_file import SplitFile
-from entrypoints.lambdas import (
-    BatchResponse,
-    SqsEvent,
-    SqsRecord,
-    handle_events,
-    handle_files,
-    handle_parts,
-)
+from entrypoints.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
+from entrypoints.lambdas.post_parts.handler import handle_parts
+from entrypoints.lambdas.record_events.handler import handle_events
+from entrypoints.lambdas.split_files.handler import handle_files
 from tests.assembly import AnyFactStore, AnyLedger, deliver_event, deliver_part
 
 MAX_RECEIVES = 5

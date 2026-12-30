@@ -109,4 +109,6 @@ jobs:
       - name: Import the built wheel in a clean environment
         run: |
           uv run --isolated --no-project --with dist/*.whl \
-            python -c "import entrypoints.aws_check.command, entrypoints.bench.command, entrypoints.lambdas"
+            python -c "import entrypoints.aws_check.command, entrypoints.bench.command, \
+              entrypoints.lambdas.split_files.handler, entrypoints.lambdas.record_events.handler, \
+              entrypoints.lambdas.post_parts.handler"

@@ -20,7 +20,8 @@ the tests or in CI deploys.
 ## What it creates
 
 The AWS CDK is a tool that turns code into CloudFormation stacks. A stack is a group of AWS
-resources that is created and deleted as one. The code is in `infra/cdk` and describes two:
+resources that is created and deleted as one. The code is in `infra/cdk` and describes two that you
+deploy:
 
 | Stack | Holds |
 |---|---|
@@ -29,6 +30,13 @@ resources that is created and deleted as one. The code is in `infra/cdk` and des
 
 A dead-letter queue holds messages that could not be processed. The [README](../README.md#on-aws)
 shows how the parts work together.
+
+Most of `SettleGuard` is in four stacks inside it: `Storage` with the table, and `SplitFiles`,
+`RecordEvents` and `PostParts` with one function each. The console of CloudFormation lists them as
+well, [marked `NESTED`](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-cfn-nested-stacks.html#perform-stack-operations-on-nested-stacks),
+with names that start with `SettleGuard-` and the name given here. **Never change or delete one of
+them there.** The commands below do that through `SettleGuard`. What each one holds, and why, is on
+the page about the [architecture](architecture.md#stacks-on-aws).
 
 ## What it costs
 
@@ -170,9 +178,12 @@ In `infra/cdk`:
 npx cdk deploy SettleGuardBudget -c alert_email=<address>
 ```
 
-It should end with `✅  SettleGuardBudget`. The budget is $10 a month, with an email at 25%, 50% and
-100%. It also counts what free credits pay for, which would otherwise hide the spending. For another
-amount add `-c monthly_usd=<whole dollars>`, now and whenever you deploy this stack again.
+It shows the budget as a new resource and asks whether to deploy. Answer `y`. It should end with
+`✅  SettleGuardBudget`. Every later `cdk deploy` that changes something asks in the same way.
+
+The budget is $10 a month, with an email at 25%, 50% and 100%. It also counts what free credits pay
+for, which would otherwise hide the spending. For another amount add
+`-c monthly_usd=<whole dollars>`, now and whenever you deploy this stack again.
 
 **Confirm the address.** AWS sends budget emails only to
 [verified addresses](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-email-recipients.html).
@@ -197,12 +208,22 @@ In `infra/cdk`:
 npx cdk deploy SettleGuard -c alert_email=<address>
 ```
 
-It lists the permissions it will create and asks whether to deploy. Answer `y`. It should end with
-`✅  SettleGuard` and seven outputs, from `EventsDeadLettersUrl` to `TableName`.
+It lists the permissions it will create and asks whether to deploy. The list has a part for each
+stack. The first two, `SettleGuard` itself and `Storage`, say
+`There were no security-related changes`, because all permissions are in the other three. If they
+are listed, answer `y`. It should end with `✅  SettleGuard` and seven outputs, from
+`EventsDeadLettersUrl` to `TableName`.
 
-If it asks whether the environment has been bootstrapped, do step 1 in this Region. If it fails for
-another reason, it names the resource and the cause. Delete what was created with step 5, and try
-again once the cause is fixed.
+If no permissions are listed before the question, answer `n`, because an update of the CDK may have
+changed what the command shows. List them with:
+
+```sh
+npx cdk diff SettleGuard --security-only --method=template -c alert_email=<address>
+```
+
+If the deployment asks whether the environment has been bootstrapped, do step 1 in this Region. If
+the deployment fails for another reason, it names the resource and the cause. Delete what was
+created with step 5, and try again once the cause is fixed.
 
 **Confirm the alerts.** AWS sends a second email, to confirm the subscription to the alarms. Without
 that, no alarm reaches you. This is needed after every new deploy, and within 48 hours. To check:
@@ -269,9 +290,12 @@ npx cdk destroy SettleGuard -c alert_email=<address>
 ```
 
 Answer `y`. It should end with `✅  SettleGuard: destroyed`. If it fails, run it again. It names the
-resource that could not be deleted. If it says `not deployed, nothing to destroy`, the stack is
-already deleted, or you are in another account or Region than the one you deployed to. Compare them
-with step 1 before you go on:
+resource that could not be deleted. The nested stacks are deleted one after the other, in the order
+`SplitFiles`, `RecordEvents`, `PostParts`, `Storage`. If one cannot be deleted, those after it are
+still there too.
+
+If it says `not deployed, nothing to destroy`, the stack is already deleted, or you are in another
+account or Region than the one you deployed to. Compare them with step 1 before you go on:
 
 ```sh
 aws sts get-caller-identity
@@ -289,7 +313,7 @@ It should say `Nothing is left of SettleGuard in us-east-1.` Otherwise it lists 
 | Line | Do this |
 |---|---|
 | `stack` | The stack is still there. Run `cdk destroy` again. |
-| `tagged` | AWS can list a deleted resource for a while. Look again later. If it stays, delete it in the console. |
+| `tagged` | AWS can list a deleted resource for a while. Look again later. If it stays and there is no line `stack`, delete it in the console. |
 | `log group` | `aws logs delete-log-group --log-group-name <name>` |
 
 ### 6. Repeat with 200,000 rows
@@ -376,7 +400,9 @@ aws dynamodb get-item --table-name "$(stack_output TableName)" \
 ```
 
 Each function writes one line per call to its log. It counts what became of the messages, and how
-many `failed`. List the logs, then read one:
+many `failed`. The name of a log contains the nested stack of its function, unless AWS shortens it.
+`SplitFiles` has a second log, of the function that empties the bucket. List the logs, then read
+one:
 
 ```sh
 aws logs describe-log-groups --log-group-name-prefix SettleGuard- \
@@ -460,7 +486,7 @@ Two stacks stay on purpose. Neither is listed by `leftovers`.
 npx cdk destroy SettleGuardBudget -c alert_email=<address>
 ```
 
-**`CDKToolkit`** holds the uploaded code of the functions, which costs next to nothing, and the roles
+**`CDKToolkit`** holds the uploaded code and templates, which cost next to nothing, and the roles
 that `cdk destroy` needs. **Delete it only after `SettleGuard` and `SettleGuardBudget` are both
 gone**, and only if nothing else in the account uses the CDK:
 
