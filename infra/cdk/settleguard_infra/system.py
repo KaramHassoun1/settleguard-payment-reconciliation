@@ -4,6 +4,8 @@ The data and each function have a sub-stack of their own. Nothing in the system 
 and deleting the stack leaves nothing behind.
 """
 
+from typing import cast
+
 import aws_cdk as cdk
 from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sns_subscriptions as subscriptions
@@ -36,6 +38,14 @@ class SystemStack(cdk.Stack):
         split_files = SplitFilesStack(
             self, "SplitFiles", alerts=alerts, events=record_events.queues
         )
+
+        # AWS builds the name of everything in a sub-stack from this ID. The one that the CDK makes
+        # is long and says everything twice. With this one, names start with
+        # `SettleGuard-RecordEvents-`. To change it after a deployment would replace all that is in
+        # the sub-stacks, and with it the table.
+        for sub_stack in (storage, post_parts, record_events, split_files):
+            resource = cast(cdk.CfnResource, sub_stack.nested_stack_resource)
+            resource.override_logical_id(sub_stack.node.id)
 
         outputs = {
             "InboxName": split_files.inbox.bucket_name,

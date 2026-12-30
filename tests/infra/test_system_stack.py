@@ -1,5 +1,7 @@
 """The rules that keep the stack cheap, safe and easy to remove, checked on its template."""
 
+from __future__ import annotations
+
 import importlib
 import inspect
 import json
@@ -7,7 +9,7 @@ from collections.abc import Callable
 from fnmatch import fnmatchcase
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -26,21 +28,32 @@ from tests.infra.synthesized import (
     key,
     names_in,
     ref,
+    sub_stacks_in,
 )
+
+if TYPE_CHECKING:
+    from aws_cdk.cx_api import CloudAssembly
 
 SRC = Path(__file__).parents[2] / "src"
 
-FUNCTIONS = ("split_files", "record_events", "post_parts")
 # The sub-stack of each function.
 SUB_STACKS = {
     "split_files": "SplitFiles",
     "record_events": "RecordEvents",
     "post_parts": "PostParts",
 }
+FUNCTIONS = tuple(SUB_STACKS)
 
 # What a function uses to receive from its own queue and to send to another.
 RECEIVE = {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"}
 SEND = {"sqs:SendMessage"}
+
+
+def test_the_app_describes_no_stack_that_the_tests_do_not_read(assembly: CloudAssembly) -> None:
+    # A sub-stack written as `cdk.Stack` and not `cdk.NestedStack` becomes a stack of its own, and
+    # nothing here would look into it.
+    names = {stack.stack_name for stack in assembly.stacks}
+    assert names == {"SettleGuard", "SettleGuardBudget"}
 
 
 def test_the_data_and_each_function_have_a_sub_stack(system: SynthesizedStack) -> None:
@@ -51,7 +64,7 @@ def test_the_data_and_each_function_have_a_sub_stack(system: SynthesizedStack) -
     assert types == {"AWS::SNS::Topic", "AWS::SNS::Subscription", SUB_STACK}
 
 
-def test_a_sub_stack_holds_its_function_and_everything_only_that_needs(
+def test_a_function_is_in_one_sub_stack_with_its_queues_role_logs_and_alarm(
     system: SynthesizedStack,
 ) -> None:
     for function, sub_stack in SUB_STACKS.items():
@@ -78,7 +91,10 @@ def test_a_sub_stack_holds_its_function_and_everything_only_that_needs(
             alarm,
         }
 
-    # Only split_files reads the files.
+
+def test_the_inbox_is_in_the_sub_stack_of_the_function_that_reads_it(
+    system: SynthesizedStack,
+) -> None:
     bucket, _ = system.only("AWS::S3::Bucket")
     assert bucket in system.sub_stacks["SplitFiles"]
 
@@ -98,15 +114,6 @@ def test_sub_stacks_are_deleted_with_the_system(system: SynthesizedStack) -> Non
     for id, stack in stacks.items():
         for policy in ("DeletionPolicy", "UpdateReplacePolicy"):
             assert stack.get(policy, "Delete") == "Delete", f"{id} outlives the system"
-
-
-def sub_stacks_in(parent: Any) -> dict[str, Any]:
-    """The sub-stacks as resources of their parent, by logical ID."""
-    return {
-        id: resource
-        for id, resource in parent["Resources"].items()
-        if resource["Type"] == SUB_STACK
-    }
 
 
 def test_no_vpc_nat_gateway_or_provisioned_capacity(system: SynthesizedStack) -> None:

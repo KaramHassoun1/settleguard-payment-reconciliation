@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from functools import partial
@@ -17,8 +16,16 @@ ALERT_EMAIL = "alerts@example.com"
 
 # The type of a sub-stack in the template of its parent.
 SUB_STACK = "AWS::CloudFormation::Stack"
-# The logical ID that the CDK gives a sub-stack repeats its construct ID.
-_SUB_STACK_ID = re.compile(r"(\w+)NestedStack\1NestedStackResource[0-9A-F]{8}")
+# What the parent may say about a sub-stack as a whole. Anything else, such as a condition, would be
+# lost when the templates become one.
+_SUB_STACK_KEYS = {
+    "Type",
+    "Properties",
+    "DeletionPolicy",
+    "UpdateReplacePolicy",
+    "DependsOn",
+    "Metadata",
+}
 
 
 class SynthesizedStack:
@@ -26,7 +33,7 @@ class SynthesizedStack:
 
     `template` holds the resources of the stack and of its sub-stacks, as if they were in one stack.
     `parent` is the template of the stack itself, as written. `sub_stacks` gives the logical IDs in
-    each sub-stack, by its construct ID.
+    each sub-stack, by the logical ID of the sub-stack.
 
     `split_files`, `record_events` and `post_parts` are found by the name of their handler. Queues
     are found through the function they feed, so that swapped queues do not go unnoticed.
@@ -38,21 +45,18 @@ class SynthesizedStack:
         self.parent: Any = artifact.template
         templates = self._sub_stack_templates()
         self.template = _flattened(self.parent, templates)
-        self.sub_stacks = {
-            _construct_id(id): set(template["Resources"]) for id, template in templates.items()
-        }
+        self.sub_stacks = {id: set(template["Resources"]) for id, template in templates.items()}
 
     def _sub_stack_templates(self) -> dict[str, Any]:
         """The template of every sub-stack, by its logical ID. Fails if one is not there."""
         assets = json.loads((self.directory / f"{self.artifact.id}.assets.json").read_text())
         templates = {}
-        for id, resource in self.parent["Resources"].items():
-            if resource["Type"] == SUB_STACK:
-                # The CDK uploads the asset `<hash>` as the object `<hash>.json`.
-                [*_, name] = resource["Properties"]["TemplateURL"]["Fn::Join"][1]
-                asset = assets["files"][name.removeprefix("/").removesuffix(".json")]
-                path = self.directory / asset["source"]["path"]
-                templates[id] = json.loads(path.read_text())
+        for id, resource in sub_stacks_in(self.parent).items():
+            # The CDK uploads the asset `<hash>` as the object `<hash>.json`.
+            [*_, name] = resource["Properties"]["TemplateURL"]["Fn::Join"][1]
+            asset = assets["files"][name.removeprefix("/").removesuffix(".json")]
+            path = self.directory / asset["source"]["path"]
+            templates[id] = json.loads(path.read_text())
         return templates
 
     def resources(self, type: str) -> dict[str, Any]:
@@ -133,6 +137,15 @@ def dependencies_in(template: Any) -> dict[str, set[str]]:
     return {id: _needed_by(resource) & set(resources) for id, resource in resources.items()}
 
 
+def sub_stacks_in(template: Any) -> dict[str, Any]:
+    """The sub-stacks as resources of a template, by logical ID."""
+    return {
+        id: resource
+        for id, resource in template["Resources"].items()
+        if resource["Type"] == SUB_STACK
+    }
+
+
 def ref(id: str) -> dict[str, str]:
     return {"Ref": id}
 
@@ -162,13 +175,6 @@ def names_in(value: object) -> Iterator[str]:
             yield from names_in(inner)
 
 
-def _construct_id(sub_stack: str) -> str:
-    """The construct ID of a sub-stack, given its logical ID."""
-    match = _SUB_STACK_ID.fullmatch(sub_stack)
-    assert match, f"{sub_stack} is not the logical ID of a sub-stack"
-    return match[1]
-
-
 def _flattened(parent: Any, sub_stacks: Mapping[str, Any]) -> Any:
     """One template with the resources of a stack and of its sub-stacks, given by logical ID.
 
@@ -193,7 +199,8 @@ def _flattened(parent: Any, sub_stacks: Mapping[str, Any]) -> Any:
     template = _with_references(parent, in_parent)
     resources = template["Resources"]
     for id in sub_stacks:
-        del resources[id]
+        lost = set(resources.pop(id)) - _SUB_STACK_KEYS
+        assert not lost, f"the parent gives {id} {sorted(lost)}, which would be left out"
     for id, sub_stack in sub_stacks.items():
         ignored = set(sub_stack) - {"Resources", "Parameters", "Outputs"}
         assert not ignored, f"{id} has {sorted(ignored)}, which would be left out"
@@ -202,7 +209,7 @@ def _flattened(parent: Any, sub_stacks: Mapping[str, Any]) -> Any:
         assert not twice, f"{sorted(twice)} of {id} are in another stack as well"
         resources |= inner
 
-    deeper = [id for id, resource in resources.items() if resource["Type"] == SUB_STACK]
+    deeper = list(sub_stacks_in(template))
     assert not deeper, f"what is in {deeper} would be left out"
     used = set(_referred_to(template.get("Outputs", {}))).union(
         *map(_needed_by, resources.values())
