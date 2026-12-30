@@ -52,8 +52,8 @@ SEND = {"sqs:SendMessage"}
 
 def test_the_app_describes_no_stack_that_the_tests_do_not_read(assembly: CloudAssembly) -> None:
     # A sub-stack written as `cdk.Stack` and not `cdk.NestedStack` becomes a stack of its own, and
-    # nothing here would look into it.
-    names = {stack.stack_name for stack in assembly.stacks}
+    # nothing here would look into it. `stacks` would leave out those in a `cdk.Stage`.
+    names = {stack.stack_name for stack in assembly.stacks_recursively}
     assert names == {"SettleGuard", "SettleGuardBudget"}
 
 

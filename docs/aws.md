@@ -391,7 +391,7 @@ aws dynamodb get-item --table-name "$(stack_output TableName)" \
 ```
 
 Each function writes one line per call to its log. It counts what became of the messages, and how
-many `failed`. The name of a log starts with `SettleGuard-` and the nested stack of the function.
+many `failed`. The name of a log contains the nested stack of its function, unless AWS shortens it.
 `SplitFiles` has a second log, of the function that empties the bucket. List the logs, then read
 one:
 

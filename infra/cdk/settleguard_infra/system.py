@@ -39,10 +39,9 @@ class SystemStack(cdk.Stack):
             self, "SplitFiles", alerts=alerts, events=record_events.queues
         )
 
-        # AWS builds the name of everything in a sub-stack from this ID. The one that the CDK makes
-        # is long and says everything twice. With this one, names start with
-        # `SettleGuard-RecordEvents-`. To change it after a deployment would replace all that is in
-        # the sub-stacks, and with it the table.
+        # AWS builds the name of everything in a sub-stack from this ID, and shortens long names.
+        # The ID that the CDK makes is long and says everything twice. To change one after a
+        # deployment would replace all that is in its sub-stack, which for `Storage` is the table.
         for sub_stack in (storage, post_parts, record_events, split_files):
             resource = cast(cdk.CfnResource, sub_stack.nested_stack_resource)
             resource.override_logical_id(sub_stack.node.id)

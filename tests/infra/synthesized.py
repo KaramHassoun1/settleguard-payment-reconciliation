@@ -17,7 +17,8 @@ ALERT_EMAIL = "alerts@example.com"
 # The type of a sub-stack in the template of its parent.
 SUB_STACK = "AWS::CloudFormation::Stack"
 # What the parent may say about a sub-stack as a whole. Anything else, such as a condition, would be
-# lost when the templates become one.
+# lost when the templates become one. `DependsOn` is lost as well, but the test for sub-stacks that
+# wait for each other reads it in `parent`.
 _SUB_STACK_KEYS = {
     "Type",
     "Properties",
