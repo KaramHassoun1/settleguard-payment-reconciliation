@@ -23,25 +23,31 @@ ignores.
 | `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
 | `src/synthetic` | Data generator | `domain` |
 | `src/entrypoints` | Commands, Lambda handlers and wiring | all of the above |
-| `infra/cdk` | The AWS stacks. Deployment only | `entrypoints.lambdas`, for the handler names, and `entrypoints.lambda_wiring`, for the names of the environment variables |
+| `infra/cdk` | The AWS stacks. Deployment only | `entrypoints.lambdas`: each `handler`, `settings` for the names of the environment variables, and `batch` for types |
 | `infra/local` | DynamoDB Local | |
 
 Dependencies point inwards only. `adapters` and `synthetic` do not import each other. `domain` and
 `application` never import `boto3`, `botocore` or `sqlite3`, and do no I/O.
 
 Only tests and the wiring modules build the adapters of `src/adapters`. The wiring modules are
-`entrypoints/lambda_wiring.py`, `entrypoints/bench/wiring.py` and `entrypoints/aws_check/stack.py`.
-A new one needs an entry in `ignored_imports` in `pyproject.toml`. The only other entry there is for
-`entrypoints.lambdas`, which imports `created_names`.
+`entrypoints/lambdas/*/wiring.py`, `entrypoints/bench/wiring.py` and
+`entrypoints/aws_check/stack.py`. One in any other place needs an entry in `ignored_imports` in
+`pyproject.toml`. The only other entry there is for the handler of `split_files`, which imports
+`created_names`.
 
-`lint-imports` enforces the import rules in `src` (not the I/O rule). A new package in `src` must be
-added to `pyproject.toml` in four places: the build, the coverage source, the root packages and the
-layers contract. `tests/unit/test_packages.py` fails until it is.
+The packages in `entrypoints/lambdas`, one per function, do not import each other. What they share
+is in `batch.py` and `settings.py` there. A contract in `pyproject.toml` lists them and fails for a
+new one until it is added.
+
+`lint-imports` enforces the import rules in `src` (not the I/O rule). A new package directly in
+`src` must be added to `pyproject.toml` in four places: the build, the coverage source, the root
+packages and the layers contract. `tests/unit/test_packages.py` fails until it is.
 
 ## New features
 
 These rules apply SOLID to this code. `docs/architecture.md` gives the reasons, and lists what else
-a new use case, adapter or command needs. A feature that changes the structure updates that page.
+a new use case, adapter, command or function on AWS needs. A feature that changes the structure
+updates that page.
 
 - Write one class per use case, in a file of its own in `application/use_cases/`. The constructor
   takes its ports and other use cases, and calling the object runs it.
@@ -51,6 +57,8 @@ a new use case, adapter or command needs. A feature that changes the structure u
 - Put a limit of a service in its adapter. A new limit in `application` is one of our own, and
   states its reason.
 - Build the adapters of `src/adapters` only in a wiring module, never in a handler or a command.
+- Give a new function on AWS a package in `entrypoints/lambdas` and a sub-stack in `infra/cdk`. What
+  it stores goes into the sub-stack `Storage`.
 - Keep measuring, checking and reporting apart in a command, in a module each. Progress lines may
   stay with the measuring.
 - Keep a step without ports of its own a function, like `match()`.

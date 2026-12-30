@@ -1,18 +1,20 @@
 # Architecture
 
 How the code is divided, and why. What the system does is in the [README](../README.md). The reasons
-behind the matching, the posting and the AWS stack are in the designs of
+behind the matching, the posting and the limits on AWS are in the designs of
 [milestone 1](design/milestone-1-local-core.md) and
-[milestone 2](design/milestone-2-aws-ingestion.md), which keep the names of their time.
+[milestone 2](design/milestone-2-aws-ingestion.md), which keep the names and the structure of their
+time.
 
 ## Layers
 
 ```mermaid
 flowchart TD
-    CDK["infra/cdk"] -->|"handler names"| EDGE
-    CDK -->|"names of environment variables"| WIRING
+    CDK["infra/cdk"] -->|"handlers"| EDGE
+    CDK -->|"names of environment variables"| SETTINGS
     subgraph ENTRY["src/entrypoints"]
         EDGE["Lambda handlers and commands"] -->|"get what they work on from"| WIRING["Wiring"]
+        WIRING -->|"of the functions"| SETTINGS["lambdas/settings.py"]
     end
     EDGE --> SYNTHETIC["src/synthetic: data generator"]
     EDGE -->|"call"| USECASES
@@ -29,8 +31,8 @@ flowchart TD
 
 An arrow means that one side imports the other. Only the main imports are shown. No arrow leads from
 the application to an adapter: a use case knows its ports, and whoever builds it decides what is
-behind them. Outside wiring, one module in `src` imports from `src/adapters`: `lambdas` uses
-`created_names` of `adapters/s3/files.py`, which reads the message format of S3.
+behind them. Outside wiring, one module in `src` imports from `src/adapters`: the handler of
+`split_files` uses `created_names` of `adapters/s3/files.py`, which reads the message format of S3.
 
 The table of what each layer may import is in [CLAUDE.md](../CLAUDE.md#layers). `lint-imports`
 checks it for the packages in `src`.
@@ -127,8 +129,8 @@ method on `MessageSender` that tells whether a queue takes a text. Every sender 
 implement that method, and only `SplitFile` needs the answer to choose between sending a line and
 setting it aside.
 
-**Wiring in modules of its own.** `entrypoints/lambda_wiring.py`, `entrypoints/bench/wiring.py` and
-`entrypoints/aws_check/stack.py` are the only modules in `src` that build the adapters of
+**Wiring in modules of its own.** The `wiring.py` of each function, `entrypoints/bench/wiring.py`
+and `entrypoints/aws_check/stack.py` are the only modules in `src` that build the adapters of
 `src/adapters`. A function on AWS builds its use case at the first call and keeps it for the life of
 the process. The benchmark builds its use cases itself, in `measure.py`, on the stores that its
 wiring gives it. It also keeps a sender of its own there, which holds the messages in memory in
@@ -141,11 +143,73 @@ ledger and what is expected of it, so they can be called without a run. The repo
 run is over. Lines about its progress come from the measuring. Rejected: all three in one module,
 which is what they were.
 
-**One package, three functions.** `RecordEvents` and `PostParts` work on one table, and a part can
+**One package per function.** Each function has a package in `entrypoints/lambdas`, with a
+`handler.py` and a `wiring.py`. Two modules next to them serve all functions: `batch.py` handles the
+messages of a call one by one, and `settings.py` names the environment variables. So a function
+loads only its own use cases and adapters, and a new one does not change the others. The import
+contract "Functions do not depend on each other" keeps them apart, and fails for a package that it
+does not list. Rejected: one module with all handlers and one with their wiring, which is what they
+were. Each function then loaded the code of all three.
+
+**One system, three functions.** `RecordEvents` and `PostParts` work on one table, and a part can
 only be posted once its window is frozen. All three functions share the rules for dead letters. Each
-function gets the whole of `src`, and has its own handler, limits, settings and permissions.
-Rejected: microservices. With a store for each, the facts and the state of a window would have to be
-copied over the network before a part can be posted.
+has limits, settings and permissions of its own, but all get the whole of `src` as their code and
+are deployed together. Rejected: microservices. With a store for each, the facts and the state of a
+window would have to be copied over the network before a part can be posted.
+
+## Stacks on AWS
+
+`infra/cdk` describes two stacks. `SettleGuardBudget` holds the budget, which stays when the system
+is deleted. `SettleGuard` is the system. It holds the topic for the alerts, the outputs, and four
+nested stacks, called sub-stacks here. Each is a module in `infra/cdk/settleguard_infra`:
+
+| Sub-stack | Holds | Needs |
+|---|---|---|
+| `Storage` | The table | |
+| `PostParts` | The function, its role and log group, the parts queue, its dead-letter queue and the alarm | The table and the alert topic |
+| `RecordEvents` | The same, with the events queue | The table, the parts queue and the alert topic |
+| `SplitFiles` | The same, with the files queue. Also the inbox, and the function that empties it when the stack is deleted | The events queue, its dead-letter queue and the alert topic |
+
+The three sub-stacks with a function are built with `worker.py`, and `system.py` passes each
+sub-stack what it needs. Each one needs something of the one above it, so they are created in this
+order and deleted the other way round. If the inbox cannot be deleted, the other sub-stacks stay as
+well, and another `cdk destroy` goes on from there. None of this has run on AWS yet.
+
+**A sub-stack per function.** What changes together is in one place. A queue, for example, hides a
+message for six times the time limit of its function. A new function is a new module and a few lines
+in `system.py`. Rejected: sub-stacks by type, for storage, queues and functions. A new function
+would change two of them, and these two would have to share the time limits. That division fits
+where different teams own the parts. CloudFormation advises to [divide by lifecycle and
+ownership](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/best-practices.html#organizingstacks).
+
+**The table apart from the functions.** Moving or renaming the code of a function never replaces the
+table. AWS
+[gives the same advice](https://docs.aws.amazon.com/cdk/v2/guide/best-practices.html#best-practices-apps-separate)
+for everything that holds data. The inbox is an exception. The bucket names the queue, and the
+function names the bucket, so in two sub-stacks they would wait for each other. CloudFormation
+refuses that, but `cdk synth` only warns, so `test_no_sub_stacks_wait_for_each_other` looks for it.
+
+**One deployment.** Rejected: a stack of its own for each part. `cdk destroy SettleGuard` would no
+longer remove everything.
+
+**Sub-stacks and not only constructs.** This was a close call. AWS advises to
+[model with constructs and deploy with stacks](https://docs.aws.amazon.com/cdk/v2/guide/best-practices.html#best-practices-constructs-model),
+and all resources would fit into one stack. Sub-stacks group them in the AWS console. The price:
+
+- The names of the resources are longer, because they contain the name of the sub-stack.
+- A deployment is slower, because one sub-stack waits for the other.
+- `cdk deploy` starts without listing the permissions and without a question, because it looks for
+  them only in the template of `SettleGuard` itself. Another command
+  [shows them](aws.md#3-deploy-the-system).
+- The tests have to join the templates, in `tests/infra/synthesized.py`.
+
+**Decide where a resource goes before it is deployed.** If a sub-stack is renamed later, or a
+resource moves to another one, the next deployment makes a new resource and deletes the old one. The
+messages in a queue, the files in the inbox or the rows of the table would be lost. The same happens
+if the logical ID of a sub-stack changes. `system.py` sets these IDs, to keep the names short.
+
+**Not a way to handle more load.** How much runs at once is set by the `max_concurrency` of each
+function, 10 in total, and by the number of parts that a window is split into.
 
 ## Adding something
 
@@ -158,3 +222,17 @@ The rules are in [CLAUDE.md](../CLAUDE.md#new-features). These places are easy t
 - **A command** is a package in `entrypoints` with a `__main__.py`. Add it to
   `tests/integration/test_commands.py`, and to the import of the built wheel in
   `.github/workflows/ci.yml`.
+- **A function on AWS** needs an entry in several places:
+  - in `src/entrypoints/lambdas`, a package with `handler.py` and `wiring.py`, and the names of new
+    environment variables in `settings.py`
+  - in `pyproject.toml`, a place in the contract "Functions do not depend on each other"
+  - in `infra/cdk/settleguard_infra`, a module with its sub-stack, built with `worker.py`. What it
+    stores goes into `storage.py`.
+  - in `system.py`, the sub-stack, its place in the loop that sets the short logical IDs, and an
+    output with the URL of its dead-letter queue. Add the output to `DEAD_LETTER_OUTPUTS` in
+    `entrypoints/aws_check/stack.py` too, or the AWS check does not look at that queue.
+  - a `max_concurrency` within the 10 for all functions. The present three use all of them, so one
+    has to give some up.
+  - in `.github/workflows/ci.yml`, its handler in the import of the built wheel
+  - in the tests, `SUB_STACKS` in `tests/infra/test_system_stack.py`, `NEEDED` in
+    `tests/integration/test_lambda_wiring.py`, and the list in `tests/unit/test_runtime_imports.py`
