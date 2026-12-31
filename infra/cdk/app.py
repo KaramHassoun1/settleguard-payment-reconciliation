@@ -27,7 +27,7 @@ def describe(app: cdk.App) -> None:
 
     add_system(app, environment, alert_email=alert_email)
     # One for the whole account, whatever environments it holds.
-    BudgetStack(app, "SettleGuardBudget", alert_email=alert_email, **amount)
+    BudgetStack(app, "settleguard-budget", alert_email=alert_email, **amount)
 
 
 def _whole_dollars(value: object) -> int:

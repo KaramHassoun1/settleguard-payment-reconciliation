@@ -24,18 +24,18 @@ resources that is created and deleted as one. The code is in `infra/cdk`:
 
 | Stack | Holds |
 |---|---|
-| `settleguard-alerts-dev` | An SNS topic that emails the alarms |
-| `settleguard-storage-dev` | One DynamoDB table |
-| `settleguard-post-parts-dev`, `settleguard-record-events-dev`, `settleguard-split-files-dev` | One Lambda function each, with its SQS queue, a dead-letter queue, an alarm and a log. The last one also has the S3 bucket for files, and a function of the CDK that empties it when the stack is deleted |
-| `SettleGuardBudget` | A monthly budget that sends an email when the account spends more than expected. In `eu-north-1` a command makes the budget instead, see [step 2](#2-set-up-the-budget) |
+| `settleguard-dev-alerts` | An SNS topic that emails the alarms |
+| `settleguard-dev-storage` | One DynamoDB table |
+| `settleguard-dev-post-parts`, `settleguard-dev-record-events`, `settleguard-dev-split-files` | One Lambda function each, with its SQS queue, a dead-letter queue, an alarm and a log. The last one also has the S3 bucket for files, and a function of the CDK that empties it when the stack is deleted |
+| `settleguard-budget` | A monthly budget that sends an email when the account spends more than expected. In `eu-north-1` a command makes the budget instead, see [step 2](#2-set-up-the-budget) |
 
 A dead-letter queue holds messages that could not be processed. The [README](../README.md#on-aws)
 shows how the parts work together, and the page about the
 [architecture](architecture.md#stacks-on-aws) says why they are divided like this.
 
-The first five are the system. The last part of their names is the environment. `dev` is the only
-one so far, and the commands below use it. `"settleguard-*-dev"` stands for all five: keep the
-quotation marks, or the terminal looks for files with such names.
+The first five are the system. All names in it start with `settleguard-` and the environment. `dev`
+is the only one so far, and the commands below use it. `"settleguard-dev-*"` stands for all five
+stacks: keep the quotation marks, or the terminal looks for files with such names.
 
 ## What it costs
 
@@ -204,11 +204,11 @@ for, which would otherwise hide the spending. How to make it depends on the Regi
 **In most Regions**, `us-east-1` among them, deploy it. In `infra/cdk`:
 
 ```sh
-npx cdk deploy SettleGuardBudget -c alert_email=<address>
+npx cdk deploy settleguard-budget -c alert_email=<address>
 ```
 
 It shows the budget as a new resource and asks whether to deploy. Answer `y`. It should end with
-`✅  SettleGuardBudget`. Every later `cdk deploy` that changes something asks in the same way.
+`✅  settleguard-budget`. Every later `cdk deploy` that changes something asks in the same way.
 
 For another amount add `-c monthly_usd=<whole dollars>`, now and whenever you deploy this stack
 again.
@@ -223,7 +223,7 @@ email_at() {
 }
 aws budgets create-budget --region us-east-1 \
   --account-id "$(aws sts get-caller-identity --query Account --output text)" \
-  --budget "BudgetName=SettleGuard,BudgetType=COST,TimeUnit=MONTHLY,BudgetLimit={Amount=10,Unit=USD},CostTypes={IncludeCredit=false,IncludeRefund=false}" \
+  --budget "BudgetName=settleguard-budget,BudgetType=COST,TimeUnit=MONTHLY,BudgetLimit={Amount=10,Unit=USD},CostTypes={IncludeCredit=false,IncludeRefund=false}" \
   --notifications-with-subscribers "$(email_at 25)" "$(email_at 50)" "$(email_at 100)"
 ```
 
@@ -251,7 +251,7 @@ Do not go on until it is `Active`.
 In `infra/cdk`:
 
 ```sh
-npx cdk diff "settleguard-*-dev" --security-only --method=template -c alert_email=<address>
+npx cdk diff "settleguard-dev-*" --security-only --method=template -c alert_email=<address>
 ```
 
 This changes nothing. It lists the permissions that the next command will create, stack by stack.
@@ -259,7 +259,7 @@ The stacks for the alerts and the table are not in the list, because they have n
 with the list, deploy:
 
 ```sh
-npx cdk deploy "settleguard-*-dev" -c alert_email=<address>
+npx cdk deploy "settleguard-dev-*" -c alert_email=<address>
 ```
 
 It deploys one stack after the other, and asks before each of the five. It shows the permissions of
@@ -334,11 +334,11 @@ costing a little.
 **This deletes the bucket with its files, the table, the queues and the logs.** In `infra/cdk`:
 
 ```sh
-npx cdk destroy "settleguard-*-dev" -c alert_email=<address>
+npx cdk destroy "settleguard-dev-*" -c alert_email=<address>
 ```
 
 It names the five stacks and asks once. Answer `y`. It deletes one after the other, from
-`settleguard-split-files-dev` to `settleguard-alerts-dev`, and each should end with `destroyed`. If
+`settleguard-dev-split-files` to `settleguard-dev-alerts`, and each should end with `destroyed`. If
 one fails, it names the resource that could not be deleted, and the stacks after it are still there.
 Run it again.
 
@@ -391,7 +391,7 @@ The commands from here on use two helpers. Paste them into the terminal first:
 ```sh
 stack_output() {
   aws cloudformation describe-stacks --output text \
-    --query "Stacks[?starts_with(StackName, 'settleguard-') && ends_with(StackName, '-dev')].Outputs[] | [?OutputKey=='$1'].OutputValue"
+    --query "Stacks[?starts_with(StackName, 'settleguard-dev-')].Outputs[] | [?OutputKey=='$1'].OutputValue"
 }
 queue_arn() {
   aws sqs get-queue-attributes --queue-url "$(stack_output "$1")" \
@@ -429,7 +429,7 @@ It should say `upload:` and the two names. Rules for files:
 ### Watch a window
 
 ```sh
-aws dynamodb query --table-name "$(stack_output TableName)" \
+aws dynamodb query --table-name settleguard-dev-ledger \
   --key-condition-expression "pk = :pk" \
   --expression-attribute-values '{":pk": {"S": "WINDOW#demo-1"}}' \
   --query "Items[].sk.S" --output text
@@ -444,20 +444,17 @@ aws dynamodb query --table-name "$(stack_output TableName)" \
 The status of one payment should be `SETTLED` in the end:
 
 ```sh
-aws dynamodb get-item --table-name "$(stack_output TableName)" \
+aws dynamodb get-item --table-name settleguard-dev-ledger \
   --key '{"pk": {"S": "PAYMENT#PAY-0000000001-95"}, "sk": {"S": "PAYMENT"}}' \
   --query Item.status.S --output text
 ```
 
 Each function writes one line per call to its log. It counts what became of the messages, and how
-many `failed`. The name of a log starts with the stack of its function. The stack
-`settleguard-split-files-dev` has a second log, of the function that empties the bucket. List the
-logs, then read one:
+many `failed`. For the other functions, put `settleguard-dev-split-files` or
+`settleguard-dev-post-parts` at the end:
 
 ```sh
-aws logs describe-log-groups --log-group-name-prefix settleguard- \
-  --query "logGroups[].logGroupName" --output text
-aws logs tail <log group> --since 1h
+aws logs tail /aws/lambda/settleguard-dev-record-events --since 1h
 ```
 
 ## Dead letters
@@ -530,21 +527,21 @@ These times follow from the settings of the stack. A window can be healthy and s
 
 Two stacks stay on purpose. Neither is listed by `leftovers`.
 
-**`SettleGuardBudget`** keeps watching the account. To delete it, in `infra/cdk`:
+**`settleguard-budget`** keeps watching the account. To delete it, in `infra/cdk`:
 
 ```sh
-npx cdk destroy SettleGuardBudget -c alert_email=<address>
+npx cdk destroy settleguard-budget -c alert_email=<address>
 ```
 
 If you made the budget with a command, delete it with one:
 
 ```sh
-aws budgets delete-budget --region us-east-1 --budget-name SettleGuard \
+aws budgets delete-budget --region us-east-1 --budget-name settleguard-budget \
   --account-id "$(aws sts get-caller-identity --query Account --output text)"
 ```
 
 **`CDKToolkit`** holds the uploaded code and templates, which cost next to nothing, and the roles
-that `cdk destroy` needs. **Delete it only after the stacks of the system and `SettleGuardBudget`
+that `cdk destroy` needs. **Delete it only after the stacks of the system and `settleguard-budget`
 are all gone**, and only if nothing else in the account uses the CDK:
 
 ```sh
@@ -562,9 +559,10 @@ and ends with the account number and the Region.
 | `Unable to locate credentials` | `AWS_PROFILE` is not set | The same |
 | A message that ends with `Please reauthenticate using 'aws login'`, or `Error loading login session token` | The sign-in is over | Run `aws login --profile <profile>` |
 | `explicit deny in a service control policy` | In a new account: this is not its Region | Compare `echo $AWS_REGION $AWS_DEFAULT_REGION` with the Region in AWS Settings |
-| `Unrecognized resource types` for `SettleGuardBudget` | CloudFormation cannot make budgets in this Region | Make it with the command in [step 2](#2-set-up-the-budget) |
+| `Unrecognized resource types` for `settleguard-budget` | CloudFormation cannot make budgets in this Region | Make it with the command in [step 2](#2-set-up-the-budget) |
 | `there is no stack settleguard-... in ...` | It is not deployed, or in another Region | Compare the Region with the one of step 1 |
 | A file was uploaded and nothing happens | Its name breaks a rule | See the rules for [files](#upload-your-own-file) |
-| `AccessDenied` for a file in the log of `SplitFiles` | The file no longer exists. The function may not list the bucket, so S3 does not say that it is missing. | Upload it under a new name |
+| `You must wait 60 seconds after deleting a queue` | The stacks were deleted just before, and the new queues have the same names | Wait a minute, and deploy again |
+| `AccessDenied` for a file in the log of `settleguard-dev-split-files` | The file no longer exists. The function may not list the bucket, so S3 does not say that it is missing. | Upload it under a new name |
 | No alarm email, although a dead-letter queue is not empty | The subscription was not confirmed, or an email was already sent for this queue | See step 3 of the [first run](#3-deploy-the-system) |
 | The check says that a dead-letter queue was not empty | Messages of an earlier run | See [Dead letters](#dead-letters) |

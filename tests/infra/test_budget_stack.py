@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStacks
+from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStacks, names_in
 
 APP = Path(__file__).parents[2] / "infra/cdk/app.py"
 
@@ -17,6 +17,7 @@ APP = Path(__file__).parents[2] / "infra/cdk/app.py"
 def test_the_budget_ignores_credits(budget: SynthesizedStacks) -> None:
     _, properties = budget.only("AWS::Budgets::Budget")
     assert properties["Budget"] == {
+        "BudgetName": "settleguard-budget",
         "BudgetType": "COST",
         "TimeUnit": "MONTHLY",
         "BudgetLimit": {"Amount": 10, "Unit": "USD"},
@@ -45,7 +46,7 @@ def test_the_budget_stack_holds_only_the_budget_and_has_no_tag(budget: Synthesiz
     assert len(budget.template["Resources"]) == 1
     [stack] = budget.artifacts.values()
     assert stack.tags == {}
-    assert "settleguard" not in json.dumps(budget.template)
+    assert "ResourceTags" not in names_in(budget.template)
 
 
 def run_app(output: Path, **context: str) -> subprocess.CompletedProcess[str]:
@@ -97,7 +98,7 @@ def test_the_app_describes_the_system_and_the_given_budget(tmp_path: Path) -> No
     done = run_app(tmp_path, alert_email=ALERT_EMAIL, env="dev", monthly_usd="25")
 
     assert done.returncode == 0, done.stderr
-    assert (tmp_path / "settleguard-storage-dev.template.json").exists()
-    template: Any = json.loads((tmp_path / "SettleGuardBudget.template.json").read_text())
+    assert (tmp_path / "settleguard-dev-storage.template.json").exists()
+    template: Any = json.loads((tmp_path / "settleguard-budget.template.json").read_text())
     [budget] = template["Resources"].values()
     assert budget["Properties"]["Budget"]["BudgetLimit"]["Amount"] == 25

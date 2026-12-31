@@ -60,13 +60,13 @@ METRICS = {
 MEASURED = {"conflicts": [3.0, 4.0], "throttled": [2.0], "write_units": [300.0, 41.0]}
 # The stacks in the order in which they are read, with the outputs that the check needs of them.
 STACKS = {
-    "settleguard-alerts-dev": [],
-    "settleguard-storage-dev": ["TableName"],
-    "settleguard-post-parts-dev": ["PartsDeadLettersUrl"],
-    "settleguard-record-events-dev": ["EventsDeadLettersUrl"],
-    "settleguard-split-files-dev": ["InboxName", "FilesDeadLettersUrl"],
+    "settleguard-dev-alerts": [],
+    "settleguard-dev-storage": ["TableName"],
+    "settleguard-dev-post-parts": ["PartsDeadLettersUrl"],
+    "settleguard-dev-record-events": ["EventsDeadLettersUrl"],
+    "settleguard-dev-split-files": ["InboxName", "FilesDeadLettersUrl"],
 }
-NO_STACK = ("ValidationError", "Stack with id settleguard-alerts-dev does not exist")
+NO_STACK = ("ValidationError", "Stack with id settleguard-dev-alerts does not exist")
 URL = "https://service.us-east-1.amazonaws.com"
 OUT_OF_REACH = EndpointConnectionError(endpoint_url=URL)
 
@@ -287,7 +287,7 @@ class ImitatedStack:
 def stack_description(
     outputs: Mapping[str, str],
     status: str = "CREATE_COMPLETE",
-    name: str = "settleguard-storage-dev",
+    name: str = "settleguard-dev-storage",
 ) -> Any:
     return {
         "Stacks": [
@@ -1035,10 +1035,8 @@ def test_a_refusal_of_the_metrics_at_the_end_leaves_the_result_of_the_ledger(
     assert f"\nreason          {report['writes']['problem']}\n" in printed
 
 
-ARN = "arn:aws:sqs:us-east-1:123456789012:settleguard-record-events-dev-EventsQueue"
-# AWS shortens a long name, and this one has lost the end of its environment.
-FUNCTION_LOGS = "/aws/lambda/settleguard-split-files-d-Helper"
-STACK_LOGS = "settleguard-split-files-dev-SplitFilesLogs"
+ARN = "arn:aws:sqs:us-east-1:123456789012:settleguard-dev-events-queue"
+LOGS = "/aws/lambda/settleguard-dev-split-files"
 
 
 class Account:
@@ -1056,16 +1054,14 @@ class Account:
         self,
         stacks: Mapping[str, str] | None = None,
         tagged: Sequence[str] = (),
-        function_logs: Sequence[str] = (),
-        stack_logs: Sequence[str] = (),
+        logs: Sequence[str] = (),
         environment: str | None = None,
     ) -> int:
         """Run the command on an account that holds these things, and return its status.
 
-        `stacks` has the status of each stack that is there. `stack_logs` are the logs of the stack
-        for `split_files`.
+        `stacks` has the status of each stack that is there.
         """
-        names = [name.replace("-dev", f"-{environment or 'dev'}") for name in STACKS]
+        names = [name.replace("-dev-", f"-{environment or 'dev'}-") for name in STACKS]
         cloudformation = self._stubs["cloudformation_client"]
         for name in names:
             asked = {"StackName": name}
@@ -1092,20 +1088,14 @@ class Account:
             {"ResourceTagMappingList": resources[1:]},
             {**request, "PaginationToken": "more"},
         )
-        logs = {"/aws/lambda/settleguard-": function_logs, **{f"{name}-": () for name in names}}
-        logs[f"{names[-1]}-"] = stack_logs
-        for prefix, groups in logs.items():
-            described = [{"logGroupName": group} for group in groups]
-            self._stubs["logs_client"].add_response(
-                "describe_log_groups",
-                {"logGroups": described[:1], "nextToken": "more"},
-                {"logGroupNamePrefix": prefix},
-            )
-            self._stubs["logs_client"].add_response(
-                "describe_log_groups",
-                {"logGroups": described[1:]},
-                {"logGroupNamePrefix": prefix, "nextToken": "more"},
-            )
+        request = {"logGroupNamePrefix": f"/aws/lambda/settleguard-{environment or 'dev'}-"}
+        groups = [{"logGroupName": group} for group in logs]
+        self._stubs["logs_client"].add_response(
+            "describe_log_groups", {"logGroups": groups[:1], "nextToken": "more"}, request
+        )
+        self._stubs["logs_client"].add_response(
+            "describe_log_groups", {"logGroups": groups[1:]}, {**request, "nextToken": "more"}
+        )
 
         result = command_line.main(["leftovers", *(["--env", environment] if environment else [])])
 
@@ -1121,20 +1111,19 @@ def account(aws: None, monkeypatch: pytest.MonkeyPatch) -> Account:
 
 def test_leftovers_are_listed(account: Account, capsys: pytest.CaptureFixture[str]) -> None:
     left = {
-        "settleguard-storage-dev": "CREATE_COMPLETE",
-        "settleguard-split-files-dev": "DELETE_FAILED",
+        "settleguard-dev-storage": "CREATE_COMPLETE",
+        "settleguard-dev-split-files": "DELETE_FAILED",
     }
 
-    status = account.leftovers(left, [ARN], [FUNCTION_LOGS], [STACK_LOGS])
+    status = account.leftovers(left, [ARN], [LOGS])
 
     assert status == 1
     printed = capsys.readouterr().out
-    assert printed.splitlines()[:5] == [
-        "stack           settleguard-storage-dev (CREATE_COMPLETE)",
-        "stack           settleguard-split-files-dev (DELETE_FAILED)",
+    assert printed.splitlines()[:4] == [
+        "stack           settleguard-dev-storage (CREATE_COMPLETE)",
+        "stack           settleguard-dev-split-files (DELETE_FAILED)",
         f"tagged          {ARN}",
-        f"log group       {FUNCTION_LOGS}",
-        f"log group       {STACK_LOGS}",
+        f"log group       {LOGS}",
     ]
     assert "linger" in printed
 
@@ -1148,11 +1137,11 @@ def test_every_page_of_the_leftovers_is_listed(
 ) -> None:
     names = [str(number) for number in range(3)]
 
-    assert account.leftovers(tagged=names, function_logs=names, stack_logs=names) == 1
+    assert account.leftovers(tagged=names, logs=names) == 1
 
     lines = capsys.readouterr().out.splitlines()
     assert lines[:3] == [f"tagged          {name}" for name in names]
-    assert lines[3:9] == [f"log group       {name}" for name in names * 2]
+    assert lines[3:6] == [f"log group       {name}" for name in names]
 
 
 @pytest.mark.parametrize(
@@ -1160,8 +1149,7 @@ def test_every_page_of_the_leftovers_is_listed(
     [
         *({"stacks": {name: "CREATE_COMPLETE"}} for name in STACKS),
         {"tagged": [ARN]},
-        {"function_logs": [FUNCTION_LOGS]},
-        {"stack_logs": [STACK_LOGS]},
+        {"logs": [LOGS]},
     ],
     ids=lambda found: next(iter(found)),
 )
@@ -1177,9 +1165,11 @@ def test_any_single_leftover_is_enough(
 def test_leftovers_of_another_environment(
     account: Account, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert account.leftovers(environment="qa", stack_logs=["settleguard-split-files-qa-Logs"]) == 1
+    logs = "/aws/lambda/settleguard-qa-split-files"
 
-    assert capsys.readouterr().out == "log group       settleguard-split-files-qa-Logs\n"
+    assert account.leftovers(environment="qa", logs=[logs]) == 1
+
+    assert capsys.readouterr().out == f"log group       {logs}\n"
 
 
 @pytest.mark.parametrize("command", ["run", "leftovers"])
@@ -1252,7 +1242,7 @@ def test_without_a_region_or_the_profile_it_says_so(
 @pytest.mark.parametrize(
     ("command", "code", "message", "shown"),
     [
-        ("run", *NO_STACK, "there is no stack settleguard-alerts-dev in us-east-1"),
+        ("run", *NO_STACK, "there is no stack settleguard-dev-alerts in us-east-1"),
         ("run", "ExpiredToken", "The security token is expired", "The security token is expired"),
         ("leftovers", "ExpiredToken", "The security token is expired", "is expired"),
         ("run", "AccessDenied", "User is not authorized", "User is not authorized"),
@@ -1292,7 +1282,7 @@ def test_a_stack_that_is_not_finished_is_named_with_its_status(
         assert command_line.main(["run"]) == 2
 
     line = one_line(capsys)
-    assert "settleguard-storage-dev" in line
+    assert "settleguard-dev-storage" in line
     assert "CREATE_IN_PROGRESS" in line
     assert "TableName" in line
 

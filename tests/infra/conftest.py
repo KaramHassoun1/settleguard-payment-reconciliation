@@ -28,9 +28,9 @@ def assembly(tmp_path_factory: pytest.TempPathFactory) -> CloudAssembly:
 @pytest.fixture(scope="session")
 def system(assembly: CloudAssembly) -> SynthesizedStacks:
     """Every stack but the budget."""
-    return SynthesizedStacks(s for s in assembly.stacks if s.stack_name != "SettleGuardBudget")
+    return SynthesizedStacks(s for s in assembly.stacks if s.stack_name != "settleguard-budget")
 
 
 @pytest.fixture(scope="session")
 def budget(assembly: CloudAssembly) -> SynthesizedStacks:
-    return SynthesizedStacks([assembly.get_stack_by_name("SettleGuardBudget")])
+    return SynthesizedStacks([assembly.get_stack_by_name("settleguard-budget")])

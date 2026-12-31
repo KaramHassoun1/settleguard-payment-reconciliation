@@ -38,22 +38,49 @@ SRC = ROOT / "src"
 
 # The stack of each function.
 STACKS = {
-    "split_files": "settleguard-split-files-dev",
-    "record_events": "settleguard-record-events-dev",
-    "post_parts": "settleguard-post-parts-dev",
+    "split_files": "settleguard-dev-split-files",
+    "record_events": "settleguard-dev-record-events",
+    "post_parts": "settleguard-dev-post-parts",
 }
 FUNCTIONS = tuple(STACKS)
 
-# The property that gives a resource a name of our choice, for each type that has one.
-OWN_NAME = {
-    "AWS::CloudWatch::Alarm": "AlarmName",
-    "AWS::DynamoDB::Table": "TableName",
-    "AWS::IAM::Role": "RoleName",
-    "AWS::Lambda::Function": "FunctionName",
-    "AWS::Logs::LogGroup": "LogGroupName",
-    "AWS::S3::Bucket": "BucketName",
-    "AWS::SNS::Topic": "TopicName",
-    "AWS::SQS::Queue": "QueueName",
+# Every name in the system, after `settleguard-<environment>-`. By type, with the property that sets
+# the name.
+NAMES = {
+    ("AWS::CloudWatch::Alarm", "AlarmName"): ["files-alarm", "events-alarm", "parts-alarm"],
+    ("AWS::DynamoDB::Table", "TableName"): ["ledger"],
+    ("AWS::IAM::Role", "RoleName"): [
+        "split-files-role",
+        "record-events-role",
+        "post-parts-role",
+        "empty-inbox-role",
+    ],
+    ("AWS::Lambda::Function", "FunctionName"): [
+        "split-files",
+        "record-events",
+        "post-parts",
+        "empty-inbox",
+    ],
+    # CloudFormation adds the account and the Region.
+    ("AWS::S3::Bucket", "BucketNamePrefix"): ["inbox"],
+    ("AWS::SNS::Topic", "TopicName"): ["alerts"],
+    ("AWS::SQS::Queue", "QueueName"): [
+        "files-queue",
+        "events-queue",
+        "parts-queue",
+        "files-dead-letters",
+        "events-dead-letters",
+        "parts-dead-letters",
+    ],
+}
+# These cannot be given a name.
+NAMELESS = {
+    "AWS::Lambda::EventSourceMapping",
+    "AWS::S3::BucketPolicy",
+    "AWS::SNS::Subscription",
+    "AWS::SQS::QueuePolicy",
+    # Empties the bucket, so that it can be deleted.
+    "Custom::S3AutoDeleteObjects",
 }
 
 # What a function uses to receive from its own queue and to send to another.
@@ -65,10 +92,10 @@ def test_the_app_describes_these_stacks_and_no_others(assembly: CloudAssembly) -
     # `stacks` would leave out those in a `cdk.Stage`.
     names = {stack.stack_name for stack in assembly.stacks_recursively}
     assert names == {
-        "settleguard-alerts-dev",
-        "settleguard-storage-dev",
+        "settleguard-dev-alerts",
+        "settleguard-dev-storage",
         *STACKS.values(),
-        "SettleGuardBudget",
+        "settleguard-budget",
     }
 
 
@@ -82,38 +109,55 @@ def test_the_data_and_the_alerts_are_apart_from_the_functions(system: Synthesize
     table, _ = system.only("AWS::DynamoDB::Table")
     topic, _ = system.only("AWS::SNS::Topic")
     subscription, _ = system.only("AWS::SNS::Subscription")
-    assert system.stacks["settleguard-storage-dev"] == {table}
-    assert system.stacks["settleguard-alerts-dev"] == {topic, subscription}
+    assert system.stacks["settleguard-dev-storage"] == {table}
+    assert system.stacks["settleguard-dev-alerts"] == {topic, subscription}
 
 
-def test_no_resource_has_a_name_that_two_environments_would_share(
+def test_every_resource_is_named_after_its_environment_and_its_purpose(
     system: SynthesizedStacks,
 ) -> None:
-    # CloudFormation starts the names that it makes with the name of the stack.
-    for id, resource in system.template["Resources"].items():
-        name = OWN_NAME.get(resource["Type"])
-        assert name not in resource.get("Properties", {}), f"{id} has a name of its own"
+    for (type, property), names in NAMES.items():
+        # A resource without the property would get a name from CloudFormation, and fails here.
+        found = [properties[property] for properties in system.resources(type).values()]
+        assert sorted(found) == sorted(f"settleguard-dev-{name}" for name in names)
+
+
+def test_a_function_its_role_and_its_queues_have_names_that_belong_together(
+    system: SynthesizedStacks,
+) -> None:
+    queues = system.resources("AWS::SQS::Queue")
+    for function, kind in {
+        "split_files": "files",
+        "record_events": "events",
+        "post_parts": "parts",
+    }.items():
+        _, properties = system.functions()[function]
+        name = STACKS[function]
+        assert properties["FunctionName"] == name
+        role = system.resources("AWS::IAM::Role")[system.role(function)]
+        assert role["RoleName"] == f"{name}-role"
+        assert queues[system.queue(function)]["QueueName"] == f"settleguard-dev-{kind}-queue"
+        dead_letters = queues[system.dead_letters(function)]["QueueName"]
+        assert dead_letters == f"settleguard-dev-{kind}-dead-letters"
+        [alarm] = [
+            alarm["AlarmName"]
+            for alarm in system.resources("AWS::CloudWatch::Alarm").values()
+            if alarm["Dimensions"][0]["Value"]["Fn::GetAtt"][0] == system.dead_letters(function)
+        ]
+        assert alarm == f"settleguard-dev-{kind}-alarm"
+
+
+def test_the_name_of_the_bucket_is_reserved_for_the_account(system: SynthesizedStacks) -> None:
+    # Any other name of a bucket is taken as soon as one account in the world has it.
+    _, bucket = system.only("AWS::S3::Bucket")
+    assert bucket["BucketNamespace"] == "account-regional"
+    assert "BucketName" not in bucket
 
 
 def test_the_system_has_these_types_of_resources_and_no_others(system: SynthesizedStacks) -> None:
     # The other tests look at the types they know, and would not notice a user with an access key.
     types = {resource["Type"] for resource in system.template["Resources"].values()}
-    assert types == {
-        "AWS::CloudWatch::Alarm",
-        "AWS::DynamoDB::Table",
-        "AWS::IAM::Role",
-        "AWS::Lambda::EventSourceMapping",
-        "AWS::Lambda::Function",
-        "AWS::Logs::LogGroup",
-        "AWS::S3::Bucket",
-        "AWS::S3::BucketPolicy",
-        "AWS::SNS::Subscription",
-        "AWS::SNS::Topic",
-        "AWS::SQS::Queue",
-        "AWS::SQS::QueuePolicy",
-        # Empties the bucket, so that it can be deleted.
-        "Custom::S3AutoDeleteObjects",
-    }
+    assert types == {type for type, _ in NAMES} | {"AWS::Logs::LogGroup"} | NAMELESS
 
 
 def test_a_function_is_in_one_stack_with_its_queues_role_logs_and_alarm(
@@ -314,6 +358,10 @@ def test_every_function_including_helpers_logs_to_a_group_in_the_stack(
     assert len(functions) == 4
     used = [function["LoggingConfig"]["LogGroup"] for function in functions]
     assert sorted(used, key=key) == sorted(map(ref, groups), key=key)
+    for function in functions:
+        # Where Lambda, its console and the check for leftovers look for the logs of a function.
+        group = groups[function["LoggingConfig"]["LogGroup"]["Ref"]]
+        assert group["LogGroupName"] == f"/aws/lambda/{function['FunctionName']}"
 
 
 def test_no_role_can_create_a_log_group(system: SynthesizedStacks) -> None:

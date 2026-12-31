@@ -18,6 +18,7 @@ class BudgetStack(cdk.Stack):
             self,
             "Monthly",
             budget=budgets.CfnBudget.BudgetDataProperty(
+                budget_name=id,
                 budget_type="COST",
                 time_unit="MONTHLY",
                 budget_limit=budgets.CfnBudget.SpendProperty(amount=monthly_usd, unit="USD"),
