@@ -7,7 +7,8 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "boto3>=1.45.8",
+    # `crt` is what reads the sign-in of `aws login`. Lambda brings a boto3 of its own.
+    "boto3[crt]>=1.45.8",
 ]
 
 [build-system]

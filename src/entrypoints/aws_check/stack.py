@@ -58,6 +58,7 @@ class CannotRun(Exception):
 class Deployment:
     """What the check needs of a deployed stack."""
 
+    region: str
     # Writes a file, given its name and lines.
     put: Callable[[str, Iterable[str]], None]
     facts: PartProgress
@@ -109,6 +110,7 @@ def connect(stack: str) -> Deployment:
     dynamodb, table = aws.dynamodb_client(), outputs["TableName"]
     sqs, cloudwatch = aws.sqs_client(), aws.cloudwatch_client()
     return Deployment(
+        region=cloudformation.meta.region_name,
         put=S3Files(aws.upload_client(), outputs["InboxName"]).put,
         facts=DynamoFactStore(dynamodb, table),
         ledger=DynamoLedger(dynamodb, table),
