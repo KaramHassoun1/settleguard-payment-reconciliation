@@ -1,8 +1,8 @@
 # Running SettleGuard on AWS
 
-**The stack has not run on AWS yet.** It has only been tested on one machine, against DynamoDB Local
-and imitations of S3, SQS and Lambda. Those do not show throttling, time limits, memory use, or
-whether the permissions are enough. Every AWS cost, time and rate on this page is an estimate.
+The stacks ran on AWS on 2026-12-31, in `eu-north-1`, and passed the check with 1,000 and with
+200,000 rows. The [results](benchmarks/milestone-2.md#results-on-aws) show times, conflicts,
+throttling and cost. Costs, times and rates on this page are estimates unless they say otherwise.
 
 Deploying is the decision of the project owner, and so is every step of the first run. Nothing in
 the tests or in CI deploys.
@@ -40,7 +40,7 @@ stacks: keep the quotation marks, or the terminal looks for files with such name
 ## What it costs
 
 Estimates from the [design](design/milestone-2-aws-ingestion.md#cost), before free allowances, at
-the prices of `us-east-1` in December 2026. **None of this has been measured.**
+the prices of `us-east-1` in December 2026.
 
 | One window of | 1,000 rows | 200,000 rows |
 |---|---|---|
@@ -51,7 +51,8 @@ the prices of `us-east-1` in December 2026. **None of this has been measured.**
 | **Total** | **about $0.02** | **about $2.50** |
 
 In `eu-north-1`, writes and reads of the table cost about 7% more, and Lambda, SQS and S3 the same.
-That makes about $2.70 for 200,000 rows.
+That makes about $2.70 for 200,000 rows. The run of 2026-12-31 came to
+[about $2.57](benchmarks/milestone-2.md#cost-of-the-200000-rows), from its measured use.
 
 A stack that is deployed but idle costs under $2 a month: checking the queues for messages, three
 alarms and storage. It has no servers, and nothing in it has an hourly price.
@@ -377,12 +378,14 @@ Do step 3 again, including the confirmation of the alerts. Then, in the reposito
 uv run python -m entrypoints.aws_check run --rows 200000 --json ~/settleguard-200000.json
 ```
 
-How long this takes is not known. It can be over an hour even if all is well, so the check waits up
-to 180 minutes. Change that with `--timeout-minutes <minutes>`. Keep the computer awake. If the
-check stops, the stack still finishes the window.
+On 2026-12-31 the window was posted after 36 minutes, and the whole check took 43. It can take
+longer even if all is well, so the check waits up to 180 minutes. Change that with
+`--timeout-minutes <minutes>`. Keep the computer awake. If the check stops, the stack still finishes
+the window.
 
 Then do step 5 again. The results of both runs belong in
-[docs/benchmarks/milestone-2.md](benchmarks/milestone-2.md), next to the local ones.
+[docs/benchmarks/milestone-2.md](benchmarks/milestone-2.md#results-on-aws), next to those of
+2026-12-31. CloudWatch keeps the logs for a week, and step 5 deletes them.
 
 ## Upload your own file
 

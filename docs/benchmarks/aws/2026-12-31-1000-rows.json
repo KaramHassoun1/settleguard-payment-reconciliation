@@ -1,0 +1,32 @@
+{
+  "window_id": "check-20261231T164034.479846Z",
+  "rows": 1000,
+  "seed": 1,
+  "first_ref": 6313864043,
+  "uploaded_events": 2093,
+  "parts": 1,
+  "posted_parts": 1,
+  "seconds": 43.574023,
+  "seconds_at_least": 40.825094,
+  "dead_letters": {},
+  "ledger": {
+    "expected_digest": "6f6a3171a44f9cfc43d2fff629674a38c1a88e9195634cf2cac26edab9f252da",
+    "digest": "6f6a3171a44f9cfc43d2fff629674a38c1a88e9195634cf2cac26edab9f252da",
+    "expected_entries": 1930,
+    "entries": 1930,
+    "expected_exceptions": 91,
+    "exceptions": 91,
+    "trial_balance_ok": true
+  },
+  "writes": {
+    "problem": null,
+    "conflicts": 51,
+    "throttled": 0,
+    "units": 16188,
+    "cost_microdollars": 10845,
+    "estimated_units": 15692,
+    "estimated_cost_microdollars": 10513,
+    "price_region": "eu-north-1"
+  },
+  "passed": true
+}
