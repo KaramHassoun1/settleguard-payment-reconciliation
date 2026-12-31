@@ -95,13 +95,13 @@ def overtaken_runs(actions: Sequence[Action]) -> Iterator[InMemoryLedger]:
         for others in [once] if overtaken == overtaking else [once, again]:
             for before in range(len(others) + 1):
                 earlier, later = others[:before], others[before:]
-                yield from _runs(earlier, actions[overtaken], actions[overtaking], later)
+                yield from runs_overtaken(earlier, actions[overtaken], actions[overtaking], later)
 
 
-def _runs(
+def runs_overtaken(
     earlier: Sequence[Action], overtaken: Action, overtaking: Action, later: Sequence[Action]
 ) -> Iterator[InMemoryLedger]:
-    """One run for each call at which the action can be overtaken."""
+    """The ledger of one run for each call at which the action can be overtaken."""
     for at in count(1):
         turns = Turns()
         ledger, calendar = OvertakenLedger(turns), OvertakenCalendar(turns)

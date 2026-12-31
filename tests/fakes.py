@@ -30,7 +30,7 @@ from application.use_cases.record_fact import RecordFact
 from application.waiting import section_of
 from domain.digest import ledger_digest
 from domain.errors import FactConflict
-from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
 from domain.payments import Card, Change, Closing
@@ -387,6 +387,14 @@ def is_empty(ledger: InMemoryLedger) -> bool:
 
 def facts_of(data: Dataset) -> list[Fact]:
     return [*data.captures, *data.rows]
+
+
+def window_of(window_id: str, window_date: date, facts: Iterable[Fact]) -> tuple[Event, ...]:
+    """The facts, and a close event that counts them."""
+    facts = list(facts)
+    captures = sum(isinstance(fact, PaymentCaptured) for fact in facts)
+    close = WindowClosed("close", window_id, captures, len(facts) - captures, window_date)
+    return (*facts, close)
 
 
 def digest_of(ledger: LedgerReader) -> str:
