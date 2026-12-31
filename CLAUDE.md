@@ -57,9 +57,10 @@ updates that page.
 - Put a limit of a service in its adapter. A new limit in `application` is one of our own, and
   states its reason.
 - Build the adapters of `src/adapters` only in a wiring module, never in a handler or a command.
-- Give a new function on AWS a package in `entrypoints/lambdas` and a stack in `infra/cdk`, called
-  `settleguard-<part>-<environment>`. What it stores goes into the stack `storage`. Give no resource
-  a name of its own.
+- Give a new function on AWS a package in `entrypoints/lambdas` and a stack in `infra/cdk`. What it
+  stores goes into the stack `storage`.
+- Name everything on AWS `settleguard-<environment>-<purpose>`, in lower case with hyphens, through
+  `PartStack.name`.
 - Keep measuring, checking and reporting apart in a command, in a module each. Progress lines may
   stay with the measuring.
 - Keep a step without ports of its own a function, like `match()`.

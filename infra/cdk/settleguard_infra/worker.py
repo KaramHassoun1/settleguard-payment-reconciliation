@@ -16,6 +16,7 @@ from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
 from entrypoints.lambdas import batch
+from settleguard_infra.part import PartStack
 
 _SRC = Path(__file__).resolve().parents[3] / "src"
 
@@ -49,21 +50,24 @@ class Queues(NamedTuple):
     dead_letters: sqs.Queue
 
 
-def add_queues(scope: Construct, name: str, worker: Worker, alerts: sns.Topic) -> Queues:
+def add_queues(stack: PartStack, name: str, worker: Worker, alerts: sns.Topic) -> Queues:
     """The queue that feeds a worker, and its dead-letter queue with an alarm.
 
     The stack gets their URLs as outputs, `<name>QueueUrl` and `<name>DeadLettersUrl`.
     """
+    kind = name.lower()
     dead_letters = sqs.Queue(
-        scope,
+        stack,
         f"{name}DeadLetters",
+        queue_name=stack.name(f"{kind}-dead-letters"),
         enforce_ssl=True,
         retention_period=cdk.Duration.days(14),
         removal_policy=cdk.RemovalPolicy.DESTROY,
     )
     main = sqs.Queue(
-        scope,
+        stack,
         f"{name}Queue",
+        queue_name=stack.name(f"{kind}-queue"),
         enforce_ssl=True,
         # Six times the time limit, as AWS advises, so that Lambda can retry a throttled call.
         visibility_timeout=cdk.Duration.minutes(6 * worker.timeout_minutes),
@@ -71,9 +75,10 @@ def add_queues(scope: Construct, name: str, worker: Worker, alerts: sns.Topic) -
         removal_policy=cdk.RemovalPolicy.DESTROY,
     )
     alarm = cloudwatch.Alarm(
-        scope,
+        stack,
         f"{name}DeadLettersAlarm",
-        alarm_description=f"SettleGuard set messages from the {name.lower()} queue aside",
+        alarm_name=stack.name(f"{kind}-alarm"),
+        alarm_description=f"SettleGuard set messages from the {kind} queue aside",
         metric=dead_letters.metric_approximate_number_of_messages_visible(
             period=cdk.Duration.minutes(1), statistic="Maximum"
         ),
@@ -83,13 +88,13 @@ def add_queues(scope: Construct, name: str, worker: Worker, alerts: sns.Topic) -
         treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
     )
     alarm.add_alarm_action(cloudwatch_actions.SnsAction(alerts))
-    cdk.CfnOutput(scope, f"{name}QueueUrl", value=main.queue_url)
-    cdk.CfnOutput(scope, f"{name}DeadLettersUrl", value=dead_letters.queue_url)
+    cdk.CfnOutput(stack, f"{name}QueueUrl", value=main.queue_url)
+    cdk.CfnOutput(stack, f"{name}DeadLettersUrl", value=dead_letters.queue_url)
     return Queues(main, dead_letters)
 
 
 def add_function(
-    scope: Construct,
+    stack: PartStack,
     worker: Worker,
     source: sqs.Queue,
     *,
@@ -97,14 +102,18 @@ def add_function(
     sends_to: Mapping[str, sqs.IQueue],
     permissions: Sequence[iam.PolicyStatement],
 ) -> None:
-    """A function fed by a queue. It may send to the queues whose URLs it gets, and no other.
+    """A function fed by a queue, with the name of its stack.
+
+    It may send to the queues whose URLs it gets, and to no other.
 
     The `grant` methods of the CDK are not used, because they allow more than is needed.
     """
-    log_group = add_log_group(scope, f"{worker.name}Logs")
+    name = stack.stack_name
+    log_group = add_log_group(stack, f"{worker.name}Logs", name)
     role = iam.Role(
-        scope,
+        stack,
         f"{worker.name}Role",
+        role_name=f"{name}-role",
         assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
         inline_policies={
             "Work": iam.PolicyDocument(
@@ -122,8 +131,9 @@ def add_function(
         },
     )
     function = lambda_.Function(
-        scope,
+        stack,
         worker.name,
+        function_name=name,
         runtime=lambda_.Runtime.PYTHON_3_13,
         architecture=lambda_.Architecture.ARM_64,
         handler=f"{worker.handler.__module__}.{worker.handler.__name__}",
@@ -139,7 +149,7 @@ def add_function(
         recursive_loop=lambda_.RecursiveLoop.ALLOW if worker.may_loop else None,
     )
     lambda_.EventSourceMapping(
-        scope,
+        stack,
         f"{worker.name}Source",
         target=function,
         event_source_arn=source.queue_arn,
@@ -149,10 +159,12 @@ def add_function(
     )
 
 
-def add_log_group(scope: Construct, name: str) -> logs.LogGroup:
+def add_log_group(scope: Construct, id: str, function_name: str) -> logs.LogGroup:
+    """The logs of a function, where Lambda would put them itself."""
     return logs.LogGroup(
         scope,
-        name,
+        id,
+        log_group_name=f"/aws/lambda/{function_name}",
         retention=logs.RetentionDays.ONE_WEEK,
         removal_policy=cdk.RemovalPolicy.DESTROY,
     )

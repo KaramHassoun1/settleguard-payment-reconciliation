@@ -144,7 +144,7 @@ flowchart TD
 `SplitFiles`, `RecordEvents` and `PostParts` are Lambda functions: code that AWS runs when a message
 arrives. S3 stores the files, and SQS queues carry the messages. No function runs while there is no
 work. Each function has a stack of its own, with its queue. The table has another, and so do the
-alerts. Their names end with the environment, such as `settleguard-storage-dev`.
+alerts. All names start with the environment, such as `settleguard-dev-ledger` for the table.
 
 **Posting in parts.** One call of `PostParts` may take 5 minutes, so a window is posted in parts of
 about 10,000 facts. A payment belongs to a part by a hash of its reference. The matcher decides each

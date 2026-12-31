@@ -15,6 +15,7 @@ from constructs import Construct
 
 from entrypoints.lambdas import settings
 from entrypoints.lambdas.split_files.handler import split_files
+from settleguard_infra.part import PartStack
 from settleguard_infra.worker import (
     WRITE_LOGS,
     Queues,
@@ -28,9 +29,11 @@ from settleguard_infra.worker import (
 _WORKER = Worker("SplitFiles", split_files, timeout_minutes=5, batch_size=1, max_concurrency=2)
 
 
-class SplitFilesStack(cdk.Stack):
-    def __init__(self, scope: Construct, id: str, *, alerts: sns.Topic, events: Queues) -> None:
-        super().__init__(scope, id)
+class SplitFilesStack(PartStack):
+    def __init__(
+        self, scope: Construct, environment: str, *, alerts: sns.Topic, events: Queues
+    ) -> None:
+        super().__init__(scope, environment, "split-files")
         self.queues = add_queues(self, "Files", _WORKER, alerts)
         self.inbox = self._inbox(self.queues.main)
         add_function(
@@ -52,12 +55,15 @@ class SplitFilesStack(cdk.Stack):
         inbox = s3.Bucket(
             self,
             "Inbox",
+            # Followed by the account and the Region. No other account can take such a name.
+            bucket_name_prefix=self.name("inbox"),
+            bucket_namespace=s3.BucketNamespace.ACCOUNT_REGIONAL,
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             enforce_ssl=True,
             auto_delete_objects=True,
             removal_policy=cdk.RemovalPolicy.DESTROY,
         )
-        self._tie_helper_logs_to_the_stack()
+        self._adapt_the_helper()
 
         permission = files.add_to_resource_policy(
             iam.PolicyStatement(
@@ -91,17 +97,20 @@ class SplitFilesStack(cdk.Stack):
             bucket.node.add_dependency(permission.policy_dependable)
         return inbox
 
-    def _tie_helper_logs_to_the_stack(self) -> None:
-        """Let the CDK's function that empties the bucket log to a group in the stack and no other.
+    def _adapt_the_helper(self) -> None:
+        """Name the CDK's function that empties the bucket, and let it log to a group in the stack.
 
         By default it has no group in the stack, and its role may create one. Its rights on the
         bucket are not in the role but in the policy of the bucket, so they stay.
         """
-        helper_logs = add_log_group(self, "EmptyInboxLogs")
+        name = self.name("empty-inbox")
+        helper_logs = add_log_group(self, "EmptyInboxLogs", name)
         provider = self.node.find_child("Custom::S3AutoDeleteObjectsCustomResourceProvider")
         handler = cast(cdk.CfnResource, provider.node.find_child("Handler"))
+        handler.add_property_override("FunctionName", name)
         handler.add_property_override("LoggingConfig", {"LogGroup": helper_logs.log_group_name})
         role = cast(cdk.CfnResource, provider.node.find_child("Role"))
+        role.add_property_override("RoleName", f"{name}-role")
         role.add_property_deletion_override("ManagedPolicyArns")
         write_logs = iam.PolicyDocument(statements=[allow(WRITE_LOGS, helper_logs.log_group_arn)])
         role.add_property_override(

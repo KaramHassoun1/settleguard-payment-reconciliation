@@ -37,9 +37,6 @@ DEAD_LETTER_OUTPUTS = ("FilesDeadLettersUrl", "EventsDeadLettersUrl", "PartsDead
 # has none, because it is meant to stay.
 PROJECT_TAG, PROJECT = "project", "settleguard"
 ENVIRONMENT_TAG = "environment"
-# Lambda makes a group with this start for a function that has none. Ours have one in their stack,
-# so any that is found is left over. AWS shortens long names, so the environment can be missing.
-LAMBDA_LOGS = "/aws/lambda/settleguard-"
 # The metrics of the table, by the ID they have in a request.
 METRICS = {
     "conflicts": "TransactionConflict",
@@ -105,7 +102,12 @@ def is_temporary(error: Exception) -> bool:
 
 
 def stack_name(part: str, environment: str) -> str:
-    return f"settleguard-{part}-{environment}"
+    return _prefix(environment) + part
+
+
+def _prefix(environment: str) -> str:
+    """How the name of every stack and every function starts."""
+    return f"settleguard-{environment}-"
 
 
 def connect(environment: str) -> Deployment:
@@ -226,11 +228,9 @@ def find_leftovers(environment: str) -> Leftovers:
     ]
     log_groups = [
         group["logGroupName"]
-        # Those that CloudFormation names start with the name of their stack.
-        for prefix in (LAMBDA_LOGS, *(f"{name}-" for name in names))
         for page in aws.logs_client()
         .get_paginator("describe_log_groups")
-        .paginate(logGroupNamePrefix=prefix)
+        .paginate(logGroupNamePrefix=f"/aws/lambda/{_prefix(environment)}")
         for group in page["logGroups"]
     ]
     return Leftovers(

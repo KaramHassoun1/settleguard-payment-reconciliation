@@ -159,25 +159,25 @@ window would have to be copied over the network before a part can be posted.
 
 ## Stacks on AWS
 
-The system is five stacks for each environment, called `settleguard-<part>-<environment>`. Each is a
+The system is five stacks for each environment, called `settleguard-<environment>-<part>`. Each is a
 module in `infra/cdk/settleguard_infra`:
 
 | Stack | Holds | Needs |
 |---|---|---|
-| `settleguard-alerts-dev` | The topic for the alerts, with the email address | |
-| `settleguard-storage-dev` | The table | |
-| `settleguard-post-parts-dev` | The function, its role and log group, the parts queue, its dead-letter queue and the alarm | The table and the alert topic |
-| `settleguard-record-events-dev` | The same, with the events queue | The table, the parts queue and the alert topic |
-| `settleguard-split-files-dev` | The same, with the files queue. Also the inbox, and the function that empties it when the stack is deleted | The events queue, its dead-letter queue and the alert topic |
+| `settleguard-dev-alerts` | The topic for the alerts, with the email address | |
+| `settleguard-dev-storage` | The table | |
+| `settleguard-dev-post-parts` | The function, its role and log group, the parts queue, its dead-letter queue and the alarm | The table and the alert topic |
+| `settleguard-dev-record-events` | The same, with the events queue | The table, the parts queue and the alert topic |
+| `settleguard-dev-split-files` | The same, with the files queue. Also the inbox, and the function that empties it when the stack is deleted | The events queue, its dead-letter queue and the alert topic |
 
-A sixth stack, `SettleGuardBudget`, holds the budget. It is there once for the whole account, and
+A sixth stack, `settleguard-budget`, holds the budget. It is there once for the whole account, and
 stays when the system is deleted.
 
-The three stacks with a function are built with `worker.py`, and `system.py` passes each stack what
-it needs. Each function needs something of the one above it, so the stacks are created in this order
-and deleted the other way round. The pattern `"settleguard-*-dev"` stands for all five in
-`cdk deploy` and `cdk destroy`. If one stack fails, the command stops there, and running it again
-goes on from there.
+All five are a `PartStack`, from `part.py`, which sets their name and their tags. The three with a
+function are built with `worker.py`, and `system.py` passes each stack what it needs. Each function
+needs something of the one above it, so the stacks are created in this order and deleted the other
+way round. The pattern `"settleguard-dev-*"` stands for all five in `cdk deploy` and `cdk destroy`.
+If one stack fails, the command stops there, and running it again goes on from there.
 
 **Environments.** `-c env=<name>` says which environment to describe, and without it that is `dev`,
 the only one so far. To add one, put its name in `ENVIRONMENTS` in `system.py`. Before that, settle
@@ -215,14 +215,29 @@ could not say which part of which environment it is. The price of separate stack
 - The AWS check has to read the outputs of several stacks.
 - The tests have to join the templates, in `tests/infra/synthesized.py`.
 
-**No resource has a name of its own.** CloudFormation makes the names of queues, functions and the
-table from the name of the stack, so two environments never collide. It shortens the long name of a
-function, which can cut off the environment.
+**Names.** Everything is called `settleguard-<environment>-<purpose>`, in lower case with hyphens:
+the table `settleguard-dev-ledger`, for example, or the queue `settleguard-dev-files-queue`. A
+function is called like its stack. S3 adds the account and the Region to the name of the inbox, and
+so [reserves it for the account](https://docs.aws.amazon.com/AmazonS3/latest/userguide/gpbucketnamespaces.html),
+in every Region but Bahrain and the UAE. A test lists every name.
+
+- **Environment before purpose:** lists in the console sort by environment, and one prefix finds all
+  that belongs to it.
+- **Hyphens and not underscores:** buckets and stacks may not have underscores.
+- **Names of our own:** otherwise CloudFormation makes them from the name of the stack, the ID in the
+  code and random characters, and shortens them, which cut off the environment of one function.
+
+The guide of the CDK
+[advises against names of our own](https://docs.aws.amazon.com/cdk/v2/guide/best-practices.html#best-practices-apps-names),
+for two reasons. A name exists once in an account and Region, so an environment can too. And
+CloudFormation cannot replace a resource with such a name. A change that needs a new one fails, until
+the name is changed too. For the table that is welcome: it cannot be swapped for an empty one
+unnoticed.
 
 **Decide where a resource goes before it is deployed.** If a stack is renamed later, the next
 deployment makes a new one, and the old one stays until somebody deletes it. If a resource moves to
-another stack, it is made anew there and deleted here. The messages in a queue, the files in the
-inbox or the rows of the table would be lost.
+another stack, the old one has to be deleted before the new one can have its name. The messages in a
+queue, the files in the inbox or the rows of the table would be lost.
 
 **Not a way to handle more load.** How much runs at once is set by the `max_concurrency` of each
 function, 10 in total, and by the number of parts that a window is split into.
@@ -244,14 +259,14 @@ The rules are in [CLAUDE.md](../CLAUDE.md#new-features). These places are easy t
   - in `pyproject.toml`, a place in the contract "Functions do not depend on each other"
   - in `infra/cdk/settleguard_infra`, a module with its stack, built with `worker.py`. What it
     stores goes into `storage.py`.
-  - in `system.py`, the stack, and its place in the loop that sets the tags
+  - in `system.py`, the stack
   - in `entrypoints/aws_check/stack.py`, its stack in `OUTPUTS`, and the output with the URL of its
     dead-letter queue in `DEAD_LETTER_OUTPUTS` too, or the AWS check does not look at that queue
   - a `max_concurrency` within the 10 for all functions. The present three use all of them, so one
     has to give some up.
   - in `.github/workflows/ci.yml`, its handler in the import of the built wheel
-  - in `tests/infra/test_system_stack.py`, its line in `STACKS`, its rights, settings and
-    environment, its output, and the numbers of functions and queues
+  - in `tests/infra/test_system_stack.py`, its line in `STACKS`, its names in `NAMES`, its rights,
+    settings and environment, its output, and the numbers of functions and queues
   - in `tests/integration/test_lambda_wiring.py`, `NEEDED`, and `QUEUES` if it adds a queue
   - in `tests/integration/test_aws_check.py`, `STACKS`, `DEAD_LETTERS`, and the seconds that a look
     at all dead-letter queues takes in one test
