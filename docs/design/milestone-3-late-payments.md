@@ -1,6 +1,6 @@
 # SettleGuard Milestone 3, first half: late payments
 
-Status: approach approved 2026-12-31, design not yet approved. Items marked **(call)** were settled while writing this up.
+Status: approved 2026-12-31. Items marked **(call)** were settled while writing this up.
 
 ## Intent
 
