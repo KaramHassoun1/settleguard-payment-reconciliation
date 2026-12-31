@@ -160,8 +160,12 @@ Later minutes wrote more, up to 3,563 units per second, without a throttled writ
 **Conflicts.** All of them happened while recording, none while posting. The write units are 1.8%
 above the estimate without conflicts. The design allowed for about a tenth.
 
-**Speed.** The 5 functions that record events were busy for about half of that time. So the number
-of functions is not all that limits the rate. What else does is not known.
+**Speed.** The 5 functions that record events were busy for only half of that time. A call recorded
+10 events in 85 ms on average, and then its function waited 88 ms for the next call. In that time the
+trigger of Lambda deletes the finished messages, fetches the next ones and starts the function again.
+Nothing else held it up: hundreds of thousands of events were waiting, every call was full, and
+neither Lambda nor the writes to the table were throttled. The wait comes once per call, so larger
+batches should record faster. That has not been tried.
 
 ### Distance to the limits
 
