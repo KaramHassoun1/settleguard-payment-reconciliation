@@ -45,12 +45,18 @@ def replay(books: Books, run: Run, *windows: Dataset, seed: int) -> set[str]:
     return digests
 
 
-def test_ten_shuffles_give_one_ledger(new_books: Callable[[], Books], run: Run) -> None:
-    digests = set[str]()
-    for seed in range(10):
-        digests |= replay(new_books(), run, DATA, seed=seed)
+def digest_in_order(*windows: Dataset) -> str:
+    """Of the ledger after every event once, window after window, from a worker in memory."""
+    events = [event for window in windows for event in window.events()]
+    return deliver(memory_books(), InMemoryQueue(), events)
 
-    assert len(digests) == 1
+
+@pytest.mark.parametrize("seed", range(10))
+def test_ten_shuffles_give_one_ledger(new_books: Callable[[], Books], run: Run, seed: int) -> None:
+    """One case for each shuffle, which keeps the runs on DynamoDB short. All are compared with the
+    ledger of the same run in memory, so together they show that the ten give one.
+    """
+    assert replay(new_books(), run, DATA, seed=seed) == {digest_in_order(DATA)}
 
 
 def test_ten_replays_into_one_ledger_change_nothing(
@@ -64,14 +70,14 @@ def test_ten_replays_into_one_ledger_change_nothing(
     assert len(digests) == 1
 
 
+@pytest.mark.parametrize("seed", range(10))
 def test_ten_shuffles_of_two_interleaved_windows_give_one_ledger(
-    new_books: Callable[[], Books], run: Run
+    new_books: Callable[[], Books], run: Run, seed: int
 ) -> None:
-    digests = set[str]()
-    for seed in range(10):
-        digests |= replay(new_books(), run, FIRST, SECOND, seed=seed)
+    """One case for each shuffle, as above."""
+    digests = replay(new_books(), run, FIRST, SECOND, seed=seed)
 
-    assert len(digests) == 1
+    assert digests == {digest_in_order(FIRST, SECOND)}
 
 
 @settings(max_examples=300, deadline=None)
