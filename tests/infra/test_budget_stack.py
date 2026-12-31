@@ -102,3 +102,28 @@ def test_the_app_describes_the_system_and_the_given_budget(tmp_path: Path) -> No
     template: Any = json.loads((tmp_path / "settleguard-budget.template.json").read_text())
     [budget] = template["Resources"].values()
     assert budget["Properties"]["Budget"]["BudgetLimit"]["Amount"] == 25
+
+
+@pytest.mark.parametrize("days", ["0", "7.5", "abc", "400", "1_0", ""])
+def test_the_app_refuses_waiting_days_that_are_no_number_from_1_to_365(
+    tmp_path: Path, days: str
+) -> None:
+    done = run_app(tmp_path, alert_email=ALERT_EMAIL, waiting_days=days)
+
+    assert done.returncode == 1
+    assert "waiting_days" in done.stderr
+    assert "Traceback" not in done.stderr
+    assert not list(tmp_path.iterdir())
+
+
+def test_the_app_gives_post_parts_the_waiting_days(tmp_path: Path) -> None:
+    done = run_app(tmp_path, alert_email=ALERT_EMAIL, waiting_days="10")
+
+    assert done.returncode == 0, done.stderr
+    template: Any = json.loads((tmp_path / "settleguard-dev-post-parts.template.json").read_text())
+    [function] = [
+        resource["Properties"]
+        for resource in template["Resources"].values()
+        if resource["Type"] == "AWS::Lambda::Function"
+    ]
+    assert function["Environment"]["Variables"]["WAITING_DAYS"] == "10"
