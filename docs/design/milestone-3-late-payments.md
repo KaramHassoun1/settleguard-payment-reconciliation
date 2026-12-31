@@ -91,7 +91,7 @@ An event ID is unique only within its window. So far the evidence of an entry al
 
 ### The payment card
 
-The item that holds the status of a payment becomes its card. It adds what later rows are compared with (amount, currency, expected fee, and the window, date and event ID of the capture), whether the payment is waiting or overdue, and the windows that brought rows before the capture.
+The item that holds the status of a payment becomes its card. It adds what later rows are compared with (amount, currency, expected fee, and the window, date and event ID of the capture), whether the payment is waiting or overdue, the row that settled it, and the windows that brought rows before the capture.
 
 Every step below is one transaction, so its lines are written together or not at all.
 
@@ -149,7 +149,7 @@ An exception is open or closed. A closed one keeps its content and names the eve
 - **Schedule.** One EventBridge schedule sends the day message to the events queue at 06:00 UTC, through a role that may do only that. If it cannot, the message goes to the dead-letter queue of the events queue, which has an alarm. It is in the stack of `record-events`, with the queue it writes to. **(call)**
 - **No new function.** The three functions use all 10 parallel runs that a new account may have. `post-parts` takes a second kind of message instead.
 - **Rights.** Taking a line off the waiting list is a delete, and so far no function may delete an item. `post-parts` gets that right only for keys that begin with `WAITING#`, so entries, cards and exceptions still cannot be deleted. Only AWS can show that this condition works as documented.
-- **Setting.** The 7 days are an environment variable of `post-parts`, set with `-c waiting_days=<days>` at deployment. At least 1. A new value applies from the next day message, and does not take back what was flagged.
+- **Setting.** The 7 days are an environment variable of `post-parts`, set with `-c waiting_days=<days>` at deployment. From 1 to 365. A new value applies from the next day message, and does not take back what was flagged.
 
 ### Code
 
@@ -178,7 +178,7 @@ These are estimates, without conflicts and for IDs of the usual length. The sche
 
 ## Test data
 
-The generator gains a history: several windows on consecutive days, day messages, and an answer key that comes from the story chosen for each payment, never from the matcher. The stories:
+The generator gains a history: several windows on different days, day messages, and an answer key that comes from the story chosen for each payment, never from the matcher. The stories:
 
 - paid in its own window, in a later one, or after more than 7 days
 - never paid and overdue, or never paid and still waiting at the end
