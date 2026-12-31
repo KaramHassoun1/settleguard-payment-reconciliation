@@ -19,6 +19,8 @@ from domain.matching import (
     decide,
     duplicate_row,
     match,
+    missing_in_ledger,
+    missing_in_settlement,
 )
 from domain.refs import make_ref
 
@@ -247,6 +249,15 @@ def test_a_payment_is_decided_only_by_its_own_rows_of_one_window(
 def test_a_second_payout_belongs_to_its_own_window_and_names_the_first() -> None:
     assert duplicate_row(R1.evidence, LATE_1) == ReconException(
         "w2", ReasonCode.DUPLICATE_ROW, (Evidence("w1", "r1"), LATE_1_ID)
+    )
+
+
+def test_a_fact_whose_counterpart_is_missing_is_reported_alone_in_its_own_window() -> None:
+    assert missing_in_settlement(C1) == ReconException(
+        "w1", ReasonCode.MISSING_IN_SETTLEMENT, (Evidence("w1", "c1"),)
+    )
+    assert missing_in_ledger(R1) == ReconException(
+        "w1", ReasonCode.MISSING_IN_LEDGER, (Evidence("w1", "r1"),)
     )
 
 

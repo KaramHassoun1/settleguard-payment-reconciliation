@@ -1,7 +1,7 @@
 """What is known of one payment, across windows, and the steps that change it.
 
 Pure: a step takes a card and returns the change to write. It raises PostingConflict if the card
-does not allow the step.
+does not allow the step, and ValueError for an event of another payment.
 """
 
 from dataclasses import dataclass, replace
@@ -34,7 +34,8 @@ class Card:
     capture: PaymentCaptured | None = None
     window_date: date | None = None  # of the capture's window
     status: str | None = None  # as in STATUS_CHANGES
-    awaiting: Awaiting | None = None  # None once a row has come, right or wrong
+    # None before the capture, and once a row has come, right or wrong.
+    awaiting: Awaiting | None = None
     settled_by: Evidence | None = None
     noted_windows: frozenset[str] = frozenset()  # brought rows before the capture
 
@@ -62,6 +63,7 @@ def capture_payment(
     card: Card, capture: PaymentCaptured, window_date: date, has_rows: bool
 ) -> Change:
     """Post the capture. The payment waits, unless rows for it came with it or before it."""
+    _require_same_payment(card, capture)
     if card.capture is not None:
         raise _conflict(card, "it has a capture already")
     waits = not has_rows and not card.noted_windows
@@ -103,6 +105,7 @@ def settle(card: Card, match: Match) -> Change:
 
 def find_wrong_row(card: Card, row: SettlementRow) -> Change:
     """Stop waiting. The row does not settle the payment, but has an exception of its own."""
+    _require_same_payment(card, row)
     if card.capture is None or card.awaiting is None:
         raise _conflict(card, "it does not wait for a row")
     after = replace(card, revision=card.revision + 1, awaiting=None)
@@ -115,6 +118,13 @@ def flag_overdue(card: Card) -> Change:
         raise _conflict(card, "only a waiting payment can become overdue")
     after = replace(card, revision=card.revision + 1, awaiting=Awaiting.OVERDUE)
     return Change(card, after, opens=missing_in_settlement(card.capture))
+
+
+def _require_same_payment(card: Card, event: PaymentCaptured | SettlementRow) -> None:
+    if event.payment_ref != card.payment_ref:
+        raise ValueError(
+            f"an event with reference {event.payment_ref!r} cannot change {card.payment_ref}"
+        )
 
 
 def _end_overdue(card: Card, capture: PaymentCaptured, row: Evidence) -> Closing | None:

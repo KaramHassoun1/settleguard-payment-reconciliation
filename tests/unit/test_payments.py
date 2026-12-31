@@ -210,3 +210,17 @@ def test_a_step_that_the_card_does_not_allow_is_a_conflict(
 ) -> None:
     with pytest.raises(PostingConflict, match=f"^{REF} is {state}: "):
         step(card)
+
+
+@pytest.mark.parametrize("card", [NEW, WAITING], ids=["new", "captured"])
+def test_the_capture_of_another_payment_does_not_go_on_a_card(card: Card) -> None:
+    other = replace(C1, payment_ref=make_ref(2))
+    with pytest.raises(ValueError, match=f"{make_ref(2)}.*{REF}"):
+        capture_payment(card, other, JAN_1, has_rows=False)
+
+
+@pytest.mark.parametrize("card", [NEW, WAITING, OVERDUE], ids=["new", "waiting", "overdue"])
+def test_the_row_of_another_payment_does_not_end_the_waiting(card: Card) -> None:
+    other = replace(WRONG, payment_ref=make_ref(2))
+    with pytest.raises(ValueError, match=f"{make_ref(2)}.*{REF}"):
+        find_wrong_row(card, other)
