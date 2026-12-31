@@ -84,6 +84,9 @@ def _to_date(field: str, text: str) -> date:
 def _to_day(field: str, text: str) -> date:
     """A date, or the date of a time in UTC, because a schedule on AWS can insert only a time."""
     if not _UTC_TIME.fullmatch(text):
+        if not _DATE.fullmatch(text):
+            forms = "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ"
+            raise ValueError(f"{field} must have the form {forms}: {text!r}")
         return _to_date(field, text)
     try:
         return datetime.fromisoformat(text).date()

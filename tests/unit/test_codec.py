@@ -115,6 +115,14 @@ def test_a_day_in_another_form_raises_value_error(value: str) -> None:
         from_json(day_json(value))
 
 
+def test_the_reason_for_a_refused_day_names_both_forms() -> None:
+    # A time with an offset has the date in front, so naming only that form would mislead.
+    with pytest.raises(
+        ValueError, match=r"^day must have the form YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ:"
+    ):
+        from_json(day_json("2027-01-08T06:00:00+02:00"))
+
+
 @pytest.mark.parametrize("value", [20270108, None, ["2027-01-08"]])
 def test_a_day_that_is_not_text_raises_type_error(value: object) -> None:
     with pytest.raises(TypeError, match=r"^day "):
