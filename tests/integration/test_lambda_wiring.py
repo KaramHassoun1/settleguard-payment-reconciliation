@@ -215,7 +215,8 @@ def test_the_setting_of_the_waiting_days_reaches_late_windows_and_sections(
     assert deployment.receive("parts-dead-letters") == []
 
 
-@pytest.mark.parametrize("value", ["0", "366", "7.5", "seven"])
+# int() would read "1_0" as 10, and take the signs, spaces and digits of other scripts as well.
+@pytest.mark.parametrize("value", ["0", "366", "7.5", "seven", "1_0", "+7", "-7", " 7", "\u0667"])
 def test_waiting_days_that_are_no_number_from_1_to_365_are_refused_by_name(
     deployment: Deployment, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:

@@ -1,6 +1,7 @@
 """What happens to one delivered message, on in-memory ports."""
 
 import json
+import re
 from collections.abc import Callable
 from datetime import date
 
@@ -250,14 +251,17 @@ def test_a_section_is_flagged() -> None:
         ({"day": "2027-01-08", "index": 16}, "ValueError: index "),
         ({"day": "2027-01-08", "index": -1}, "ValueError: index "),
         ({"day": "2027-01-08", "index": None}, "TypeError: index "),
-        ({"index": 0}, "TypeError: "),
+        ({"index": 0}, "TypeError: .*'day'"),
     ],
 )
 def test_an_unreadable_section_is_a_dead_letter(fields: dict[str, object], error: str) -> None:
     delivery = Delivery()
+    # A payment that a section of 8 January would flag, if it were read.
+    post_facts(delivery.ledger)([CAPTURE], [], WINDOW_DATE)
     body = json.dumps({"type": "waiting_section", **fields})
 
     assert delivery.part(body) is Outcome.DEAD_LETTERED
 
     assert delivery.dead_letters.messages[0].body == body
-    assert delivery.reason().startswith(error)
+    assert re.match(error, delivery.reason())
+    assert delivery.ledger.exceptions() == []
