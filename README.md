@@ -7,9 +7,9 @@ SettleGuard reconciles a payment provider's settlement rows against a double-ent
 built so that redelivered, reordered and interrupted processing does not post a payment twice.
 
 The same core runs in two ways: as a worker on one machine, and as a stack on AWS that takes files
-from S3 and posts them with Lambda. **The stack has not run on AWS yet.** So far it has only been
-tested on one machine. The tests and the benchmark need no AWS account, because they use DynamoDB
-Local. The data is synthetic, and there is no LLM yet.
+from S3 and posts them with Lambda. On AWS it posted 200,000 rows without a double or missing entry,
+see the [results](#on-aws). The tests and the benchmark need no AWS account, because they use
+DynamoDB Local. The data is synthetic, and there is no LLM yet.
 
 ## What it does
 
@@ -56,6 +56,7 @@ To deploy the stack on AWS, follow [docs/aws.md](docs/aws.md). It costs money.
 | Many writers that get in each other's way give the same ledger | `uv run pytest tests/proofs/test_contention.py` |
 | The templates of the AWS stacks keep the rules on cost, safety and teardown | `uv run pytest tests/infra` |
 | 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000` |
+| 200,000 rows go through the stacks on AWS, reordered and with repeats, and give the expected ledger | `uv run python -m entrypoints.aws_check run --rows 200000`, after [deploying](docs/aws.md). It costs about $2.60 |
 
 "Same ledger" means an equal hash over every journal entry, payment status and exception.
 
@@ -212,7 +213,27 @@ not run there, because shared machines give unreliable timings.
 
 ## Measured results
 
-Local results. Not a measure of AWS throughput. One run with 200,000 rows, posted in parts, on an
+### On AWS
+
+One run with 200,000 rows on 2026-12-31, in `eu-north-1`. The events were uploaded in random order,
+and 5% of them twice.
+
+| | Result |
+|---|---|
+| Journal entries | 385,944 of 385,944 expected |
+| Exceptions | 16,026 of 16,026 expected |
+| Ledger | Hash equal to the expected one, trial balance zero in every currency |
+| Dead letters | 0 |
+| Write conflicts and throttled writes | 9,594 and 123, all retried |
+| Time until everything was posted | 36 minutes |
+| Cost | About $2.57, from the measured use |
+
+The timeline, the limits and the cost in detail are in
+[docs/benchmarks/milestone-2.md](docs/benchmarks/milestone-2.md#results-on-aws).
+
+### On one machine
+
+Not a measure of AWS throughput. One run with 200,000 rows, posted in parts, on an
 Apple M3 Max (14 CPUs), Python 3.13.18, DynamoDB Local 3.3.2:
 
 | Stage | Rows | Handled | Seconds | Rate |
@@ -244,8 +265,8 @@ the first version, which posted a window in one go, are in
   what the role of each function allows, but nothing enforces it.
 
 `python -m entrypoints.aws_check` sends a window through a deployed stack, compares the
-ledger with the expected one, and reports the time, conflicts, throttling and write units. It has
-not been used on AWS yet.
+ledger with the expected one, and reports the time, conflicts, throttling and write units. Its
+results are [above](#on-aws). It is run by hand, because it needs deployed stacks and costs money.
 
 ## Known limits
 
@@ -276,7 +297,7 @@ not been used on AWS yet.
 - **Files on AWS.** Only names under `inbox/` that end in `.jsonl`, in lower case, are processed,
   and any other file is ignored silently. Every file needs a new name. It has to be split within 5
   minutes, estimated at about a million lines.
-- **Window size.** Designed for 200,000 rows, and tested at that size only on DynamoDB Local. Every
+- **Window size.** Designed for 200,000 rows, and tested at that size but not beyond. Every
   part reads through the whole window, so reads grow with the square of its size. All events that
   share a reference are in one part, which must be posted within 5 minutes.
 - **Trust.** Anyone who can write to the inbox can add captures as well as rows.
@@ -288,7 +309,7 @@ not been used on AWS yet.
 | | Scope | Status |
 |---|---|---|
 | 1 | Local core: matching, ledger, replay and crash proofs, benchmark | Built |
-| 2 | AWS ingestion and posting with CDK | Built, not yet run on AWS |
+| 2 | AWS ingestion and posting with CDK | Built, and run on AWS |
 | 3 | Exception handling with Amazon Bedrock, a policy check and human approval | Not built |
 | 4 | LLM evaluation, failure drills, dashboards | Not built |
 
