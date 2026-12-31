@@ -161,11 +161,15 @@ Later minutes wrote more, up to 3,563 units per second, without a throttled writ
 above the estimate without conflicts. The design allowed for about a tenth.
 
 **Speed.** The 5 functions that record events were busy for only half of that time. A call recorded
-10 events in 85 ms on average, and then its function waited 88 ms for the next call. In that time the
-trigger of Lambda deletes the finished messages, fetches the next ones and starts the function again.
-Nothing else held it up: hundreds of thousands of events were waiting, every call was full, and
-neither Lambda nor the writes to the table were throttled. The wait comes once per call, so larger
-batches should record faster. That has not been tried.
+10 events in 85 ms on average, and then its function waited 88 ms for the next call. The queue was
+never empty, every call was full, and neither Lambda nor the writes to the table were throttled.
+
+Larger batches do not remove the wait. With batches of 40, tried the same day with 20,000 rows, a
+call took 267 ms and the wait 322 ms. In both cases the wait is 80 to 88 ms for every 10 events. That
+fits how SQS works: one request fetches at most 10 messages. AWS does not show what its trigger does
+in that time, so this is a conclusion and not a measurement. The check passed with the same share of
+conflicts, but recording rose only from about 300 to 340 events a second. The stacks stay with
+batches of 10, which need a shorter time limit, so a failed event is tried again sooner.
 
 ### Distance to the limits
 
@@ -197,7 +201,8 @@ was [about $2.70](../aws.md#what-it-costs).
 ### Data
 
 - Output of the checks: [1,000 rows](aws/2026-12-31-1000-rows.json),
-  [200,000 rows](aws/2026-12-31-200000-rows.json)
+  [200,000 rows](aws/2026-12-31-200000-rows.json), and
+  [20,000 rows in batches of 40](aws/2026-12-31-20000-rows-batches-of-40.json)
 - Queues, functions and table [minute by minute](aws/2026-12-31-200000-rows-timeline.csv) for the
   200,000 rows, from CloudWatch. The table reads after 17:23 are the check reading the ledger.
 
