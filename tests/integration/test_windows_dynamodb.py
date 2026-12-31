@@ -15,13 +15,14 @@ from mypy_boto3_dynamodb import DynamoDBClient
 
 from adapters.dynamodb.client import make_client
 from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.items import from_entry
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import part_from_json, to_json
 from application.parts import Part
 from application.ports import AddResult, Fact
 from application.use_cases.drain_queue import DrainReport
 from application.use_cases.record_fact import RecordFact
-from domain.errors import FactConflict, LateFact, WindowOverflow
+from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
 from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
@@ -122,6 +123,20 @@ def test_a_payment_captured_in_two_windows_is_an_exception_in_the_second(
     assert ledger.entries() == [capture_entry(first)]
     evidence = (first.evidence, second.evidence)
     assert ledger.exceptions() == [ReconException("w2", ReasonCode.DUPLICATE_CAPTURE, evidence)]
+
+
+def test_an_entry_without_its_card_is_a_conflict_and_nothing_is_written(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    # Both are always written together, so such a table is damaged.
+    capture = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    client.put_item(TableName=table_name, Item=from_entry(capture_entry(capture)))
+    ledger = DynamoLedger(client, table_name)
+    before = contents(ledger)
+    with pytest.raises(PostingConflict, match=capture.payment_ref):
+        post_facts(ledger)([capture], [], WINDOW_DATE)
+    assert contents(ledger) == before
+    assert (ledger.entries(), ledger.cards()) == ([capture_entry(capture)], [])
 
 
 def test_late_payments_give_the_same_ledger_on_dynamodb_and_in_memory(
