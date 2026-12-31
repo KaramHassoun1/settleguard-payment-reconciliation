@@ -6,6 +6,8 @@ from application.parts import BUCKETS, bucket_of
 
 # Calendar days from the date of its window until a payment without a row is overdue.
 WAITING_DAYS = 7
+# Our own limit. A payment without a payout for a year is lost and not late, so a larger number is
+# taken for a mistake.
 _MAX_WAITING_DAYS = 365
 
 # The list is split by payment reference, so that several workers can go through it at once.
