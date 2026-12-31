@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack
+from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStacks
 
 if TYPE_CHECKING:
     from aws_cdk.cx_api import CloudAssembly
@@ -26,10 +26,11 @@ def assembly(tmp_path_factory: pytest.TempPathFactory) -> CloudAssembly:
 
 
 @pytest.fixture(scope="session")
-def system(assembly: CloudAssembly) -> SynthesizedStack:
-    return SynthesizedStack(assembly.get_stack_by_name("SettleGuard"))
+def system(assembly: CloudAssembly) -> SynthesizedStacks:
+    """Every stack but the budget."""
+    return SynthesizedStacks(s for s in assembly.stacks if s.stack_name != "SettleGuardBudget")
 
 
 @pytest.fixture(scope="session")
-def budget(assembly: CloudAssembly) -> SynthesizedStack:
-    return SynthesizedStack(assembly.get_stack_by_name("SettleGuardBudget"))
+def budget(assembly: CloudAssembly) -> SynthesizedStacks:
+    return SynthesizedStacks([assembly.get_stack_by_name("SettleGuardBudget")])

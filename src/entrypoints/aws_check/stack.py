@@ -1,4 +1,4 @@
-"""A stack on AWS as the check uses it: its ports, and what is left of it once it is deleted."""
+"""The system on AWS as the check uses it: its ports, and what is left of it once it is deleted."""
 
 from __future__ import annotations
 
@@ -24,10 +24,22 @@ if TYPE_CHECKING:
     from mypy_boto3_cloudwatch.type_defs import MetricDataQueryTypeDef
     from mypy_boto3_sqs import SQSClient
 
-# The stack puts this tag on everything in it. The budget has none, because it is meant to stay.
-TAG_NAME, TAG_VALUE = "project", "settleguard"
-
+# The part of the system in each of its stacks, and the outputs of that stack that the check reads.
+OUTPUTS: Mapping[str, tuple[str, ...]] = {
+    "alerts": (),
+    "storage": ("TableName",),
+    "post-parts": ("PartsDeadLettersUrl",),
+    "record-events": ("EventsDeadLettersUrl",),
+    "split-files": ("InboxName", "FilesDeadLettersUrl"),
+}
 DEAD_LETTER_OUTPUTS = ("FilesDeadLettersUrl", "EventsDeadLettersUrl", "PartsDeadLettersUrl")
+# Every stack puts these tags on everything in it, the second one with its environment. The budget
+# has none, because it is meant to stay.
+PROJECT_TAG, PROJECT = "project", "settleguard"
+ENVIRONMENT_TAG = "environment"
+# Lambda makes a group with this start for a function that has none. Ours have one in their stack,
+# so any that is found is left over. AWS shortens long names, so the environment can be missing.
+LAMBDA_LOGS = "/aws/lambda/settleguard-"
 # The metrics of the table, by the ID they have in a request.
 METRICS = {
     "conflicts": "TransactionConflict",
@@ -51,12 +63,12 @@ _PASSING = {
 
 
 class CannotRun(Exception):
-    """The stack is not there, not ready to be checked, or was out of reach for too long."""
+    """A stack is not there, not ready to be checked, or was out of reach for too long."""
 
 
 @dataclass(frozen=True)
 class Deployment:
-    """What the check needs of a deployed stack."""
+    """What the check needs of a deployed system."""
 
     region: str
     # Writes a file, given its name and lines.
@@ -72,16 +84,16 @@ class Deployment:
 
 @dataclass(frozen=True)
 class Leftovers:
-    """What is left of a stack in one Region."""
+    """What is left of an environment in one Region."""
 
     region: str
-    # None if the stack is gone.
-    stack_status: str | None
+    # The status of every stack that is still there, by its name.
+    stacks: dict[str, str]
     tagged: list[str]
     log_groups: list[str]
 
     def __bool__(self) -> bool:
-        return bool(self.stack_status or self.tagged or self.log_groups)
+        return bool(self.stacks or self.tagged or self.log_groups)
 
 
 def is_temporary(error: Exception) -> bool:
@@ -92,21 +104,16 @@ def is_temporary(error: Exception) -> bool:
     return isinstance(error, NoConnection | HTTPClientError)
 
 
-def connect(stack: str) -> Deployment:
-    """The ports of a stack, found through its outputs."""
+def stack_name(part: str, environment: str) -> str:
+    return f"settleguard-{part}-{environment}"
+
+
+def connect(environment: str) -> Deployment:
+    """The ports of an environment, found through the outputs of its stacks."""
     cloudformation = aws.cloudformation_client()
-    description = _find_stack(cloudformation, stack)
-    if description is None:
-        raise CannotRun(f"there is no stack {stack} in {cloudformation.meta.region_name}")
-    outputs = {
-        output["OutputKey"]: output["OutputValue"] for output in description.get("Outputs", [])
-    }
-    missing = {"InboxName", "TableName", *DEAD_LETTER_OUTPUTS} - set(outputs)
-    if missing:
-        raise CannotRun(
-            f"stack {stack} is {description['StackStatus']} "
-            f"and has no output {', '.join(sorted(missing))}"
-        )
+    outputs: dict[str, str] = {}
+    for part, needed in OUTPUTS.items():
+        outputs |= _read_outputs(cloudformation, stack_name(part, environment), needed)
     dynamodb, table = aws.dynamodb_client(), outputs["TableName"]
     sqs, cloudwatch = aws.sqs_client(), aws.cloudwatch_client()
     return Deployment(
@@ -117,6 +124,25 @@ def connect(stack: str) -> Deployment:
         dead_letters=lambda: _count_messages(sqs, [outputs[name] for name in DEAD_LETTER_OUTPUTS]),
         metrics=lambda start, end: _sum_metrics(cloudwatch, table, start, end),
     )
+
+
+def _read_outputs(
+    cloudformation: CloudFormationClient, stack: str, needed: Iterable[str]
+) -> dict[str, str]:
+    """All outputs of a stack. Raises CannotRun if it is not there or lacks one that is needed."""
+    description = _find_stack(cloudformation, stack)
+    if description is None:
+        raise CannotRun(f"there is no stack {stack} in {cloudformation.meta.region_name}")
+    outputs = {
+        output["OutputKey"]: output["OutputValue"] for output in description.get("Outputs", [])
+    }
+    missing = set(needed) - set(outputs)
+    if missing:
+        raise CannotRun(
+            f"stack {stack} is {description['StackStatus']} "
+            f"and has no output {', '.join(sorted(missing))}"
+        )
+    return outputs
 
 
 def _find_stack(cloudformation: CloudFormationClient, name: str) -> StackTypeDef | None:
@@ -182,20 +208,26 @@ def _sum_metrics(
     }
 
 
-def find_leftovers(stack: str) -> Leftovers:
+def find_leftovers(environment: str) -> Leftovers:
     cloudformation = aws.cloudformation_client()
-    description = _find_stack(cloudformation, stack)
+    names = [stack_name(part, environment) for part in OUTPUTS]
+    found = {name: _find_stack(cloudformation, name) for name in names}
     tagged = [
         resource["ResourceARN"]
         for page in aws.tagging_client()
         .get_paginator("get_resources")
-        .paginate(TagFilters=[{"Key": TAG_NAME, "Values": [TAG_VALUE]}])
+        .paginate(
+            TagFilters=[
+                {"Key": PROJECT_TAG, "Values": [PROJECT]},
+                {"Key": ENVIRONMENT_TAG, "Values": [environment]},
+            ]
+        )
         for resource in page["ResourceTagMappingList"]
     ]
     log_groups = [
         group["logGroupName"]
-        # Groups that Lambda makes by itself, and those that CloudFormation names.
-        for prefix in (f"/aws/lambda/{stack}", f"{stack}-")
+        # Those that CloudFormation names start with the name of their stack.
+        for prefix in (LAMBDA_LOGS, *(f"{name}-" for name in names))
         for page in aws.logs_client()
         .get_paginator("describe_log_groups")
         .paginate(logGroupNamePrefix=prefix)
@@ -203,7 +235,7 @@ def find_leftovers(stack: str) -> Leftovers:
     ]
     return Leftovers(
         region=cloudformation.meta.region_name,
-        stack_status=None if description is None else description["StackStatus"],
+        stacks={name: stack["StackStatus"] for name, stack in found.items() if stack is not None},
         tagged=tagged,
         log_groups=log_groups,
     )

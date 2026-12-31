@@ -3,8 +3,8 @@
   "versionReporting": false,
   "notices": false,
   "requireApproval": "any-change",
-  "allowChange": ["any-change=AWS::CDK::Metadata"],
   "context": {
-    "cli-telemetry": false
+    "cli-telemetry": false,
+    "@aws-cdk/core:defaultCrossStackReferences": "strong"
   }
 }

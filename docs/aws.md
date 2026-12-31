@@ -20,23 +20,22 @@ the tests or in CI deploys.
 ## What it creates
 
 The AWS CDK is a tool that turns code into CloudFormation stacks. A stack is a group of AWS
-resources that is created and deleted as one. The code is in `infra/cdk` and describes two that you
-deploy:
+resources that is created and deleted as one. The code is in `infra/cdk`:
 
 | Stack | Holds |
 |---|---|
-| `SettleGuard` | The system: an S3 bucket, three SQS queues with a dead-letter queue each, three Lambda functions, one DynamoDB table, alarms, an SNS topic that emails them, and logs. The CDK adds a fourth function, which empties the bucket when the stack is deleted |
+| `settleguard-alerts-dev` | An SNS topic that emails the alarms |
+| `settleguard-storage-dev` | One DynamoDB table |
+| `settleguard-post-parts-dev`, `settleguard-record-events-dev`, `settleguard-split-files-dev` | One Lambda function each, with its SQS queue, a dead-letter queue, an alarm and a log. The last one also has the S3 bucket for files, and a function of the CDK that empties it when the stack is deleted |
 | `SettleGuardBudget` | A monthly budget that sends an email when the account spends more than expected. In `eu-north-1` a command makes the budget instead, see [step 2](#2-set-up-the-budget) |
 
 A dead-letter queue holds messages that could not be processed. The [README](../README.md#on-aws)
-shows how the parts work together.
+shows how the parts work together, and the page about the
+[architecture](architecture.md#stacks-on-aws) says why they are divided like this.
 
-Most of `SettleGuard` is in four stacks inside it: `Storage` with the table, and `SplitFiles`,
-`RecordEvents` and `PostParts` with one function each. The console of CloudFormation lists them as
-well, [marked `NESTED`](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-cfn-nested-stacks.html#perform-stack-operations-on-nested-stacks),
-with names that start with `SettleGuard-` and the name given here. **Never change or delete one of
-them there.** The commands below do that through `SettleGuard`. What each one holds, and why, is on
-the page about the [architecture](architecture.md#stacks-on-aws).
+The first five are the system. The last part of their names is the environment. `dev` is the only
+one so far, and the commands below use it. `"settleguard-*-dev"` stands for all five: keep the
+quotation marks, or the terminal looks for files with such names.
 
 ## What it costs
 
@@ -252,21 +251,20 @@ Do not go on until it is `Active`.
 In `infra/cdk`:
 
 ```sh
-npx cdk deploy SettleGuard -c alert_email=<address>
+npx cdk diff "settleguard-*-dev" --security-only --method=template -c alert_email=<address>
 ```
 
-It lists the permissions it will create and asks whether to deploy. The list has a part for each
-stack. The first two, `SettleGuard` itself and `Storage`, say
-`There were no security-related changes`, because all permissions are in the other three. If they
-are listed, answer `y`. It should end with `✅  SettleGuard` and seven outputs, from
-`EventsDeadLettersUrl` to `TableName`.
-
-If no permissions are listed before the question, answer `n`, because an update of the CDK may have
-changed what the command shows. List them with:
+This changes nothing. It lists the permissions that the next command will create, stack by stack.
+The stacks for the alerts and the table are not in the list, because they have none. If you agree
+with the list, deploy:
 
 ```sh
-npx cdk diff SettleGuard --security-only --method=template -c alert_email=<address>
+npx cdk deploy "settleguard-*-dev" -c alert_email=<address>
 ```
+
+It deploys one stack after the other, and asks before each of the five. It shows the permissions of
+the stack, or its new resources if it has none. Answer `y`. Each one should end with `✅` and its
+name. If you answer `n`, the stacks before it stay. Run the command again to go on, or do step 5.
 
 If the deployment asks whether the environment has been bootstrapped, do step 1 in this Region. If
 the deployment fails for another reason, it names the resource and the cause. Delete what was
@@ -336,15 +334,15 @@ costing a little.
 **This deletes the bucket with its files, the table, the queues and the logs.** In `infra/cdk`:
 
 ```sh
-npx cdk destroy SettleGuard -c alert_email=<address>
+npx cdk destroy "settleguard-*-dev" -c alert_email=<address>
 ```
 
-Answer `y`. It should end with `✅  SettleGuard: destroyed`. If it fails, run it again. It names the
-resource that could not be deleted. The nested stacks are deleted one after the other, in the order
-`SplitFiles`, `RecordEvents`, `PostParts`, `Storage`. If one cannot be deleted, those after it are
-still there too.
+It names the five stacks and asks once. Answer `y`. It deletes one after the other, from
+`settleguard-split-files-dev` to `settleguard-alerts-dev`, and each should end with `destroyed`. If
+one fails, it names the resource that could not be deleted, and the stacks after it are still there.
+Run it again.
 
-If it says `not deployed, nothing to destroy`, the stack is already deleted, or you are in another
+If it says `not deployed, nothing to destroy`, the stacks are already deleted, or you are in another
 account or Region than the one you deployed to. Compare them with step 1 before you go on:
 
 ```sh
@@ -358,11 +356,12 @@ Then, in the repository root:
 uv run python -m entrypoints.aws_check leftovers
 ```
 
-It should say `Nothing is left of SettleGuard in` and your Region. Otherwise it lists what it found:
+It should say `Nothing is left of the environment dev in` and your Region. Otherwise it lists what
+it found:
 
 | Line | Do this |
 |---|---|
-| `stack` | The stack is still there. Run `cdk destroy` again. |
+| `stack` | This stack is still there. Run `cdk destroy` again. |
 | `tagged` | AWS can list a deleted resource for a while. Look again later. If it stays and there is no line `stack`, delete it in the console. |
 | `log group` | `aws logs delete-log-group --log-group-name <name>` |
 
@@ -391,8 +390,8 @@ The commands from here on use two helpers. Paste them into the terminal first:
 
 ```sh
 stack_output() {
-  aws cloudformation describe-stacks --stack-name SettleGuard \
-    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
+  aws cloudformation describe-stacks --output text \
+    --query "Stacks[?starts_with(StackName, 'settleguard-') && ends_with(StackName, '-dev')].Outputs[] | [?OutputKey=='$1'].OutputValue"
 }
 queue_arn() {
   aws sqs get-queue-attributes --queue-url "$(stack_output "$1")" \
@@ -451,12 +450,12 @@ aws dynamodb get-item --table-name "$(stack_output TableName)" \
 ```
 
 Each function writes one line per call to its log. It counts what became of the messages, and how
-many `failed`. The name of a log contains the nested stack of its function, unless AWS shortens it.
-`SplitFiles` has a second log, of the function that empties the bucket. List the logs, then read
-one:
+many `failed`. The name of a log starts with the stack of its function. The stack
+`settleguard-split-files-dev` has a second log, of the function that empties the bucket. List the
+logs, then read one:
 
 ```sh
-aws logs describe-log-groups --log-group-name-prefix SettleGuard- \
+aws logs describe-log-groups --log-group-name-prefix settleguard- \
   --query "logGroups[].logGroupName" --output text
 aws logs tail <log group> --since 1h
 ```
@@ -545,8 +544,8 @@ aws budgets delete-budget --region us-east-1 --budget-name SettleGuard \
 ```
 
 **`CDKToolkit`** holds the uploaded code and templates, which cost next to nothing, and the roles
-that `cdk destroy` needs. **Delete it only after `SettleGuard` and `SettleGuardBudget` are both
-gone**, and only if nothing else in the account uses the CDK:
+that `cdk destroy` needs. **Delete it only after the stacks of the system and `SettleGuardBudget`
+are all gone**, and only if nothing else in the account uses the CDK:
 
 ```sh
 aws cloudformation delete-stack --stack-name CDKToolkit
@@ -564,7 +563,7 @@ and ends with the account number and the Region.
 | A message that ends with `Please reauthenticate using 'aws login'`, or `Error loading login session token` | The sign-in is over | Run `aws login --profile <profile>` |
 | `explicit deny in a service control policy` | In a new account: this is not its Region | Compare `echo $AWS_REGION $AWS_DEFAULT_REGION` with the Region in AWS Settings |
 | `Unrecognized resource types` for `SettleGuardBudget` | CloudFormation cannot make budgets in this Region | Make it with the command in [step 2](#2-set-up-the-budget) |
-| `there is no stack SettleGuard in ...` | It is not deployed, or in another Region | Compare the Region with the one of step 1 |
+| `there is no stack settleguard-... in ...` | It is not deployed, or in another Region | Compare the Region with the one of step 1 |
 | A file was uploaded and nothing happens | Its name breaks a rule | See the rules for [files](#upload-your-own-file) |
 | `AccessDenied` for a file in the log of `SplitFiles` | The file no longer exists. The function may not list the bucket, so S3 does not say that it is missing. | Upload it under a new name |
 | No alarm email, although a dead-letter queue is not empty | The subscription was not confirmed, or an email was already sent for this queue | See step 3 of the [first run](#3-deploy-the-system) |

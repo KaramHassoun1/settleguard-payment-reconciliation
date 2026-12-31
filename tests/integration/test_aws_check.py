@@ -58,7 +58,15 @@ METRICS = {
     "write_units": "ConsumedWriteCapacityUnits",
 }
 MEASURED = {"conflicts": [3.0, 4.0], "throttled": [2.0], "write_units": [300.0, 41.0]}
-NO_STACK = ("ValidationError", "Stack with id SettleGuard does not exist")
+# The stacks in the order in which they are read, with the outputs that the check needs of them.
+STACKS = {
+    "settleguard-alerts-dev": [],
+    "settleguard-storage-dev": ["TableName"],
+    "settleguard-post-parts-dev": ["PartsDeadLettersUrl"],
+    "settleguard-record-events-dev": ["EventsDeadLettersUrl"],
+    "settleguard-split-files-dev": ["InboxName", "FilesDeadLettersUrl"],
+}
+NO_STACK = ("ValidationError", "Stack with id settleguard-alerts-dev does not exist")
 URL = "https://service.us-east-1.amazonaws.com"
 OUT_OF_REACH = EndpointConnectionError(endpoint_url=URL)
 
@@ -171,9 +179,9 @@ class ImitatedStack:
         the error it gives when it is asked before the upload.
         """
         outputs = {"InboxName": INBOX, "TableName": self.table, **self.urls}
-        self._cloudformation.add_response(
-            "describe_stacks", stack_description(outputs), {"StackName": "SettleGuard"}
-        )
+        for name, needed in STACKS.items():
+            described = stack_description({output: outputs[output] for output in needed}, name=name)
+            self._cloudformation.add_response("describe_stacks", described, {"StackName": name})
         # Asked once before the upload. CloudWatch refuses a time that ends when it starts.
         minute = {
             "MetricDataQueries": ANY,
@@ -276,11 +284,15 @@ class ImitatedStack:
         )
 
 
-def stack_description(outputs: Mapping[str, str], status: str = "CREATE_COMPLETE") -> Any:
+def stack_description(
+    outputs: Mapping[str, str],
+    status: str = "CREATE_COMPLETE",
+    name: str = "settleguard-storage-dev",
+) -> Any:
     return {
         "Stacks": [
             {
-                "StackName": "SettleGuard",
+                "StackName": name,
                 "CreationTime": START,
                 "StackStatus": status,
                 "Outputs": [
@@ -1023,9 +1035,10 @@ def test_a_refusal_of_the_metrics_at_the_end_leaves_the_result_of_the_ledger(
     assert f"\nreason          {report['writes']['problem']}\n" in printed
 
 
-ARN = "arn:aws:sqs:us-east-1:123456789012:SettleGuard-EventsQueue"
-FUNCTION_LOGS = "/aws/lambda/SettleGuard-Helper"
-STACK_LOGS = "SettleGuard-SplitFilesLogs"
+ARN = "arn:aws:sqs:us-east-1:123456789012:settleguard-record-events-dev-EventsQueue"
+# AWS shortens a long name, and this one has lost the end of its environment.
+FUNCTION_LOGS = "/aws/lambda/settleguard-split-files-d-Helper"
+STACK_LOGS = "settleguard-split-files-dev-SplitFilesLogs"
 
 
 class Account:
@@ -1041,23 +1054,33 @@ class Account:
 
     def leftovers(
         self,
-        status: str | None = None,
+        stacks: Mapping[str, str] | None = None,
         tagged: Sequence[str] = (),
         function_logs: Sequence[str] = (),
         stack_logs: Sequence[str] = (),
-        stack: str | None = None,
+        environment: str | None = None,
     ) -> int:
-        """Run the command on an account that holds these things, and return its status."""
-        name = stack or "SettleGuard"
+        """Run the command on an account that holds these things, and return its status.
+
+        `stacks` has the status of each stack that is there. `stack_logs` are the logs of the stack
+        for `split_files`.
+        """
+        names = [name.replace("-dev", f"-{environment or 'dev'}") for name in STACKS]
         cloudformation = self._stubs["cloudformation_client"]
-        if status is None:
-            cloudformation.add_client_error(
-                "describe_stacks", *NO_STACK, expected_params={"StackName": name}
-            )
-        else:
-            cloudformation.add_response("describe_stacks", stack_description({}, status))
+        for name in names:
+            asked = {"StackName": name}
+            if stacks and name in stacks:
+                described = stack_description({}, stacks[name], name)
+                cloudformation.add_response("describe_stacks", described, asked)
+            else:
+                cloudformation.add_client_error("describe_stacks", *NO_STACK, expected_params=asked)
         # Every answer comes in two pages, with the first thing alone on the first.
-        request: dict[str, Any] = {"TagFilters": [{"Key": "project", "Values": ["settleguard"]}]}
+        request: dict[str, Any] = {
+            "TagFilters": [
+                {"Key": "project", "Values": ["settleguard"]},
+                {"Key": "environment", "Values": [environment or "dev"]},
+            ]
+        }
         resources = [{"ResourceARN": arn} for arn in tagged]
         self._stubs["tagging_client"].add_response(
             "get_resources",
@@ -1069,7 +1092,8 @@ class Account:
             {"ResourceTagMappingList": resources[1:]},
             {**request, "PaginationToken": "more"},
         )
-        logs = {f"/aws/lambda/{name}": function_logs, f"{name}-": stack_logs}
+        logs = {"/aws/lambda/settleguard-": function_logs, **{f"{name}-": () for name in names}}
+        logs[f"{names[-1]}-"] = stack_logs
         for prefix, groups in logs.items():
             described = [{"logGroupName": group} for group in groups]
             self._stubs["logs_client"].add_response(
@@ -1083,7 +1107,7 @@ class Account:
                 {"logGroupNamePrefix": prefix, "nextToken": "more"},
             )
 
-        result = command_line.main(["leftovers", *(["--stack", stack] if stack else [])])
+        result = command_line.main(["leftovers", *(["--env", environment] if environment else [])])
 
         for stub in self._stubs.values():
             stub.assert_no_pending_responses()
@@ -1096,12 +1120,18 @@ def account(aws: None, monkeypatch: pytest.MonkeyPatch) -> Account:
 
 
 def test_leftovers_are_listed(account: Account, capsys: pytest.CaptureFixture[str]) -> None:
-    status = account.leftovers("DELETE_FAILED", [ARN], [FUNCTION_LOGS], [STACK_LOGS])
+    left = {
+        "settleguard-storage-dev": "CREATE_COMPLETE",
+        "settleguard-split-files-dev": "DELETE_FAILED",
+    }
+
+    status = account.leftovers(left, [ARN], [FUNCTION_LOGS], [STACK_LOGS])
 
     assert status == 1
     printed = capsys.readouterr().out
-    assert printed.splitlines()[:4] == [
-        "stack           SettleGuard (DELETE_FAILED)",
+    assert printed.splitlines()[:5] == [
+        "stack           settleguard-storage-dev (CREATE_COMPLETE)",
+        "stack           settleguard-split-files-dev (DELETE_FAILED)",
         f"tagged          {ARN}",
         f"log group       {FUNCTION_LOGS}",
         f"log group       {STACK_LOGS}",
@@ -1109,7 +1139,8 @@ def test_leftovers_are_listed(account: Account, capsys: pytest.CaptureFixture[st
     assert "linger" in printed
 
     assert account.leftovers() == 0
-    assert capsys.readouterr().out == "Nothing is left of SettleGuard in us-east-1.\n"
+    printed = capsys.readouterr().out
+    assert printed == "Nothing is left of the environment dev in us-east-1.\n"
 
 
 def test_every_page_of_the_leftovers_is_listed(
@@ -1127,7 +1158,7 @@ def test_every_page_of_the_leftovers_is_listed(
 @pytest.mark.parametrize(
     "found",
     [
-        {"status": "CREATE_COMPLETE"},
+        *({"stacks": {name: "CREATE_COMPLETE"}} for name in STACKS),
         {"tagged": [ARN]},
         {"function_logs": [FUNCTION_LOGS]},
         {"stack_logs": [STACK_LOGS]},
@@ -1143,12 +1174,12 @@ def test_any_single_leftover_is_enough(
     assert ("linger" in capsys.readouterr().out) == ("tagged" in found)
 
 
-def test_leftovers_of_a_stack_with_another_name(
+def test_leftovers_of_another_environment(
     account: Account, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert account.leftovers(stack="Other", stack_logs=["Other-Logs"]) == 1
+    assert account.leftovers(environment="qa", stack_logs=["settleguard-split-files-qa-Logs"]) == 1
 
-    assert capsys.readouterr().out == "log group       Other-Logs\n"
+    assert capsys.readouterr().out == "log group       settleguard-split-files-qa-Logs\n"
 
 
 @pytest.mark.parametrize("command", ["run", "leftovers"])
@@ -1221,7 +1252,7 @@ def test_without_a_region_or_the_profile_it_says_so(
 @pytest.mark.parametrize(
     ("command", "code", "message", "shown"),
     [
-        ("run", *NO_STACK, "there is no stack SettleGuard in us-east-1"),
+        ("run", *NO_STACK, "there is no stack settleguard-alerts-dev in us-east-1"),
         ("run", "ExpiredToken", "The security token is expired", "The security token is expired"),
         ("leftovers", "ExpiredToken", "The security token is expired", "is expired"),
         ("run", "AccessDenied", "User is not authorized", "User is not authorized"),
@@ -1254,13 +1285,16 @@ def test_a_stack_that_is_not_finished_is_named_with_its_status(
     cloudformation = clients.cloudformation_client()
     monkeypatch.setattr(clients, "cloudformation_client", lambda: cloudformation)
     with Stubber(cloudformation) as stub:
-        stub.add_response("describe_stacks", stack_description({}, "CREATE_IN_PROGRESS"))
+        alerts, storage, *_ = STACKS
+        stub.add_response("describe_stacks", stack_description({}, name=alerts))
+        stub.add_response("describe_stacks", stack_description({}, "CREATE_IN_PROGRESS", storage))
 
         assert command_line.main(["run"]) == 2
 
     line = one_line(capsys)
-    assert "SettleGuard" in line
+    assert "settleguard-storage-dev" in line
     assert "CREATE_IN_PROGRESS" in line
+    assert "TableName" in line
 
 
 def test_a_refusal_during_the_run_is_reported_without_a_traceback(

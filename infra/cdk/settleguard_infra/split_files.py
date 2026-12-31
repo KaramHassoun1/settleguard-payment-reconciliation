@@ -28,7 +28,7 @@ from settleguard_infra.worker import (
 _WORKER = Worker("SplitFiles", split_files, timeout_minutes=5, batch_size=1, max_concurrency=2)
 
 
-class SplitFilesStack(cdk.NestedStack):
+class SplitFilesStack(cdk.Stack):
     def __init__(self, scope: Construct, id: str, *, alerts: sns.Topic, events: Queues) -> None:
         super().__init__(scope, id)
         self.queues = add_queues(self, "Files", _WORKER, alerts)
@@ -45,6 +45,7 @@ class SplitFilesStack(cdk.NestedStack):
             # Not `grant_read`, which also allows to list the bucket and adds wildcards.
             permissions=[allow(["s3:GetObject"], self.inbox.arn_for_objects("inbox/*"))],
         )
+        cdk.CfnOutput(self, "InboxName", value=self.inbox.bucket_name)
 
     def _inbox(self, files: sqs.Queue) -> s3.Bucket:
         """The bucket for files, which announces the new ones on a queue."""

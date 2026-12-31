@@ -18,7 +18,7 @@ from entrypoints.aws_check.stack import CannotRun, connect, find_leftovers
 from synthetic.generator import MIN_ROWS
 
 DEFAULT_ROWS = 1_000
-DEFAULT_STACK = "SettleGuard"
+DEFAULT_ENVIRONMENT = "dev"
 # A close event waits up to 15 minutes between two looks, and a part that failed for 30, so a large
 # window takes long even if all is well.
 DEFAULT_TIMEOUT_MINUTES = 180
@@ -41,9 +41,11 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
         help="give up if the window is not posted by then",
     )
     run.add_argument("--json", type=Path, help="also write the results to this file")
-    left = commands.add_parser("leftovers", help="list what is left of a deleted stack")
+    left = commands.add_parser("leftovers", help="list what is left of a deleted environment")
     for command in (run, left):
-        command.add_argument("--stack", default=DEFAULT_STACK, help="the name of the stack")
+        command.add_argument(
+            "--env", default=DEFAULT_ENVIRONMENT, help="the last part of the names of the stacks"
+        )
     args = parser.parse_args(argv)
     if args.command == "run":
         if args.rows < MIN_ROWS:
@@ -76,10 +78,10 @@ def main(
     args = _parse(argv)
     try:
         if args.command == "leftovers":
-            found = find_leftovers(args.stack)
-            print(render_leftovers(args.stack, found))
+            found = find_leftovers(args.env)
+            print(render_leftovers(args.env, found))
             return 1 if found else 0
-        deployment = connect(args.stack)
+        deployment = connect(args.env)
         window = new_window(args.rows, args.seed, now())
         timeout = timedelta(minutes=args.timeout_minutes)
         report = check(deployment, window, timeout, now, sleep)

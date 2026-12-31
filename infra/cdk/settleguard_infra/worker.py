@@ -1,4 +1,4 @@
-"""What the sub-stacks of the functions share: a queue that feeds a function, and the function."""
+"""What the stacks of the functions share: a queue that feeds a function, and the function."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -50,7 +50,10 @@ class Queues(NamedTuple):
 
 
 def add_queues(scope: Construct, name: str, worker: Worker, alerts: sns.Topic) -> Queues:
-    """The queue that feeds a worker, and its dead-letter queue with an alarm."""
+    """The queue that feeds a worker, and its dead-letter queue with an alarm.
+
+    The stack gets their URLs as outputs, `<name>QueueUrl` and `<name>DeadLettersUrl`.
+    """
     dead_letters = sqs.Queue(
         scope,
         f"{name}DeadLetters",
@@ -80,6 +83,8 @@ def add_queues(scope: Construct, name: str, worker: Worker, alerts: sns.Topic) -
         treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
     )
     alarm.add_alarm_action(cloudwatch_actions.SnsAction(alerts))
+    cdk.CfnOutput(scope, f"{name}QueueUrl", value=main.queue_url)
+    cdk.CfnOutput(scope, f"{name}DeadLettersUrl", value=dead_letters.queue_url)
     return Queues(main, dead_letters)
 
 
