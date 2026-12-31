@@ -5,7 +5,7 @@ order.
 """
 
 import random
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from datetime import date
 from itertools import chain, permutations
@@ -15,7 +15,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from application.ports import LedgerReader
+from application.ports import Fact, LedgerReader
 from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
 from domain.matching import ReasonCode
 from domain.refs import make_ref
@@ -159,6 +159,15 @@ def check_two_captures(books: Books, events: Sequence[Event]) -> None:
     reported = chain.from_iterable(e.evidence for e in books.ledger.exceptions())
     facts = [e for e in events if isinstance(e, PaymentCaptured | SettlementRow)]
     assert {*posted, *reported} == {fact.evidence for fact in facts}
+    # A row of a payment that has a status has its capture, so it is not unknown any more.
+    statuses = books.ledger.payment_statuses()
+    of_captured = {
+        fact.evidence
+        for fact in facts
+        if isinstance(fact, SettlementRow) and fact.payment_ref in statuses
+    }
+    unknown = [e for e in books.ledger.exceptions() if e.reason is ReasonCode.MISSING_IN_LEDGER]
+    assert of_captured.isdisjoint(chain.from_iterable(e.evidence for e in unknown))
 
 
 @both_kinds_of_order
@@ -209,6 +218,18 @@ WRONG = replace(RIGHT, event_id="wrong", gross_minor=1100, net_minor=1070)
 AGAIN = replace(RIGHT, event_id="again")
 
 
+def ledgers_of_two_workers(steps: Sequence[Step]) -> Iterator[InMemoryLedger]:
+    """One for every order of the steps, every step that a second worker can overtake, and every
+    point at which it can do so.
+    """
+    for order in permutations(map(action_of, steps)):
+        for at, busy in enumerate(order):
+            earlier, later = order[:at], order[at + 1 :]
+            yield from runs_overtaken(earlier, busy, busy, later)
+            if later:
+                yield from runs_overtaken(earlier, busy, later[0], later[1:])
+
+
 def rows_in(window: str, *choices: list[SettlementRow]) -> pytest.MarkDecorator:
     names = [" and ".join(row.event_id for row in rows) or "nothing" for rows in choices]
     return pytest.mark.parametrize(window, choices, ids=names)
@@ -231,11 +252,27 @@ def test_two_workers_at_once_on_one_payment_agree_with_the_model(
             steps.append(window_of(window_id, date(2027, 1, 3), facts))
     events = list(chain(*steps))
 
-    for order in permutations(map(action_of, steps)):
-        for at, busy in enumerate(order):
-            earlier, later = order[:at], order[at + 1 :]
-            runs = [runs_overtaken(earlier, busy, busy, later)]
-            if later:
-                runs.append(runs_overtaken(earlier, busy, later[0], later[1:]))
-            for ledger in chain(*runs):
-                check(ledger, events)
+    for ledger in ledgers_of_two_workers(steps):
+        check(ledger, events)
+
+
+@rows_in("third", [], [RIGHT])
+@rows_in("second", [], [RIGHT], [WRONG])
+@rows_in("first", [], [RIGHT], [WRONG])
+def test_two_workers_at_once_on_a_payment_captured_twice_never_post_twice(
+    first: list[SettlementRow], second: list[SettlementRow], third: list[SettlementRow]
+) -> None:
+    """As above, with a second window that captures the reference again, for another amount. Which
+    capture is posted depends on the order, so only the accounts are checked.
+    """
+    # The amount of the wrong row, which is therefore right for this capture.
+    again = replace(SALE, event_id="sale again", window_id="w2", amount_minor=1100)
+    steps = [window_of("w1", date(2027, 1, 1), [SALE, *first]), (DayStarted(date(2027, 1, 8)),)]
+    facts: list[Fact] = [again, *(replace(row, window_id="w2") for row in second)]
+    steps.append(window_of("w2", date(2027, 1, 3), facts))
+    if third:
+        of_third = [replace(row, window_id="w3") for row in third]
+        steps.append(window_of("w3", date(2027, 1, 3), of_third))
+
+    for ledger in ledgers_of_two_workers(steps):
+        check_accounts(ledger)

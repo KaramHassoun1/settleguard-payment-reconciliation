@@ -324,6 +324,11 @@ CLOSED = Closing(FLAGGED, closed_by=Evidence("w2", "r1"))
             lambda ledger: change_card(ledger, status="CAPTURED"),
             id="an entry, but not settled",
         ),
+        pytest.param(
+            [C1, R1],
+            lambda ledger: change_card(ledger, settled_by=R3.evidence),
+            id="settled by another row than the entry names",
+        ),
     ],
 )
 def test_the_accounts_are_refused(

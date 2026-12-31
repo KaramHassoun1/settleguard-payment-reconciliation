@@ -90,6 +90,9 @@ def check_accounts(ledger: LedgerReader) -> None:
 
         kinds = sorted(entry.kind for entry in entries[ref])
         assert kinds == ["capture", *(["settlement"] if states["settled"] else [])], ref
+        # The card names the row that settled the payment, and it is the one that was posted.
+        posted = [entry.evidence[1] for entry in entries[ref] if entry.kind == "settlement"]
+        assert posted == ([] if card.settled_by is None else [card.settled_by]), ref
         receivable = sum(
             line.signed_minor
             for entry in entries[ref]
