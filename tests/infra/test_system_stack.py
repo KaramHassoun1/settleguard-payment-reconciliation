@@ -610,6 +610,12 @@ def test_no_role_but_that_of_post_parts_can_delete_an_item(system: SynthesizedSt
     assert statement["Condition"] == ONLY_WAITING_LINES
 
 
+def test_the_table_has_no_policy_of_its_own(system: SynthesizedStacks) -> None:
+    """A resource policy could allow a delete that no role has, past every test of the roles."""
+    _, table = system.only("AWS::DynamoDB::Table")
+    assert "ResourcePolicy" not in table
+
+
 def schedule_role(system: SynthesizedStacks) -> str:
     """The logical ID of the role that the schedule sends with."""
     _, schedule = system.only("AWS::Scheduler::Schedule")
