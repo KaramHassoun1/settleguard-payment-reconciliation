@@ -2,10 +2,14 @@
 
     python -m tests.proofs.crash_lambda_worker <queues> <table> <crash_point> <nth>
 
-`queues` is the directory of three SqliteQueue files, which stand in for the SQS queues. The crash
-point is "before_post", "after_post", "before_mark" (the part is posted but not yet recorded),
-"after_send" (a part message is in its queue), or "none" to run to the end. A run that ends prints
-how often it passed each point.
+`queues` is the directory of three SqliteQueue files, which stand in for the SQS queues. The events
+are taken in the order of their queue, each followed by the parts and sections that wait.
+
+The crash point is one that DynamoLedger names ("before_post", "after_post", "before_change",
+"after_change", "before_exception"), "before_mark" (the part is posted but not yet recorded),
+"after_send" (the message of a part or a section is in its queue), "after_advance" (the calendar
+holds the day, but no section is sent), or "none" to run to the end. A run that ends prints how
+often it passed each point.
 """
 
 import json
@@ -15,8 +19,10 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterable
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
@@ -41,7 +47,7 @@ class QueueSender(MessageSender):
 
     The file is opened for each send, because the handlers send from a thread of their own and a
     SQLite connection stays with its thread. Opening releases what is in flight, so the file must
-    not be one whose message is being handled. Only the body is kept: the window of the proof is
+    not be one whose message is being handled. Only the body is kept: every window of the proofs is
     complete, so no close event waits and is sent again.
     """
 
@@ -68,16 +74,32 @@ class HookedFactStore(DynamoFactStore):
         super().mark_posted(part)
 
 
-def consume(queue: SqliteQueue, handle: Callable[[SqsEvent], BatchResponse]) -> None:
-    """Pass each message to the handler, and delete it unless the handler reports it.
+class HookedCalendar(DynamoCalendar):
+    """Calls `after_advance` once it holds the day."""
+
+    def __init__(self, table: str, after_advance: Callable[[], None]) -> None:
+        super().__init__(make_client(), table)
+        self._after_advance = after_advance
+
+    def advance(self, day: date) -> None:
+        super().advance(day)
+        self._after_advance()
+
+
+def consume_one(queue: SqliteQueue, handle: Callable[[SqsEvent], BatchResponse]) -> bool:
+    """Pass the next message to the handler, and delete it unless the handler reports it.
 
     A reported message stays in flight, and the worker stops, as nothing here should fail.
+    Returns False if there is no message.
     """
-    while message := queue.receive():
-        record = sqs_record(message.id, message.body, receives=message.receives)
-        if handle({"Records": [record]})["batchItemFailures"]:
-            sys.exit(f"the handler reported message {message.id}")
-        queue.ack(message.id)
+    message = queue.receive()
+    if message is None:
+        return False
+    record = sqs_record(message.id, message.body, receives=message.receives)
+    if handle({"Records": [record]})["batchItemFailures"]:
+        sys.exit(f"the handler reported message {message.id}")
+    queue.ack(message.id)
+    return True
 
 
 def main(queues: Path, table: str, crash_point: str, nth: int) -> None:
@@ -91,6 +113,7 @@ def main(queues: Path, table: str, crash_point: str, nth: int) -> None:
 
     facts = HookedFactStore(table, lambda: reach("before_mark"))
     ledger = DynamoLedger(make_client(), table, reach)
+    calendar = HookedCalendar(table, lambda: reach("after_advance"))
     with (
         closing(SqliteQueue(queues / EVENTS)) as events,
         closing(SqliteQueue(queues / PARTS)) as parts,
@@ -100,10 +123,15 @@ def main(queues: Path, table: str, crash_point: str, nth: int) -> None:
         to_parts = QueueSender(queues / PARTS, lambda: reach("after_send"))
         set_aside = QueueSender(queues / DEAD_LETTERS)
         # One thread, so that the nth call is the same one on every run.
-        record = deliver_event(facts, to_events, to_parts, set_aside, FACTS_PER_PART)
-        post = deliver_part(facts, ledger, set_aside, workers=1)
-        consume(events, lambda event: handle_events(event, record, workers=1))
-        consume(parts, lambda event: handle_parts(event, post))
+        record = deliver_event(facts, to_events, to_parts, set_aside, FACTS_PER_PART, calendar)
+        post = deliver_part(facts, ledger, set_aside, workers=1, calendar=calendar)
+        # The parts queue is emptied after every event, so that a window is posted before the next
+        # day starts. Also when there is no event left, for what a killed worker left behind.
+        event_handled = True
+        while event_handled:
+            event_handled = consume_one(events, lambda e: handle_events(e, record, workers=1))
+            while consume_one(parts, lambda e: handle_parts(e, post)):
+                pass
     print(json.dumps(calls))
 
 
