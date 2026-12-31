@@ -29,7 +29,7 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.s3.files import S3Files
 from application.codec import from_json
-from domain.events import Event, PaymentCaptured, SettlementRow
+from domain.events import Event, Evidence, PaymentCaptured, SettlementRow
 from domain.journal import Entry
 from domain.matching import ReasonCode, ReconException
 from domain.refs import is_valid_ref, make_ref
@@ -548,7 +548,10 @@ def with_another_exception(
     exceptions: list[ReconException], uploaded: Sequence[Event]
 ) -> list[ReconException]:
     window_id = exceptions[0].window_id
-    return [*exceptions, ReconException(window_id, ReasonCode.FEE_MISMATCH, ("other",))]
+    return [
+        *exceptions,
+        ReconException(window_id, ReasonCode.FEE_MISMATCH, (Evidence(window_id, "other"),)),
+    ]
 
 
 @pytest.mark.parametrize(

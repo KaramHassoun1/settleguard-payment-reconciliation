@@ -171,7 +171,7 @@ class SkipsASettlement(DynamoLedger):
     skipped = False
 
     def post(self, entry: Entry) -> PostResult:
-        sample = entry.evidence_ids[0].startswith("sample-")
+        sample = entry.evidence[0].event_id.startswith("sample-")
         if sample and entry.kind == "settlement" and not self.skipped:
             self.skipped = True
             return PostResult.POSTED

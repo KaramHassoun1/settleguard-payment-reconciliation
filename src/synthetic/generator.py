@@ -160,8 +160,8 @@ def _exceptions(
     if scenario is None:
         return []
 
-    def exception(reason: ReasonCode, *evidence: PaymentCaptured | SettlementRow) -> ReconException:
-        return ReconException(capture.window_id, reason, tuple(e.event_id for e in evidence))
+    def exception(reason: ReasonCode, *events: PaymentCaptured | SettlementRow) -> ReconException:
+        return ReconException(capture.window_id, reason, tuple(e.evidence for e in events))
 
     match scenario:
         case ReasonCode.GARBLED_REFERENCE:

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import random
 from dataclasses import replace
 
@@ -6,7 +7,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.events import PaymentCaptured, SettlementRow
+from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.matching import Match, MatchResult, ReasonCode, ReconException, match
 from domain.refs import make_ref
 
@@ -22,7 +23,8 @@ R3 = replace(R1, event_id="r3")
 
 
 def reported(result: MatchResult) -> Expected:
-    return sorted((e.reason, e.evidence_ids) for e in result.exceptions)
+    """The event IDs alone, as each result here comes from one window."""
+    return sorted((e.reason, tuple(x.event_id for x in e.evidence)) for e in result.exceptions)
 
 
 @pytest.mark.parametrize(
@@ -152,11 +154,21 @@ def test_each_row_without_a_payment_is_reported_alone(ref: str, reason: ReasonCo
 
 
 def test_exception_id_is_stable_and_evidence_is_sorted() -> None:
-    exception = ReconException("w1", ReasonCode.FEE_MISMATCH, ("r1", "c1"))
-    digest = hashlib.sha256(b"c1\nr1").hexdigest()[:16]
+    row, capture = Evidence("w1", "r1"), Evidence("w1", "c1")
+    exception = ReconException("w1", ReasonCode.FEE_MISMATCH, (row, capture))
+    encoded = json.dumps([["w1", "c1"], ["w1", "r1"]]).encode()
+    digest = hashlib.sha256(encoded).hexdigest()[:16]
 
-    assert exception.evidence_ids == ("c1", "r1")
+    assert exception.evidence == (capture, row)
     assert exception.exception_id == f"w1:fee_mismatch:{digest}"
+
+
+def test_exception_ids_tell_windows_and_line_breaks_apart() -> None:
+    def id_of(*evidence: Evidence) -> str:
+        return ReconException("w1", ReasonCode.DUPLICATE_ROW, evidence).exception_id
+
+    assert id_of(Evidence("w1", "a")) != id_of(Evidence("w2", "a"))
+    assert id_of(Evidence("w", "a\nb")) != id_of(Evidence("w", "a"), Evidence("w", "b"))
 
 
 def test_outputs_are_sorted() -> None:
@@ -260,7 +272,7 @@ def test_every_row_is_accounted_for_and_no_payment_matches_twice(
     result = match(captures, rows)
 
     matched = {m.row.event_id for m in result.matches}
-    cited = {event_id for e in result.exceptions for event_id in e.evidence_ids}
+    cited = {x.event_id for e in result.exceptions for x in e.evidence}
     assert {row.event_id for row in rows} <= matched | cited
 
     refs = [m.capture.payment_ref for m in result.matches]

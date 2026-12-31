@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from adapters.dynamodb.transactions import Item, transact
 from application.ports import ExceptionWriter, JournalWriter, LedgerReader, PostResult
 from domain.errors import PostingConflict
+from domain.events import Evidence
 from domain.journal import STATUS_CHANGES, Entry, Line
 from domain.matching import ReasonCode, ReconException
 
@@ -66,13 +67,13 @@ class DynamoLedger(JournalWriter, ExceptionWriter, LedgerReader):
             self._client.put_item(TableName=self._table, Item=item)
 
     def exceptions(self) -> list[ReconException]:
-        return [_to_exception(item, self._evidence_ids(item)) for item in self._scan("EXC")]
+        return [_to_exception(item, self._evidence(item)) for item in self._scan("EXC")]
 
-    def _evidence_ids(self, main: Item) -> tuple[str, ...]:
-        """The IDs in the main item, followed by those in its extra items."""
-        ids = _to_ids(main["evidence_ids"])
+    def _evidence(self, main: Item) -> tuple[Evidence, ...]:
+        """The evidence in the main item, followed by that in its extra items."""
+        first = _to_evidence(main["evidence"])
         if "extra_items" not in main:
-            return ids
+            return first
         pages = self._client.get_paginator("query").paginate(
             TableName=self._table,
             KeyConditionExpression="pk = :pk AND begins_with(sk, :evidence)",
@@ -85,7 +86,7 @@ class DynamoLedger(JournalWriter, ExceptionWriter, LedgerReader):
             raise RuntimeError(
                 f"{main['pk']['S']} has {len(extras)} of its {announced} extra evidence items"
             )
-        return ids + tuple(value for item in extras for value in _to_ids(item["evidence_ids"]))
+        return first + tuple(e for item in extras for e in _to_evidence(item["evidence"]))
 
     def _write(self, entry: Entry) -> PostResult:
         refusal = transact(self._client, self._actions(entry), self._sleep)
@@ -152,7 +153,7 @@ def _from_entry(entry: Entry) -> Item:
         "entry_id": {"S": entry.entry_id},
         "payment_ref": {"S": entry.payment_ref},
         "kind": {"S": entry.kind},
-        "evidence_ids": _from_ids(entry.evidence_ids),
+        "evidence": _from_evidence(entry.evidence),
         "lines": {"L": [{"M": _from_line(line)} for line in entry.lines]},
     }
 
@@ -162,7 +163,7 @@ def _to_entry(item: Item) -> Entry:
         entry_id=item["entry_id"]["S"],
         payment_ref=item["payment_ref"]["S"],
         kind=item["kind"]["S"],
-        evidence_ids=_to_ids(item["evidence_ids"]),
+        evidence=_to_evidence(item["evidence"]),
         lines=tuple(_to_line(line["M"]) for line in item["lines"]["L"]),
     )
 
@@ -189,35 +190,43 @@ def _from_exception(e: ReconException) -> list[Item]:
     """The items in the order to write them: any extra items, then the main item."""
     pk = f"EXC#{e.exception_id}"
     first, *rest = [
-        e.evidence_ids[start : start + EVIDENCE_PER_ITEM]
-        for start in range(0, len(e.evidence_ids), EVIDENCE_PER_ITEM)
+        e.evidence[start : start + EVIDENCE_PER_ITEM]
+        for start in range(0, len(e.evidence), EVIDENCE_PER_ITEM)
     ] or [()]
     main = {
         **_key(pk, "EXC"),
         "window_id": {"S": e.window_id},
         "reason": {"S": e.reason},
-        "evidence_ids": _from_ids(first),
+        "evidence": _from_evidence(first),
     }
     if rest:
         main["extra_items"] = {"N": str(len(rest))}
     extras = [
-        {**_key(pk, f"EVIDENCE#{number:05}"), "evidence_ids": _from_ids(ids)}
-        for number, ids in enumerate(rest, start=1)
+        {**_key(pk, f"EVIDENCE#{number:05}"), "evidence": _from_evidence(chunk)}
+        for number, chunk in enumerate(rest, start=1)
     ]
     return [*extras, main]
 
 
-def _to_exception(item: Item, evidence_ids: tuple[str, ...]) -> ReconException:
+def _to_exception(item: Item, evidence: tuple[Evidence, ...]) -> ReconException:
     return ReconException(
         window_id=item["window_id"]["S"],
         reason=ReasonCode(item["reason"]["S"]),
-        evidence_ids=evidence_ids,
+        evidence=evidence,
     )
 
 
-def _from_ids(ids: Sequence[str]) -> Item:
-    return {"L": [{"S": value} for value in ids]}
+def _from_evidence(evidence: Sequence[Evidence]) -> Item:
+    return {
+        "L": [
+            {"M": {"window_id": {"S": e.window_id}, "event_id": {"S": e.event_id}}}
+            for e in evidence
+        ]
+    }
 
 
-def _to_ids(attribute: Item) -> tuple[str, ...]:
-    return tuple(value["S"] for value in attribute["L"])
+def _to_evidence(attribute: Item) -> tuple[Evidence, ...]:
+    return tuple(
+        Evidence(value["M"]["window_id"]["S"], value["M"]["event_id"]["S"])
+        for value in attribute["L"]
+    )

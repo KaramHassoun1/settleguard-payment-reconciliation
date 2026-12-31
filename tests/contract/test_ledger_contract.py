@@ -8,10 +8,13 @@ import pytest
 
 from application.ports import PostResult
 from domain.errors import PostingConflict
+from domain.events import Evidence
 from domain.journal import Entry, Line
 from domain.matching import ReasonCode, ReconException
 from tests.assembly import AnyLedger
 from tests.fakes import digest_of
+
+C1_R1 = (Evidence("w1", "c1"), Evidence("w1", "r1"))
 
 
 def with_other_amounts(entry: Entry) -> Entry:
@@ -20,13 +23,26 @@ def with_other_amounts(entry: Entry) -> Entry:
 
 
 def with_other_evidence(entry: Entry) -> Entry:
-    return replace(entry, evidence_ids=("other",))
+    return replace(entry, evidence=(Evidence("w1", "other"),))
 
 
 def test_entries_are_read_back_as_posted(ledger: AnyLedger, cap: Entry, stl: Entry) -> None:
     ledger.post(cap)
     ledger.post(stl)
     assert sorted(ledger.entries(), key=lambda e: e.entry_id) == [cap, stl]
+
+
+def test_evidence_from_two_windows_is_read_back_as_written(
+    ledger: AnyLedger, cap: Entry, stl: Entry
+) -> None:
+    across = (Evidence("w1", "c1"), Evidence("w2", "r1"))
+    settlement = replace(stl, evidence=across)
+    exception = ReconException("w2", ReasonCode.FEE_MISMATCH, across)
+    ledger.post(cap)
+    ledger.post(settlement)
+    ledger.put_exception(exception)
+    assert sorted(ledger.entries(), key=lambda e: e.entry_id) == [cap, settlement]
+    assert ledger.exceptions() == [exception]
 
 
 def test_second_post_is_a_no_op(ledger: AnyLedger, cap: Entry, stl: Entry) -> None:
@@ -90,20 +106,22 @@ def test_payment_status_follows_the_entries(ledger: AnyLedger, cap: Entry, stl: 
 
 
 def test_exceptions_are_stored_once(ledger: AnyLedger) -> None:
-    fee = ReconException("w1", ReasonCode.FEE_MISMATCH, ("c1", "r1"))
-    missing = ReconException("w1", ReasonCode.MISSING_IN_SETTLEMENT, ("c2",))
+    fee = ReconException("w1", ReasonCode.FEE_MISMATCH, C1_R1)
+    missing = ReconException("w1", ReasonCode.MISSING_IN_SETTLEMENT, (Evidence("w1", "c2"),))
     for exception in (fee, missing, fee):
         ledger.put_exception(exception)
     assert sorted(ledger.exceptions(), key=lambda e: e.reason) == [fee, missing]
 
 
 def test_an_exception_with_thousands_of_ids_is_read_back_whole(ledger: AnyLedger) -> None:
-    ids = tuple(f"{n:05}".ljust(128, "x") for n in range(5000))
-    big = ReconException("w1", ReasonCode.DUPLICATE_ROW, ids)
-    small = ReconException("w1", ReasonCode.FEE_MISMATCH, ("c1", "r1"))
+    # Both IDs as long as an event may have them.
+    window_id = "w" * 128
+    evidence = tuple(Evidence(window_id, f"{n:05}".ljust(128, "x")) for n in range(5000))
+    big = ReconException("w1", ReasonCode.DUPLICATE_ROW, evidence)
+    small = ReconException("w1", ReasonCode.FEE_MISMATCH, C1_R1)
     for exception in (big, small, big):
         ledger.put_exception(exception)
-    assert sorted(ledger.exceptions(), key=lambda e: len(e.evidence_ids)) == [small, big]
+    assert sorted(ledger.exceptions(), key=lambda e: len(e.evidence)) == [small, big]
 
 
 def test_amounts_stay_exact(ledger: AnyLedger, cap: Entry) -> None:

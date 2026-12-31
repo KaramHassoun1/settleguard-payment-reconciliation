@@ -100,7 +100,7 @@ def test_references_stay_within_twice_the_row_count(seed: int) -> None:
 
 def test_exceptions_are_not_clustered_at_the_start_of_the_reference_range() -> None:
     data = generate(1, 500)
-    flagged = {i for e in data.answer_key for i in e.evidence_ids}
+    flagged = {x.event_id for e in data.answer_key for x in e.evidence}
     first_refs = {make_ref(number) for number in range(1, 8)}
     flagged_refs = {f.payment_ref for f in facts(data) if f.event_id in flagged}
 

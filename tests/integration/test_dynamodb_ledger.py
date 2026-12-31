@@ -13,6 +13,7 @@ from adapters.dynamodb.client import make_client
 from adapters.dynamodb.ledger import DynamoLedger
 from application.ports import PostResult
 from domain.errors import PostingConflict
+from domain.events import Evidence
 from domain.journal import Entry
 from domain.matching import ReasonCode, ReconException
 from domain.refs import make_ref
@@ -99,7 +100,7 @@ def test_a_known_entry_decides_even_if_the_payment_is_contended(
         assert ledger.post(cap) is PostResult.ALREADY_POSTED
     else:
         with pytest.raises(PostingConflict):
-            ledger.post(replace(cap, evidence_ids=("other",)))
+            ledger.post(replace(cap, evidence=(Evidence("w1", "other"),)))
 
     # Answered from the refusal itself, with no retry.
     assert (faulty.calls, sleeps) == (1, [])
@@ -181,9 +182,9 @@ def test_every_read_is_strongly_consistent_and_limits_its_pages(
 
 def test_reads_go_past_the_first_page(client: DynamoDBClient, table_name: str, cap: Entry) -> None:
     ledger = DynamoLedger(client, table_name)
-    padding = "x" * 150_000
+    padding = Evidence("w1", "x" * 150_000)
     big = [
-        replace(cap, entry_id=f"capture:{n:02}", payment_ref=make_ref(n), evidence_ids=(padding,))
+        replace(cap, entry_id=f"capture:{n:02}", payment_ref=make_ref(n), evidence=(padding,))
         for n in range(20)
     ]
     for entry in big:
@@ -195,7 +196,7 @@ def test_reads_go_past_the_first_page(client: DynamoDBClient, table_name: str, c
 
 
 def exception_with(ids: int) -> ReconException:
-    evidence = tuple(f"e{n:05}" for n in range(ids))
+    evidence = tuple(Evidence("w1", f"e{n:05}") for n in range(ids))
     return ReconException("w1", ReasonCode.DUPLICATE_ROW, evidence)
 
 

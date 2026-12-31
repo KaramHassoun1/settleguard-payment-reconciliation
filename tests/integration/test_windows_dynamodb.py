@@ -101,7 +101,7 @@ def test_messages_at_every_limit_are_stored_posted_and_read_back(
     assert facts.closed_window(window) == close
     entries = sorted(ledger.entries(), key=lambda entry: entry.kind)
     assert entries == [capture_entry(capture), settlement_entry(Match(capture, row))]
-    garbled = ReconException(window, ReasonCode.GARBLED_REFERENCE, (unknown.event_id,))
+    garbled = ReconException(window, ReasonCode.GARBLED_REFERENCE, (unknown.evidence,))
     assert ledger.exceptions() == [garbled]
 
 

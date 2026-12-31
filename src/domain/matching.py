@@ -1,12 +1,13 @@
 """Decides which settlement rows settle which captured payments. Pure: no I/O, no clock."""
 
 import hashlib
+import json
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
-from domain.events import PaymentCaptured, SettlementRow
+from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.refs import is_valid_ref
 
 
@@ -25,15 +26,17 @@ class ReasonCode(StrEnum):
 class ReconException:
     window_id: str
     reason: ReasonCode
-    evidence_ids: tuple[str, ...]
+    evidence: tuple[Evidence, ...]
 
     def __post_init__(self) -> None:
         # Sorted here so that the same evidence always gives the same value and ID.
-        object.__setattr__(self, "evidence_ids", tuple(sorted(self.evidence_ids)))
+        object.__setattr__(self, "evidence", tuple(sorted(self.evidence)))
 
     @property
     def exception_id(self) -> str:
-        digest = hashlib.sha256("\n".join(self.evidence_ids).encode()).hexdigest()
+        # As JSON, so that no character in an ID can make two lists of evidence read the same.
+        encoded = json.dumps([[e.window_id, e.event_id] for e in self.evidence])
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
         return f"{self.window_id}:{self.reason}:{digest[:16]}"
 
 
@@ -61,8 +64,8 @@ def match(captures: Iterable[PaymentCaptured], rows: Iterable[SettlementRow]) ->
     matches: list[Match] = []
     exceptions: list[ReconException] = []
 
-    def report(reason: ReasonCode, *evidence: PaymentCaptured | SettlementRow) -> None:
-        exceptions.append(ReconException(window_id, reason, tuple(e.event_id for e in evidence)))
+    def report(reason: ReasonCode, *events: PaymentCaptured | SettlementRow) -> None:
+        exceptions.append(ReconException(window_id, reason, tuple(e.evidence for e in events)))
 
     for ref, ref_rows in rows_by_ref.items():
         if not is_valid_ref(ref):

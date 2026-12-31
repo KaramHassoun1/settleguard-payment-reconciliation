@@ -54,6 +54,14 @@ def _require_amounts(**fields: int) -> None:
             raise ValueError(f"{name} is beyond {MAX_AMOUNT_MINOR} minor units")
 
 
+@dataclass(frozen=True, slots=True, order=True)
+class Evidence:
+    """Names one event behind an entry or an exception. An event ID is unique only in its window."""
+
+    window_id: str
+    event_id: str
+
+
 @dataclass(frozen=True, slots=True)
 class PaymentCaptured:
     """A payment in our own books. Trusted, so validated strictly."""
@@ -78,6 +86,10 @@ class PaymentCaptured:
         if self.currency not in CURRENCIES:
             raise ValueError(f"unsupported currency: {self.currency!r}")
 
+    @property
+    def evidence(self) -> Evidence:
+        return Evidence(self.window_id, self.event_id)
+
 
 @dataclass(frozen=True, slots=True)
 class SettlementRow:
@@ -100,6 +112,10 @@ class SettlementRow:
         _require_size(MAX_REF_BYTES, payment_ref=self.payment_ref)
         if not _CURRENCY_CODE.fullmatch(self.currency):
             raise ValueError(f"currency must be three uppercase letters: {self.currency!r}")
+
+    @property
+    def evidence(self) -> Evidence:
+        return Evidence(self.window_id, self.event_id)
 
 
 @dataclass(frozen=True, slots=True)

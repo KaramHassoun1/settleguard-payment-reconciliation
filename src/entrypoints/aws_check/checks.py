@@ -55,12 +55,12 @@ def _stored(ledger: LedgerReader, data: Dataset) -> _Contents:
     """
     facts: list[Fact] = [*data.captures, *data.rows]
     refs = {fact.payment_ref for fact in facts}
-    event_ids = {fact.event_id for fact in facts}
+    evidence = {fact.evidence for fact in facts}
     return _Contents(
         [
             entry
             for entry in ledger.entries()
-            if entry.payment_ref in refs or not event_ids.isdisjoint(entry.evidence_ids)
+            if entry.payment_ref in refs or not evidence.isdisjoint(entry.evidence)
         ],
         {ref: status for ref, status in ledger.payment_statuses().items() if ref in refs},
         [e for e in ledger.exceptions() if e.window_id == data.close.window_id],
