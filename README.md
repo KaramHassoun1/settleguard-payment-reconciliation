@@ -310,8 +310,9 @@ results are [above](#on-aws). It is run by hand, because it needs deployed stack
 |---|---|---|
 | 1 | Local core: matching, ledger, replay and crash proofs, benchmark | Built |
 | 2 | AWS ingestion and posting with CDK | Built, and run on AWS |
-| 3 | Exception handling with Amazon Bedrock, a policy check and human approval | Not built |
-| 4 | LLM evaluation, failure drills, dashboards | Not built |
+| 3 | Payments that settle in a later window. Exception handling with Amazon Bedrock, a policy check and human approval | Not built |
+| 4 | Settlement reports of Stripe and PayPal, with refunds, tested on sample files in their published formats | Not built |
+| 5 | LLM evaluation, failure drills, dashboards | Not built |
 
 The designs are in [docs/design/milestone-1-local-core.md](docs/design/milestone-1-local-core.md)
 and [docs/design/milestone-2-aws-ingestion.md](docs/design/milestone-2-aws-ingestion.md).
