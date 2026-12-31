@@ -200,11 +200,13 @@ def test_killed_after_storing_the_date_and_before_sending_the_sections(start: St
 HISTORY = generate_history(9, 30)
 W1, W2, W3, W4, W5 = HISTORY.windows
 DAYS = HISTORY.days
-# From the fourth window back to the first, so that payouts come before their sales. A day message
-# flags the unpaid sales of the third. Those of the second and the first are flagged as they are
-# posted, because every day has started by then, and no message comes later that could do it. The
-# payouts of the last window come for sales that are overdue and for sales that still wait.
-DELIVERIES = [*W4, *DAYS[:4], *W3, *DAYS[4:], *W2, *W1, *W5]
+# From the fourth window back to the first, so that payouts come before their sales. The last day
+# message flags the unpaid sales of the third. Those of the second and the first are flagged as they
+# are posted, because a day has started by then that is late enough, and no message comes later that
+# could do it. The payouts of the last window come for sales that are overdue and for sales that
+# still wait. The last day of the history is left out: it flags nothing, so a kill at the message
+# that would then be the last could not leave any work undone.
+DELIVERIES = [*W4, *DAYS[:4], *W3, *DAYS[4:10], *W2, *W1, *W5]
 
 
 @pytest.fixture(scope="module")
