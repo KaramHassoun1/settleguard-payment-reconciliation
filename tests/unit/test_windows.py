@@ -9,7 +9,7 @@ import pytest
 from application.ports import Fact
 from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, LateFact, WindowOverflow
-from domain.events import PaymentCaptured, WindowClosed
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import capture_entry, trial_balance
 from domain.matching import ReasonCode, ReconException, match
 from domain.payments import Change
@@ -24,6 +24,7 @@ from tests.fakes import (
     Interrupted,
     InterruptedLedger,
     LosesFacts,
+    contents,
     digest_of,
     facts_of,
     is_empty,
@@ -246,18 +247,25 @@ def test_an_extra_fact_accepted_just_before_the_close_is_an_overflow() -> None:
 
 
 class MeetingLedger(InMemoryLedger):
-    """Holds the first changes back until there are as many as `threads`, each on its own thread."""
+    """Holds the first writes back until there are as many as `threads`, each on its own thread."""
 
     def __init__(self, threads: int) -> None:
         super().__init__()
         self._met = threading.Barrier(threads)
         self._first = threading.local()
 
-    def apply(self, change: Change) -> bool:
+    def _meet(self) -> None:
         if not hasattr(self._first, "met"):
             self._first.met = True
             self._met.wait(timeout=5)
+
+    def apply(self, change: Change) -> bool:
+        self._meet()
         return super().apply(change)
+
+    def open(self, e: ReconException) -> None:
+        self._meet()
+        super().open(e)
 
 
 def test_as_many_payments_as_there_are_workers_are_posted_at_once() -> None:
@@ -266,6 +274,18 @@ def test_as_many_payments_as_there_are_workers_are_posted_at_once() -> None:
     in_turn = InMemoryLedger()
     close_window(stored(facts_of(DATA)), in_turn, workers=1)(DATA.close)
     assert digest_of(ledger) == digest_of(in_turn)
+
+
+def test_garbled_rows_with_the_same_text_are_posted_at_once() -> None:
+    rows = [SettlementRow(f"r{n}", "w1", "n/a", 1000, 30, 970, "USD") for n in range(40)]
+    close = WindowClosed("close", "w1", 0, len(rows), WINDOW_DATE)
+    ledger, in_turn = MeetingLedger(threads=8), InMemoryLedger()
+    close_window(stored(rows), ledger, workers=8)(close)
+    close_window(stored(rows), in_turn, workers=1)(close)
+    assert contents(ledger) == contents(in_turn)
+    assert set(ledger.exceptions()) == {
+        ReconException("w1", ReasonCode.GARBLED_REFERENCE, (row.evidence,)) for row in rows
+    }
 
 
 @pytest.mark.parametrize("workers", [1, 8])
