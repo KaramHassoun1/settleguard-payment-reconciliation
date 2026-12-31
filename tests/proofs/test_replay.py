@@ -54,7 +54,7 @@ def digest_in_order(*windows: Dataset) -> str:
 @pytest.mark.parametrize("seed", range(10))
 def test_ten_shuffles_give_one_ledger(new_books: Callable[[], Books], run: Run, seed: int) -> None:
     """One case for each shuffle, which keeps the runs on DynamoDB short. All are compared with the
-    ledger of the same run in memory, so together they show that the ten give one.
+    ledger of one run in order, so together they show that the ten give one.
     """
     assert replay(new_books(), run, DATA, seed=seed) == {digest_in_order(DATA)}
 

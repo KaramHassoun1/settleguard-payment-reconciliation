@@ -169,7 +169,7 @@ def test_racing_settlements_with_different_entry_ids_settle_once(
 
 # Late payments: two workers meet at the cards of the same payments.
 
-# For each of the two, so that payments meet also within one worker's batch.
+# Of each of the two workers, which post several payments at the same time, as they do by default.
 THREADS = 8
 SALES = [PaymentCaptured(f"c{n}", "w1", make_ref(n), 1000, "USD", 30) for n in range(1, 101)]
 PAYOUTS = [
