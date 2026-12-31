@@ -42,6 +42,8 @@ class Writes:
     cost_microdollars: int | None
     estimated_units: int
     estimated_cost_microdollars: int
+    # The Region whose price both costs use.
+    price_region: str
 
 
 @dataclass(frozen=True)
@@ -123,7 +125,7 @@ def _render_writes(writes: Writes) -> list[str]:
     units = _or_not_reported(writes.units)
     if writes.cost_microdollars is not None:
         cost = _dollars(writes.cost_microdollars)
-        units += f", or {cost} for writes alone at the price of us-east-1"
+        units += f", or {cost} for writes alone at the price of {writes.price_region}"
     return [
         "From CloudWatch, for the whole table during the run:",
         f"conflicts       {_or_not_reported(writes.conflicts)}",
@@ -132,7 +134,7 @@ def _render_writes(writes: Writes) -> list[str]:
         *([f"reason          {writes.problem}"] if writes.problem else []),
         "",
         f"Estimate, not measured: {writes.estimated_units:,} write units, or "
-        f"{_dollars(writes.estimated_cost_microdollars)} at the same price. "
+        f"{_dollars(writes.estimated_cost_microdollars)} at the price of {writes.price_region}. "
         "The figures of the design, without conflicts.",
     ]
 

@@ -122,7 +122,10 @@ class ImitatedStack:
         self.before_read: Callable[[str], None] = lambda name: None
 
         self._s3: S3Client = clients.s3_client()
-        self._s3.create_bucket(Bucket=INBOX)
+        region = self._s3.meta.region_name
+        # S3 has to be told the Region, except for us-east-1, which it refuses to hear.
+        where: Any = {"CreateBucketConfiguration": {"LocationConstraint": region}}
+        self._s3.create_bucket(Bucket=INBOX, **({} if region == "us-east-1" else where))
         self.sqs: SQSClient = clients.sqs_client()
         self.urls = {
             output: self.sqs.create_queue(QueueName=name)["QueueUrl"]
@@ -918,6 +921,40 @@ def test_the_cost_comes_from_the_consumed_units(
     assert f"{estimate:,} write units, or ${dollars:.4f}" in line
 
 
+@pytest.mark.parametrize(
+    ("region", "price_region", "microdollars", "dollars"),
+    [
+        ("us-east-1", "us-east-1", 1_000_000, "$1.00"),
+        ("eu-north-1", "eu-north-1", 1_072_000, "$1.07"),
+        # A Region whose price the check does not know.
+        ("eu-west-1", "us-east-1", 1_000_000, "$1.00"),
+    ],
+)
+def test_the_cost_names_the_region_whose_price_it_uses(
+    make_stack: MakeStack,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    region: str,
+    price_region: str,
+    microdollars: int,
+    dollars: str,
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", region)
+    stack = make_stack(InMemoryLedger())
+
+    assert stack.check(measured={**MEASURED, "write_units": [1_600_000.0]}) == 0
+
+    writes = stack.report["writes"]
+    assert (writes["price_region"], writes["cost_microdollars"]) == (price_region, microdollars)
+    # The estimate is next to it, so it has to use the same price.
+    assert (
+        writes["estimated_cost_microdollars"]
+        == writes["estimated_units"] * microdollars // 1_600_000
+    )
+    cost = f"{dollars} for writes alone at the price of {price_region}"
+    assert f"\nwrite units     1,600,000, or {cost}\n" in capsys.readouterr().out
+
+
 def test_a_cost_that_is_not_known_yet_is_not_shown_as_zero(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1126,6 +1163,27 @@ def test_without_credentials_it_says_so(no_credentials: None, command: str) -> N
 
     assert (done.returncode, done.stdout) == (2, "")
     assert done.stderr == "aws_check: Unable to locate credentials\n"
+
+
+@pytest.mark.parametrize("command", ["run", "leftovers"])
+def test_the_sign_in_of_aws_login_is_understood(
+    no_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    config = tmp_path / "config"
+    config.write_text("[default]\nlogin_session = arn:aws:sts::123456789012:assumed-role/Me/me\n")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    # No sign-in is kept there. Without the library that reads one, it is not even looked for.
+    monkeypatch.setenv("AWS_LOGIN_CACHE_DIRECTORY", str(tmp_path))
+
+    assert command_line.main([command]) == 2
+
+    line = one_line(capsys)
+    assert "aws login" in line
+    assert "Missing Dependency" not in line
 
 
 def one_line(capsys: pytest.CaptureFixture[str]) -> str:

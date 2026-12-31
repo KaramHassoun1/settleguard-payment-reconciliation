@@ -26,7 +26,7 @@ deploy:
 | Stack | Holds |
 |---|---|
 | `SettleGuard` | The system: an S3 bucket, three SQS queues with a dead-letter queue each, three Lambda functions, one DynamoDB table, alarms, an SNS topic that emails them, and logs. The CDK adds a fourth function, which empties the bucket when the stack is deleted |
-| `SettleGuardBudget` | A monthly budget that sends an email when the account spends more than expected |
+| `SettleGuardBudget` | A monthly budget that sends an email when the account spends more than expected. In `eu-north-1` a command makes the budget instead, see [step 2](#2-set-up-the-budget) |
 
 A dead-letter queue holds messages that could not be processed. The [README](../README.md#on-aws)
 shows how the parts work together.
@@ -51,6 +51,9 @@ the prices of `us-east-1` in December 2026. **None of this has been measured.**
 | Reads, Lambda, SQS and S3 | under $0.01 | about $0.35 |
 | **Total** | **about $0.02** | **about $2.50** |
 
+In `eu-north-1`, writes and reads of the table cost about 7% more, and Lambda, SQS and S3 the same.
+That makes about $2.70 for 200,000 rows.
+
 A stack that is deployed but idle costs under $2 a month: checking the queues for messages, three
 alarms and storage. It has no servers, and nothing in it has an hourly price.
 
@@ -61,29 +64,55 @@ hours before an email arrives.
 
 You need:
 
-- an AWS account made with **Sign up for AWS (advanced)**. AWS offers
-  [two ways to sign up](https://docs.aws.amazon.com/accounts/latest/reference/sign-up-for-aws.html).
-  An account from the other one, "new", has no root user and is not placed in `us-east-1`, so this
-  page does not fit it.
-- a user in that account with administrator rights. `PowerUserAccess` is not enough, because the CDK
-  creates roles. Use the root user only to set up the account and this user, not for the commands
-  below.
-- access to the billing pages for that user. AWS blocks them for everyone but the root user, even
-  for administrators, until the root user has once turned on
-  [Activate IAM Access](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/control-access-billing.html)
-  on the Account page of the console. Without it you cannot see in step 2 whether the budget can
-  reach you.
+- an AWS account, of [either type](#which-type-of-account)
 - the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html),
-  version 2
+  version 2, recent enough to know `aws login`
 - [Node](https://nodejs.org) 22 or later, for the CDK command. CI uses 24.
 - [uv](https://docs.astral.sh/uv/)
 - an email address for the alerts. In the commands below, replace `<address>` with it. It is given
   with every command and is never stored in the repository.
 
+### Which type of account
+
+AWS has
+[two ways to sign up](https://docs.aws.amazon.com/accounts/latest/reference/sign-up-for-aws.html),
+and they lead to different accounts:
+
+| | New | Advanced |
+|---|---|---|
+| You signed up with | Google, Apple, GitHub, Amazon or an AWS Builder ID | An email address and a password for the root user |
+| Region | One, [chosen by AWS](https://docs.aws.amazon.com/accounts/latest/reference/project-regions.html) from your country. It is under **Additional Info** of the project in [AWS Settings](https://settings.aws.com) | Any. This page was written with `us-east-1` in mind |
+| Root user | None | Yes |
+| Administrator rights | You have them | You give them to a user, see below |
+
+In the commands below, replace `<region>` with your Region. In a new account, any other Region is
+refused.
+
+**Only in an advanced account**, you also need:
+
+- a user with administrator rights. `PowerUserAccess` is not enough, because the CDK creates roles.
+  Use the root user only to set up the account and this user, not for the commands below.
+- access to the billing pages for that user. AWS blocks them for everyone but the root user, even
+  for administrators, until the root user has once turned on
+  [Activate IAM Access](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/control-access-billing.html)
+  on the Account page of the console. Without it you cannot see in step 2 whether the budget can
+  reach you.
+
 ### Sign in
 
-Set up a profile once, in one of two ways. A profile is a name under which the AWS CLI keeps a
-sign-in.
+Set up a profile once. A profile is a name under which the AWS CLI keeps a sign-in. In a new
+account, use `aws login`. In an advanced one, choose one of the three ways.
+
+**With `aws login`.** You sign in to AWS in the browser, and no lasting key is stored on your
+computer. In an advanced account, sign in as the user with administrator rights, not as the root
+user.
+
+```sh
+aws login --region <region> --profile <profile>
+```
+
+[The sign-in lasts](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html) for
+up to 12 hours. After that, run the command again.
 
 **With IAM Identity Center**, the AWS service for signing in. No lasting key is stored on your
 computer.
@@ -125,15 +154,13 @@ Then, in every new terminal window. The first line is only for Identity Center:
 ```sh
 aws sso login --profile <profile>
 export AWS_PROFILE=<profile>
-export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+export AWS_REGION=<region> AWS_DEFAULT_REGION=<region>
 aws sts get-caller-identity
 ```
 
 The last command should show the number of the account you want to use. If it shows another one,
 stop and correct the profile. Set both Region variables: the CDK looks at `AWS_REGION` first, while
 the AWS check knows only `AWS_DEFAULT_REGION` of the two.
-
-A session from `aws login` does not work: the AWS check then stops with `Missing Dependency`.
 
 ### Check without AWS
 
@@ -167,12 +194,15 @@ CDK uses to deploy. In `infra/cdk`:
 npx cdk bootstrap -c alert_email=<address>
 ```
 
-It should end with `Environment aws://<account>/us-east-1 bootstrapped`. If it reports that access
+It should end with `Environment aws://<account>/<region> bootstrapped`. If it reports that access
 is denied, the user has no administrator rights.
 
-### 2. Deploy the budget
+### 2. Set up the budget
 
-In `infra/cdk`:
+The budget is $10 a month, with an email at 25%, 50% and 100%. It also counts what free credits pay
+for, which would otherwise hide the spending. How to make it depends on the Region.
+
+**In most Regions**, `us-east-1` among them, deploy it. In `infra/cdk`:
 
 ```sh
 npx cdk deploy SettleGuardBudget -c alert_email=<address>
@@ -181,9 +211,26 @@ npx cdk deploy SettleGuardBudget -c alert_email=<address>
 It shows the budget as a new resource and asks whether to deploy. Answer `y`. It should end with
 `✅  SettleGuardBudget`. Every later `cdk deploy` that changes something asks in the same way.
 
-The budget is $10 a month, with an email at 25%, 50% and 100%. It also counts what free credits pay
-for, which would otherwise hide the spending. For another amount add
-`-c monthly_usd=<whole dollars>`, now and whenever you deploy this stack again.
+For another amount add `-c monthly_usd=<whole dollars>`, now and whenever you deploy this stack
+again.
+
+**In `eu-north-1`**, and a few others such as `ap-northeast-3`, CloudFormation cannot make budgets
+(as of December 2026), so the stack does not deploy there. These commands make the same budget
+without it. For another amount, change `Amount=10`:
+
+```sh
+email_at() {
+  echo "Notification={NotificationType=ACTUAL,ComparisonOperator=GREATER_THAN,Threshold=$1,ThresholdType=PERCENTAGE},Subscribers=[{SubscriptionType=EMAIL,Address=<address>}]"
+}
+aws budgets create-budget --region us-east-1 \
+  --account-id "$(aws sts get-caller-identity --query Account --output text)" \
+  --budget "BudgetName=SettleGuard,BudgetType=COST,TimeUnit=MONTHLY,BudgetLimit={Amount=10,Unit=USD},CostTypes={IncludeCredit=false,IncludeRefund=false}" \
+  --notifications-with-subscribers "$(email_at 25)" "$(email_at 50)" "$(email_at 100)"
+```
+
+It prints nothing if it worked. `us-east-1` is right here, also for a new account, because AWS keeps
+all budgets there. To change the budget later, [delete it](#what-stays-after-teardown) and make it
+again.
 
 **Confirm the address.** AWS sends budget emails only to
 [verified addresses](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-email-recipients.html).
@@ -196,7 +243,7 @@ it does not:
 |---|---|
 | `Pending` | Look in the spam folder, or choose **Resend verification** |
 | `Inactive` | Choose **Send Notification**, then confirm the email |
-| The address is wrong | Run the command again with the right one |
+| The address is wrong | Deploy the stack again with the right one. If you made the budget with a command, delete it and make it again |
 
 Do not go on until it is `Active`.
 
@@ -262,10 +309,13 @@ conflicts       ...
 throttled       ...
 write units     ..., or $... for writes alone at the price of us-east-1
 
-Estimate, not measured: 15,692 write units, or $0.0098 at the same price. The figures of the design, without conflicts.
+Estimate, not measured: 15,692 write units, or $0.0098 at the price of us-east-1. The figures of the design, without conflicts.
 
 Result: passed
 ```
+
+In `eu-north-1` the report uses the price of that Region, and the estimate is $0.0105. It knows no
+other prices, so elsewhere it uses that of `us-east-1` and says so.
 
 The two digests must be equal. `echo $?` right after the command shows its exit status:
 
@@ -308,7 +358,7 @@ Then, in the repository root:
 uv run python -m entrypoints.aws_check leftovers
 ```
 
-It should say `Nothing is left of SettleGuard in us-east-1.` Otherwise it lists what it found:
+It should say `Nothing is left of SettleGuard in` and your Region. Otherwise it lists what it found:
 
 | Line | Do this |
 |---|---|
@@ -318,8 +368,9 @@ It should say `Nothing is left of SettleGuard in us-east-1.` Otherwise it lists 
 
 ### 6. Repeat with 200,000 rows
 
-**This is the step that costs money, about $2.50.** Do it only if step 4 passed and its write units
-are close to the estimate. The design expects conflicts to add up to about a tenth.
+**This is the step that costs money, about $2.50, or $2.70 in `eu-north-1`.** Do it only if step 4
+passed and its write units are close to the estimate. The design expects conflicts to add up to about
+a tenth.
 
 Do step 3 again, including the confirmation of the alerts. Then, in the repository root:
 
@@ -486,6 +537,13 @@ Two stacks stay on purpose. Neither is listed by `leftovers`.
 npx cdk destroy SettleGuardBudget -c alert_email=<address>
 ```
 
+If you made the budget with a command, delete it with one:
+
+```sh
+aws budgets delete-budget --region us-east-1 --budget-name SettleGuard \
+  --account-id "$(aws sts get-caller-identity --query Account --output text)"
+```
+
 **`CDKToolkit`** holds the uploaded code and templates, which cost next to nothing, and the roles
 that `cdk destroy` needs. **Delete it only after `SettleGuard` and `SettleGuardBudget` are both
 gone**, and only if nothing else in the account uses the CDK:
@@ -503,6 +561,9 @@ and ends with the account number and the Region.
 |---|---|---|
 | `You must specify a region.` | `AWS_DEFAULT_REGION` is not set | [Sign in](#sign-in) again in this terminal |
 | `Unable to locate credentials` | `AWS_PROFILE` is not set | The same |
+| A message that ends with `Please reauthenticate using 'aws login'`, or `Error loading login session token` | The sign-in is over | Run `aws login --profile <profile>` |
+| `explicit deny in a service control policy` | In a new account: this is not its Region | Compare `echo $AWS_REGION $AWS_DEFAULT_REGION` with the Region in AWS Settings |
+| `Unrecognized resource types` for `SettleGuardBudget` | CloudFormation cannot make budgets in this Region | Make it with the command in [step 2](#2-set-up-the-budget) |
 | `there is no stack SettleGuard in ...` | It is not deployed, or in another Region | Compare the Region with the one of step 1 |
 | A file was uploaded and nothing happens | Its name breaks a rule | See the rules for [files](#upload-your-own-file) |
 | `AccessDenied` for a file in the log of `SplitFiles` | The file no longer exists. The function may not list the bucket, so S3 does not say that it is missing. | Upload it under a new name |

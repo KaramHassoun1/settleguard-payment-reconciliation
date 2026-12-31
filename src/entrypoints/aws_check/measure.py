@@ -37,8 +37,10 @@ METRICS_DELAY_SECONDS = 180
 # From the cost table of the design. An estimate, which leaves conflicts out.
 WRITE_UNITS_PER_FACT = 4
 WRITE_UNITS_PER_ENTRY = 4
-# $0.625 per million, the price of on-demand write units in us-east-1.
-NANODOLLARS_PER_WRITE_UNIT = 625
+# The price of an on-demand write unit by Region, from the AWS price list of December 2026.
+NANODOLLARS_PER_WRITE_UNIT = {"us-east-1": 625, "eu-north-1": 670}
+# Its price stands in for that of a Region not listed above. The report names the one it used.
+DEFAULT_PRICE_REGION = "us-east-1"
 
 
 @dataclass
@@ -230,11 +232,16 @@ def _inspect(
     except (BotoCoreError, ClientError, CannotRun) as error:
         # The result for the ledger stands without them.
         problem = one_line(error)
-    return dead_letters, ledger, _writes(metrics, problem, data, ledger.expected_entries)
+    writes = _writes(metrics, problem, data, ledger.expected_entries, deployment.region)
+    return dead_letters, ledger, writes
 
 
 def _writes(
-    metrics: Mapping[str, float], problem: str | None, data: Dataset, expected_entries: int
+    metrics: Mapping[str, float],
+    problem: str | None,
+    data: Dataset,
+    expected_entries: int,
+    region: str,
 ) -> Writes:
     incomplete = [name for id, name in METRICS.items() if id not in metrics]
     if incomplete and problem is None:
@@ -246,14 +253,16 @@ def _writes(
         metrics, units = {}, None
     facts = len(data.captures) + len(data.rows)
     estimate = WRITE_UNITS_PER_FACT * facts + WRITE_UNITS_PER_ENTRY * expected_entries
+    price_region = region if region in NANODOLLARS_PER_WRITE_UNIT else DEFAULT_PRICE_REGION
     return Writes(
         problem=problem,
         conflicts=_count(metrics, "conflicts"),
         throttled=_count(metrics, "throttled"),
         units=units,
-        cost_microdollars=None if units is None else _microdollars(units),
+        cost_microdollars=None if units is None else _microdollars(units, price_region),
         estimated_units=estimate,
-        estimated_cost_microdollars=_microdollars(estimate),
+        estimated_cost_microdollars=_microdollars(estimate, price_region),
+        price_region=price_region,
     )
 
 
@@ -261,5 +270,5 @@ def _count(metrics: Mapping[str, float], id: str) -> int | None:
     return round(metrics[id]) if id in metrics else None
 
 
-def _microdollars(write_units: int) -> int:
-    return write_units * NANODOLLARS_PER_WRITE_UNIT // 1000
+def _microdollars(write_units: int, price_region: str) -> int:
+    return write_units * NANODOLLARS_PER_WRITE_UNIT[price_region] // 1000
