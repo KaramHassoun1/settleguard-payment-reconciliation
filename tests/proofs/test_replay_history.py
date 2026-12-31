@@ -12,6 +12,7 @@ from itertools import chain, permutations
 
 import pytest
 from hypothesis import given, settings
+from hypothesis import strategies as st
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from application.ports import LedgerReader
@@ -42,8 +43,8 @@ REPEATS = 30
 CLOSED_BY_THE_SYSTEM = {ReasonCode.MISSING_IN_SETTLEMENT, ReasonCode.MISSING_IN_LEDGER}
 
 
-def shuffled(seed: int) -> list[Event]:
-    """Every event of the history, and some again, in an order chosen by the seed.
+def shuffled(seed: int, repeats: int = REPEATS) -> list[Event]:
+    """Every event of the history, and some of them again, in an order chosen by the seed.
 
     The facts of each window are spread over a stretch of their own, among those of other windows
     and the days. In an even shuffle, every window would be complete only near the end, after
@@ -56,7 +57,7 @@ def shuffled(seed: int) -> list[Event]:
         places += [(start + rng.random(), fact) for fact in facts]
         # Some close events come too early and have to wait.
         places.append((start + rng.choice([1, 1, rng.random()]), close))
-    others = [*HISTORY.days, *rng.choices(HISTORY.events(), k=REPEATS)]
+    others = [*HISTORY.days, *rng.choices(HISTORY.events(), k=repeats)]
     places += [(2 * rng.random(), event) for event in others]
     return [event for _, event in sorted(places, key=lambda place: place[0])]
 
@@ -74,27 +75,29 @@ def check_history(ledger: LedgerReader) -> set[ReasonCode]:
     return {closing.exception.reason for closing in ledger.closed_exceptions()}
 
 
+@pytest.mark.parametrize("seed", range(10))
 def test_ten_shuffles_of_a_history_give_one_result(
-    new_books: Callable[[], Books], run: Run
+    new_books: Callable[[], Books], run: Run, seed: int
 ) -> None:
-    closed = set[ReasonCode]()
-    for seed in range(10):
-        books = new_books()
-        run(books, shuffled(seed))
-        closed |= check_history(books.ledger)
+    """One case for each shuffle, which keeps the runs on DynamoDB short. All are compared with the
+    same answer key, so together they show that the ten give one result.
+    """
+    books = new_books()
+    run(books, shuffled(seed))
 
-    # Else no order would have made anything open too early, and the test would show little.
-    assert closed == CLOSED_BY_THE_SYSTEM
+    # Else the order would not have made anything open too early, and the case would show little.
+    assert check_history(books.ledger) == CLOSED_BY_THE_SYSTEM
 
 
 def test_ten_replays_of_a_history_change_nothing(new_books: Callable[[], Books], run: Run) -> None:
+    """All into one ledger. Every event of a replay is a repeat, so none comes twice within it."""
     books = new_books()
     digest = run(books, shuffled(0))
     before = contents(books.ledger)
     assert check_history(books.ledger) == CLOSED_BY_THE_SYSTEM
 
     for seed in range(1, 11):
-        assert run(books, shuffled(seed)) == digest
+        assert run(books, shuffled(seed, repeats=0)) == digest
         # Cards, the waiting list and closed exceptions too.
         assert contents(books.ledger) == before
 
@@ -115,24 +118,74 @@ def test_every_order_of_the_windows_gives_one_result() -> None:
     assert closed == CLOSED_BY_THE_SYSTEM
 
 
+# Two cases for each test with Hypothesis, which keeps those on DynamoDB short. They differ in the
+# kind of order and not only in a number, because Hypothesis can draw the same examples for every
+# case of a test, and does so by default on CI.
+both_kinds_of_order = pytest.mark.parametrize(
+    "mixed", [False, True], ids=["one-after-the-other", "mixed"]
+)
+
+
+@both_kinds_of_order
 @settings(max_examples=300, deadline=None)
-@given(history_deliveries())
-def test_any_history_in_any_order_agrees_with_the_model(events: list[Event]) -> None:
+@given(data=st.data())
+def test_any_history_in_any_order_agrees_with_the_model(mixed: bool, data: st.DataObject) -> None:
+    events = data.draw(history_deliveries(mixed=mixed))
     books = memory_books()
     deliver(books, InMemoryQueue(), events)
     check(books.ledger, events)
 
 
 @pytest.mark.db
-@settings(max_examples=25, deadline=None)
-@given(history_deliveries())
+@both_kinds_of_order
+@settings(max_examples=13, deadline=None)
+@given(data=st.data())
 def test_any_history_in_any_order_agrees_with_the_model_on_dynamodb(
-    client: DynamoDBClient, events: list[Event]
+    client: DynamoDBClient, mixed: bool, data: st.DataObject
 ) -> None:
+    """Both cases together have 26 examples."""
+    events = data.draw(history_deliveries(mixed=mixed))
     with temporary_table(client) as table:
         books = dynamo_books(client, table)
         deliver(books, InMemoryQueue(), events)
         check(books.ledger, events)
+
+
+def check_two_captures(books: Books, events: Sequence[Event]) -> None:
+    """Which capture is posted depends on the order, so nothing is claimed about the amounts."""
+    check_accounts(books.ledger)
+    # Every window is posted: each of its events is in an entry, or in an exception that is open.
+    posted = chain.from_iterable(entry.evidence for entry in books.ledger.entries())
+    reported = chain.from_iterable(e.evidence for e in books.ledger.exceptions())
+    facts = [e for e in events if isinstance(e, PaymentCaptured | SettlementRow)]
+    assert {*posted, *reported} == {fact.evidence for fact in facts}
+
+
+@both_kinds_of_order
+@settings(max_examples=300, deadline=None)
+@given(data=st.data())
+def test_a_reference_captured_in_two_windows_never_posts_twice(
+    mixed: bool, data: st.DataObject
+) -> None:
+    events = data.draw(history_deliveries(mixed=mixed, captured_in_two=True))
+    books = memory_books()
+    deliver(books, InMemoryQueue(), events)
+    check_two_captures(books, events)
+
+
+@pytest.mark.db
+@both_kinds_of_order
+@settings(max_examples=13, deadline=None)
+@given(data=st.data())
+def test_a_reference_captured_in_two_windows_never_posts_twice_on_dynamodb(
+    client: DynamoDBClient, mixed: bool, data: st.DataObject
+) -> None:
+    """Both cases together have 26 examples."""
+    events = data.draw(history_deliveries(mixed=mixed, captured_in_two=True))
+    with temporary_table(client) as table:
+        books = dynamo_books(client, table)
+        deliver(books, InMemoryQueue(), events)
+        check_two_captures(books, events)
 
 
 def action_of(step: Step) -> Action:
@@ -186,18 +239,3 @@ def test_two_workers_at_once_on_one_payment_agree_with_the_model(
                 runs.append(runs_overtaken(earlier, busy, later[0], later[1:]))
             for ledger in chain(*runs):
                 check(ledger, events)
-
-
-@settings(max_examples=300, deadline=None)
-@given(history_deliveries(captured_in_two=True))
-def test_a_reference_captured_in_two_windows_never_posts_twice(events: list[Event]) -> None:
-    """Which capture is posted depends on the order, so nothing is claimed about the amounts."""
-    books = memory_books()
-    deliver(books, InMemoryQueue(), events)
-
-    check_accounts(books.ledger)
-    # Every window is posted: each of its events is in an entry, or in an exception that is open.
-    posted = chain.from_iterable(entry.evidence for entry in books.ledger.entries())
-    reported = chain.from_iterable(e.evidence for e in books.ledger.exceptions())
-    facts = [e for e in events if isinstance(e, PaymentCaptured | SettlementRow)]
-    assert {*posted, *reported} == {fact.evidence for fact in facts}

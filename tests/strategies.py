@@ -109,15 +109,17 @@ def _steps(draw: st.DrawFn, captured_in_two: bool) -> list[Step]:
 
 
 @st.composite
-def history_deliveries(draw: st.DrawFn, captured_in_two: bool = False) -> list[Event]:
+def history_deliveries(
+    draw: st.DrawFn, *, mixed: bool, captured_in_two: bool = False
+) -> list[Event]:
     """Every event of a few windows and days, in any order and some more than once.
 
-    In half of them the windows come one after the other. If all events are mixed, most windows are
-    complete only at the end, after every day message. Many are without repeats, because a repeat
-    can make up for what the order broke.
+    Either all events are mixed, or the windows and days come one after the other. A test needs
+    both: if all are mixed, most windows are complete only at the end, after every day message.
+    Many are without repeats, because a repeat can make up for what the order broke.
     """
     steps = draw(_steps(captured_in_two))
-    if draw(st.booleans()):
+    if not mixed:
         repeated = draw(st.one_of(st.just([]), st.lists(st.sampled_from(steps), max_size=3)))
         return list(chain(*draw(st.permutations(steps + repeated))))
     events = list(chain(*steps))
