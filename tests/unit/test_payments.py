@@ -157,6 +157,11 @@ def test_a_payment_paid_after_it_was_flagged_closes_its_exception() -> None:
     assert settled.after.revision == 3
 
 
+def test_only_a_waiting_payment_has_a_date_on_the_waiting_list() -> None:
+    assert WAITING.waiting_date == JAN_1
+    assert [c.waiting_date for c in (NEW, NOTED, OVERDUE, UNSETTLED, SETTLED)] == [None] * 5
+
+
 def _capture(card: Card) -> Change:
     return capture_payment(card, C1, JAN_1, has_rows=False)
 

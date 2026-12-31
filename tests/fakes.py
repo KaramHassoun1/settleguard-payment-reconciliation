@@ -1,7 +1,7 @@
 """In-memory ports with the same rules as the real adapters, and helpers for any port."""
 
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from datetime import date
 from threading import Lock
@@ -21,27 +21,39 @@ from application.ports import (
     MessageSender,
     OutgoingMessage,
     PartProgress,
+    PaymentCards,
     PostResult,
+    RowKeeper,
+    WaitingList,
     WindowState,
 )
 from application.use_cases.record_fact import RecordFact
+from application.waiting import section_of
 from domain.digest import ledger_digest
 from domain.errors import FactConflict, PostingConflict
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import STATUS_CHANGES, Entry
 from domain.matching import ReconException
+from domain.payments import Card, Change, Closing
 from synthetic.generator import Dataset
 
 # For the tests where the date of a window makes no difference.
 WINDOW_DATE = date(2027, 1, 1)
 
 
-class InMemoryLedger(JournalWriter, ExceptionWriter, LedgerReader):
+class InMemoryLedger(
+    JournalWriter, PaymentCards, RowKeeper, WaitingList, ExceptionWriter, LedgerReader
+):
     def __init__(self) -> None:
         self._lock = Lock()
         self._entries: dict[str, Entry] = {}
+        # Of the payments that `post` moved. A payment that a change moved has its status on a card.
         self._statuses: dict[str, str] = {}
-        self._exceptions: dict[str, ReconException] = {}
+        self._cards: dict[str, Card] = {}
+        self._waiting: set[tuple[date, str]] = set()
+        self._rows: defaultdict[tuple[str, str], dict[str, SettlementRow]] = defaultdict(dict)
+        self._exceptions: dict[str, ReconException] = {}  # the open ones
+        self._closed: dict[str, Closing] = {}
 
     def post(self, entry: Entry) -> PostResult:
         before, after = STATUS_CHANGES[entry.kind]
@@ -57,21 +69,99 @@ class InMemoryLedger(JournalWriter, ExceptionWriter, LedgerReader):
             self._statuses[entry.payment_ref] = after
             return PostResult.POSTED
 
+    def card(self, payment_ref: str) -> Card:
+        with self._lock:
+            return self._cards.get(payment_ref, Card(payment_ref))
+
+    def apply(self, change: Change) -> bool:
+        with self._lock:
+            if self._refuses(change):
+                return False
+            before, after = change.before, change.after
+            self._cards[after.payment_ref] = after
+            if change.entry is not None:
+                self._entries[change.entry.entry_id] = change.entry
+            if before.waiting_date is not None:
+                self._waiting.discard((before.waiting_date, before.payment_ref))
+            if after.waiting_date is not None:
+                self._waiting.add((after.waiting_date, after.payment_ref))
+            if change.opens is not None:
+                self._open(change.opens)
+            if change.closes is not None:
+                self._close(change.closes)
+            return True
+
+    def _refuses(self, change: Change) -> bool:
+        before, entry, opens, closes = change.before, change.entry, change.opens, change.closes
+        stored = self._cards.get(before.payment_ref, Card(before.payment_ref))
+        return (
+            stored.revision != before.revision
+            or (entry is not None and entry.entry_id in self._entries)
+            or (opens is not None and self._knows(opens))
+            or (closes is not None and closes.exception.exception_id in self._closed)
+        )
+
+    def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
+        with self._lock:
+            for row in rows:
+                self._rows[row.payment_ref, row.window_id][row.event_id] = row
+
+    def kept_rows(self, payment_ref: str, window_id: str) -> list[SettlementRow]:
+        with self._lock:
+            return list(self._rows[payment_ref, window_id].values())
+
+    def waiting_since(self, section: int, until: date) -> Iterator[str]:
+        with self._lock:
+            lines = sorted(self._waiting)
+        return (ref for day, ref in lines if day <= until and section_of(ref) == section)
+
+    def put_exception(self, e: ReconException) -> None:
+        with self._lock:
+            self._exceptions[e.exception_id] = e
+
+    def open(self, e: ReconException) -> None:
+        with self._lock:
+            self._open(e)
+
+    def close(self, closing: Closing) -> None:
+        with self._lock:
+            self._close(closing)
+
+    def _knows(self, e: ReconException) -> bool:
+        return e.exception_id in self._exceptions or e.exception_id in self._closed
+
+    def _open(self, e: ReconException) -> None:
+        if not self._knows(e):
+            self._exceptions[e.exception_id] = e
+
+    def _close(self, closing: Closing) -> None:
+        self._closed.setdefault(closing.exception.exception_id, closing)
+        self._exceptions.pop(closing.exception.exception_id, None)
+
     def entries(self) -> list[Entry]:
         with self._lock:
             return list(self._entries.values())
 
     def payment_statuses(self) -> dict[str, str]:
         with self._lock:
-            return dict(self._statuses)
+            on_cards = {ref: card.status for ref, card in self._cards.items() if card.status}
+            return self._statuses | on_cards
 
-    def put_exception(self, e: ReconException) -> None:
+    def cards(self) -> list[Card]:
         with self._lock:
-            self._exceptions[e.exception_id] = e
+            return list(self._cards.values())
+
+    def waiting(self) -> set[tuple[date, str]]:
+        with self._lock:
+            return set(self._waiting)
 
     def exceptions(self) -> list[ReconException]:
         with self._lock:
             return list(self._exceptions.values())
+
+    def closed_exceptions(self) -> list[Closing]:
+        with self._lock:
+            return list(self._closed.values())
 
 
 class InMemoryFactStore(FactRecorder, WindowState, FactReader, PartProgress):

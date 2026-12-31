@@ -7,6 +7,7 @@ use several threads, whose timing no seed decides.
 
 import random
 from collections.abc import Collection, Sequence
+from datetime import date
 from threading import Lock
 from typing import NamedTuple, cast
 
@@ -28,6 +29,7 @@ from application.ports import (
 from domain.events import Event, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
+from domain.payments import Card, Closing
 from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, AnyLedger, close_window
 from tests.fakes import (
@@ -187,14 +189,29 @@ class FailsNowAndThen(JournalWriter, ExceptionWriter, LedgerReader):
     def put_exception(self, e: ReconException) -> None:
         self._ledger.put_exception(e)
 
+    def open(self, e: ReconException) -> None:
+        self._ledger.open(e)
+
+    def close(self, closing: Closing) -> None:
+        self._ledger.close(closing)
+
     def entries(self) -> list[Entry]:
         return self._ledger.entries()
 
     def payment_statuses(self) -> dict[str, str]:
         return self._ledger.payment_statuses()
 
+    def cards(self) -> list[Card]:
+        return self._ledger.cards()
+
+    def waiting(self) -> set[tuple[date, str]]:
+        return self._ledger.waiting()
+
     def exceptions(self) -> list[ReconException]:
         return self._ledger.exceptions()
+
+    def closed_exceptions(self) -> list[Closing]:
+        return self._ledger.closed_exceptions()
 
 
 @runs(memory=10, dynamodb=1)

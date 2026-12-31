@@ -1,0 +1,231 @@
+"""How entries, cards, exceptions, waiting lines and kept rows look as items of the table.
+
+The formats of a capture and a row are here too. The facts of a window use them as well.
+"""
+
+from collections.abc import Sequence
+from dataclasses import asdict
+from datetime import date
+from typing import Any
+
+from adapters.dynamodb.transactions import Item
+from application.waiting import section_of
+from domain.events import Evidence, PaymentCaptured, SettlementRow, WindowClosed
+from domain.journal import Entry, Line
+from domain.matching import ReasonCode, ReconException
+from domain.payments import Awaiting, Card, Closing
+
+# An exception lists every event behind it, which can be more than one item holds (400 KB).
+EVIDENCE_PER_ITEM = 1000
+
+
+def key(pk: str, sk: str) -> dict[str, Any]:
+    return {"pk": {"S": pk}, "sk": {"S": sk}}
+
+
+def from_entry(entry: Entry) -> Item:
+    return {
+        **key(f"ENTRY#{entry.entry_id}", "ENTRY"),
+        "entry_id": {"S": entry.entry_id},
+        "payment_ref": {"S": entry.payment_ref},
+        "kind": {"S": entry.kind},
+        "evidence": _from_evidence_list(entry.evidence),
+        "lines": {"L": [{"M": _from_line(line)} for line in entry.lines]},
+    }
+
+
+def to_entry(item: Item) -> Entry:
+    return Entry(
+        entry_id=item["entry_id"]["S"],
+        payment_ref=item["payment_ref"]["S"],
+        kind=item["kind"]["S"],
+        evidence=to_evidence_list(item["evidence"]),
+        lines=tuple(_to_line(line["M"]) for line in item["lines"]["L"]),
+    )
+
+
+def _from_line(line: Line) -> Item:
+    return {
+        "account": {"S": line.account},
+        "side": {"S": line.side},
+        "amount_minor": {"N": str(line.amount_minor)},
+        "currency": {"S": line.currency},
+    }
+
+
+def _to_line(item: Item) -> Line:
+    return Line(
+        account=item["account"]["S"],
+        side=item["side"]["S"],
+        amount_minor=int(item["amount_minor"]["N"]),
+        currency=item["currency"]["S"],
+    )
+
+
+def card_key(payment_ref: str) -> dict[str, Any]:
+    return key(f"PAYMENT#{payment_ref}", "PAYMENT")
+
+
+def from_card(card: Card) -> Item:
+    """Without the attributes that are not known yet. DynamoDB has no empty sets either."""
+    item: dict[str, Any] = {
+        **card_key(card.payment_ref),
+        "payment_ref": {"S": card.payment_ref},
+        "revision": {"N": str(card.revision)},
+    }
+    if card.capture is not None:
+        item["capture"] = {"M": from_fields(card.capture)}
+    if card.window_date is not None:
+        item["window_date"] = {"S": card.window_date.isoformat()}
+    if card.status is not None:
+        item["status"] = {"S": card.status}
+    if card.awaiting is not None:
+        item["awaiting"] = {"S": card.awaiting}
+    if card.settled_by is not None:
+        item["settled_by"] = _from_evidence(card.settled_by)
+    if card.noted_windows:
+        item["noted_windows"] = {"SS": sorted(card.noted_windows)}
+    return item
+
+
+def to_card(item: Item) -> Card:
+    return Card(
+        payment_ref=item["payment_ref"]["S"],
+        revision=int(item["revision"]["N"]),
+        capture=to_capture(item["capture"]["M"]) if "capture" in item else None,
+        window_date=_to_date(item["window_date"]) if "window_date" in item else None,
+        status=item["status"]["S"] if "status" in item else None,
+        awaiting=Awaiting(item["awaiting"]["S"]) if "awaiting" in item else None,
+        settled_by=_to_evidence(item["settled_by"]) if "settled_by" in item else None,
+        noted_windows=frozenset(item["noted_windows"]["SS"] if "noted_windows" in item else ()),
+    )
+
+
+def waiting_partition(section: int) -> str:
+    return f"WAITING#{section:02}"
+
+
+def waiting_key(payment_ref: str, window_date: date) -> dict[str, Any]:
+    # The date first, so that a section is sorted by it.
+    sort_key = f"{window_date.isoformat()}#{payment_ref}"
+    return key(waiting_partition(section_of(payment_ref)), sort_key)
+
+
+def from_waiting(payment_ref: str, window_date: date) -> Item:
+    return {
+        **waiting_key(payment_ref, window_date),
+        "payment_ref": {"S": payment_ref},
+        "window_date": {"S": window_date.isoformat()},
+    }
+
+
+def to_waiting(item: Item) -> tuple[date, str]:
+    return _to_date(item["window_date"]), item["payment_ref"]["S"]
+
+
+def rows_partition(payment_ref: str, window_id: str) -> str:
+    # Unambiguous although a window ID can hold a "#": only valid references are kept, and all of
+    # those have the same length.
+    return f"ROWS#{payment_ref}#{window_id}"
+
+
+def from_kept_row(row: SettlementRow) -> Item:
+    return {**key(rows_partition(row.payment_ref, row.window_id), row.event_id), **from_fields(row)}
+
+
+def from_exception(e: ReconException) -> list[Item]:
+    """The items in the order to write them: any extra items, then the main item."""
+    pk = f"EXC#{e.exception_id}"
+    first, *rest = [
+        e.evidence[start : start + EVIDENCE_PER_ITEM]
+        for start in range(0, len(e.evidence), EVIDENCE_PER_ITEM)
+    ] or [()]
+    main = {
+        **key(pk, "EXC"),
+        "window_id": {"S": e.window_id},
+        "reason": {"S": e.reason},
+        "evidence": _from_evidence_list(first),
+    }
+    if rest:
+        main["extra_items"] = {"N": str(len(rest))}
+    extras = [
+        {**key(pk, f"EVIDENCE#{number:05}"), "evidence": _from_evidence_list(chunk)}
+        for number, chunk in enumerate(rest, start=1)
+    ]
+    return [*extras, main]
+
+
+def to_exception(item: Item, evidence: tuple[Evidence, ...]) -> ReconException:
+    return ReconException(
+        window_id=item["window_id"]["S"],
+        reason=ReasonCode(item["reason"]["S"]),
+        evidence=evidence,
+    )
+
+
+def from_closing(closing: Closing) -> list[Item]:
+    """The items of the exception, in the same order. The main item says what closed it."""
+    *extras, main = from_exception(closing.exception)
+    return [*extras, {**main, "closed_by": _from_evidence(closing.closed_by)}]
+
+
+def is_closed(main: Item) -> bool:
+    return "closed_by" in main
+
+
+def to_closing(item: Item, evidence: tuple[Evidence, ...]) -> Closing:
+    return Closing(to_exception(item, evidence), closed_by=_to_evidence(item["closed_by"]))
+
+
+def _from_evidence(e: Evidence) -> Item:
+    return {"M": {"window_id": {"S": e.window_id}, "event_id": {"S": e.event_id}}}
+
+
+def _to_evidence(attribute: Item) -> Evidence:
+    return Evidence(attribute["M"]["window_id"]["S"], attribute["M"]["event_id"]["S"])
+
+
+def _from_evidence_list(evidence: Sequence[Evidence]) -> Item:
+    return {"L": [_from_evidence(e) for e in evidence]}
+
+
+def to_evidence_list(attribute: Item) -> tuple[Evidence, ...]:
+    return tuple(map(_to_evidence, attribute["L"]))
+
+
+def from_fields(event: PaymentCaptured | SettlementRow | WindowClosed) -> Item:
+    """Event fields are all text, integers or dates. A date is stored as YYYY-MM-DD."""
+    return {name: _attribute(value) for name, value in asdict(event).items()}
+
+
+def _attribute(value: str | int | date) -> dict[str, str]:
+    if isinstance(value, int):
+        return {"N": str(value)}
+    return {"S": value.isoformat() if isinstance(value, date) else value}
+
+
+def to_capture(item: Item) -> PaymentCaptured:
+    return PaymentCaptured(
+        event_id=item["event_id"]["S"],
+        window_id=item["window_id"]["S"],
+        payment_ref=item["payment_ref"]["S"],
+        amount_minor=int(item["amount_minor"]["N"]),
+        currency=item["currency"]["S"],
+        expected_fee_minor=int(item["expected_fee_minor"]["N"]),
+    )
+
+
+def to_row(item: Item) -> SettlementRow:
+    return SettlementRow(
+        event_id=item["event_id"]["S"],
+        window_id=item["window_id"]["S"],
+        payment_ref=item["payment_ref"]["S"],
+        gross_minor=int(item["gross_minor"]["N"]),
+        fee_minor=int(item["fee_minor"]["N"]),
+        net_minor=int(item["net_minor"]["N"]),
+        currency=item["currency"]["S"],
+    )
+
+
+def _to_date(attribute: Item) -> date:
+    return date.fromisoformat(attribute["S"])

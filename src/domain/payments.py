@@ -39,6 +39,11 @@ class Card:
     settled_by: Evidence | None = None
     noted_windows: frozenset[str] = frozenset()  # brought rows before the capture
 
+    @property
+    def waiting_date(self) -> date | None:
+        """The date that the waiting list has for the payment, or None if it is not on the list."""
+        return self.window_date if self.awaiting is Awaiting.WAITING else None
+
 
 @dataclass(frozen=True, slots=True)
 class Closing:

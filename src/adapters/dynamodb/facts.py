@@ -11,10 +11,10 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import asdict
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
+from adapters.dynamodb.items import from_fields, to_capture, to_row
 from adapters.dynamodb.transactions import Item, transact
 from application.parts import Part, bucket_of
 from application.ports import (
@@ -215,29 +215,12 @@ def _from_fact(fact: Fact) -> Item:
         "kind": {"S": "capture" if isinstance(fact, PaymentCaptured) else "row"},
         # What a part of a window is selected by. The name `bucket` is reserved in DynamoDB.
         "ref_bucket": {"N": str(bucket_of(fact.payment_ref))},
-        **_from_fields(fact),
+        **from_fields(fact),
     }
 
 
 def _to_fact(item: Item) -> Fact:
-    if item["kind"]["S"] == "capture":
-        return PaymentCaptured(
-            event_id=item["event_id"]["S"],
-            window_id=item["window_id"]["S"],
-            payment_ref=item["payment_ref"]["S"],
-            amount_minor=int(item["amount_minor"]["N"]),
-            currency=item["currency"]["S"],
-            expected_fee_minor=int(item["expected_fee_minor"]["N"]),
-        )
-    return SettlementRow(
-        event_id=item["event_id"]["S"],
-        window_id=item["window_id"]["S"],
-        payment_ref=item["payment_ref"]["S"],
-        gross_minor=int(item["gross_minor"]["N"]),
-        fee_minor=int(item["fee_minor"]["N"]),
-        net_minor=int(item["net_minor"]["N"]),
-        currency=item["currency"]["S"],
-    )
+    return to_capture(item) if item["kind"]["S"] == "capture" else to_row(item)
 
 
 def _by_kind(items: Iterable[Item]) -> tuple[list[PaymentCaptured], list[SettlementRow]]:
@@ -252,7 +235,7 @@ def _by_kind(items: Iterable[Item]) -> tuple[list[PaymentCaptured], list[Settlem
 
 
 def _from_window(event: WindowClosed) -> Item:
-    return {**_window_key(event.window_id), **_from_fields(event)}
+    return {**_window_key(event.window_id), **from_fields(event)}
 
 
 def _to_window(item: Item) -> WindowClosed:
@@ -276,14 +259,3 @@ def _from_part(part: Part) -> Item:
 
 def _to_part(window_id: str, item: Item) -> Part:
     return Part(window_id, int(item["part_index"]["N"]), int(item["part_count"]["N"]))
-
-
-def _from_fields(event: Fact | WindowClosed) -> Item:
-    """Event fields are all text, integers or dates. A date is stored as YYYY-MM-DD."""
-    return {name: _attribute(value) for name, value in asdict(event).items()}
-
-
-def _attribute(value: str | int | date) -> dict[str, str]:
-    if isinstance(value, int):
-        return {"N": str(value)}
-    return {"S": value.isoformat() if isinstance(value, date) else value}

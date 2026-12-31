@@ -1,7 +1,10 @@
 """Failures that only the DynamoDB ledger can meet, injected around the real client."""
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import date
+from threading import Barrier
 from typing import Any, cast
 
 import pytest
@@ -13,14 +16,31 @@ from adapters.dynamodb.client import make_client
 from adapters.dynamodb.ledger import DynamoLedger
 from application.ports import PostResult
 from domain.errors import PostingConflict
-from domain.events import Evidence
+from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import Entry
-from domain.matching import ReasonCode, ReconException
+from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.payments import (
+    Card,
+    Change,
+    Closing,
+    capture_payment,
+    flag_overdue,
+    note_window,
+    settle,
+)
 from domain.refs import make_ref
+from tests.contention import ContendedClient
 from tests.fakes import digest_of
 from tests.faults import FaultyClient, cancelled, client_error
 
 pytestmark = pytest.mark.db
+
+REF = make_ref(1)
+JAN_1 = date(2027, 1, 1)
+C1 = PaymentCaptured("c1", "w1", REF, 1000, "USD", 30)
+LATE = SettlementRow("r1", "w9", REF, 1000, 30, 970, "USD")
+# Three writes: the entry, the card and the line on the waiting list.
+CAPTURED = capture_payment(Card(REF), C1, JAN_1, has_rows=False)
 
 LOST_RESPONSE = ReadTimeoutError(endpoint_url="http://127.0.0.1:18000")
 WRITES = {"PutItem", "TransactWriteItems"}
@@ -161,11 +181,11 @@ def test_hooks_surround_new_writes_only(
     assert calls == [("before_post", 0), ("after_post", 1), ("before_post", 1), ("before_post", 1)]
 
 
-def test_every_read_is_strongly_consistent_and_limits_its_pages(
-    table_name: str, cap: Entry
-) -> None:
-    # DynamoDB Local always returns the latest data, so the requests are checked instead.
-    reads: list[tuple[str, bool, int | None]] = []
+type Read = tuple[str, bool, int | None]
+
+
+def client_that_records(reads: list[Read]) -> DynamoDBClient:
+    """A client that adds the name of each read, whether it is consistent, and its limit."""
 
     def record(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
         if model.name not in WRITES:
@@ -173,11 +193,42 @@ def test_every_read_is_strongly_consistent_and_limits_its_pages(
 
     client = make_client()
     client.meta.events.register("before-parameter-build.dynamodb", record)
-    ledger = DynamoLedger(client, table_name)
+    return client
+
+
+def test_every_read_is_strongly_consistent_and_limits_its_pages(
+    table_name: str, cap: Entry
+) -> None:
+    # DynamoDB Local always returns the latest data, so the requests are checked instead.
+    reads: list[Read] = []
+    ledger = DynamoLedger(client_that_records(reads), table_name)
     ledger.post(cap)
     ledger.post(cap)
     digest_of(ledger)
     assert reads == [("Scan", True, 5000)] * 3
+
+
+@pytest.mark.parametrize(
+    ("read", "expected"),
+    [
+        (lambda ledger: ledger.card(REF), [("GetItem", True, None)]),
+        (lambda ledger: ledger.kept_rows(REF, "w1"), [("Query", True, None)]),
+        (lambda ledger: list(ledger.waiting_since(0, JAN_1)), [("Query", True, None)]),
+        (lambda ledger: ledger.waiting(), [("Query", True, None)] * 16),
+        (lambda ledger: ledger.cards(), [("Scan", True, 5000)]),
+        (lambda ledger: ledger.closed_exceptions(), [("Scan", True, 5000)]),
+    ],
+    ids=["card", "kept-rows", "section", "waiting-list", "cards", "closed-exceptions"],
+)
+def test_every_read_of_cards_and_lists_is_strongly_consistent(
+    table_name: str, read: Callable[[DynamoLedger], object], expected: list[Read]
+) -> None:
+    reads: list[Read] = []
+    ledger = DynamoLedger(client_that_records(reads), table_name)
+    ledger.apply(CAPTURED)
+    assert reads == []
+    read(ledger)
+    assert reads == expected
 
 
 def test_reads_go_past_the_first_page(client: DynamoDBClient, table_name: str, cap: Entry) -> None:
@@ -254,3 +305,143 @@ def test_an_exception_that_lost_an_extra_item_is_an_error(
     client.delete_item(TableName=table_name, Key=key)
     with pytest.raises(RuntimeError, match=exception.exception_id):
         ledger.exceptions()
+
+
+CONFLICT, REFUSED = "TransactionConflict", "ConditionalCheckFailed"
+
+
+@pytest.mark.parametrize(
+    "reasons",
+    [(CONFLICT, "None", "None"), ("None", CONFLICT, "None"), ("None", "None", CONFLICT)],
+    ids=["entry", "card", "waiting-line"],
+)
+def test_a_change_is_retried_while_one_of_its_items_is_contended(
+    client: DynamoDBClient, table_name: str, reasons: tuple[str, ...]
+) -> None:
+    fault = client_error("TransactionCanceledException", reasons)
+    faulty, sleeps = FaultyClient(client, [fault] * 2), list[float]()
+    ledger = ledger_on(faulty, table_name, sleeps)
+    assert ledger.apply(CAPTURED) is True
+    assert (faulty.calls, len(sleeps)) == (3, 2)
+    assert ledger.card(REF) == CAPTURED.after
+
+
+@pytest.mark.parametrize(
+    "reasons",
+    [(REFUSED, CONFLICT, "None"), ("None", REFUSED, CONFLICT), (CONFLICT, REFUSED, "None")],
+    ids=["known-entry", "conflict-elsewhere", "conflict-on-the-entry"],
+)
+def test_a_change_that_is_refused_during_a_conflict_ends_as_false(
+    client: DynamoDBClient, table_name: str, reasons: tuple[str, ...]
+) -> None:
+    assert DynamoLedger(client, table_name).apply(CAPTURED) is True
+    faulty = FaultyClient(client, [client_error("TransactionCanceledException", reasons)])
+    assert ledger_on(faulty, table_name, []).apply(CAPTURED) is False
+
+
+def test_a_change_whose_response_is_lost_is_found_on_the_card(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    ledger = ledger_on(FaultyClient(client, [LOST_RESPONSE], after_write=True), table_name, [])
+    with pytest.raises(ReadTimeoutError):
+        ledger.apply(CAPTURED)
+    assert ledger.apply(CAPTURED) is False
+    assert ledger.card(REF) == CAPTURED.after
+    assert ledger.entries() == [CAPTURED.entry]
+
+
+def test_hooks_tell_entries_from_other_changes_and_from_exceptions(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    calls: list[tuple[str, int]] = []
+    reader = DynamoLedger(client, table_name)
+    ledger = DynamoLedger(
+        client, table_name, hook=lambda point: calls.append((point, reader.card(REF).revision))
+    )
+
+    def points_of(change: Change) -> list[tuple[str, int]]:
+        calls.clear()
+        ledger.apply(change)
+        return list(calls)
+
+    noted = note_window(Card(REF), "w9")
+    assert points_of(noted) == [("before_change", 0), ("after_change", 1)]
+    assert points_of(noted) == [("before_change", 1)]
+    captured = capture_payment(noted.after, C1, JAN_1, has_rows=False)
+    assert points_of(captured) == [("before_post", 1), ("after_post", 2)]
+    assert points_of(captured) == [("before_post", 2)]
+    assert points_of(settle(captured.after, Match(C1, LATE))) == [
+        ("before_post", 2),
+        ("after_post", 3),
+    ]
+
+    seen: list[tuple[str, int, int]] = []
+    ledger = DynamoLedger(
+        client,
+        table_name,
+        hook=lambda point: seen.append(
+            (point, len(reader.exceptions()), len(reader.closed_exceptions()))
+        ),
+    )
+    ledger.open(exception_with(1))
+    ledger.close(Closing(exception_with(1), closed_by=C1.evidence))
+    ledger.close(Closing(exception_with(1), closed_by=C1.evidence))
+    assert seen == [
+        ("before_exception", 0, 0),
+        ("before_exception", 1, 0),
+        ("before_exception", 0, 1),
+    ]
+
+
+def open_it(ledger: DynamoLedger, e: ReconException) -> None:
+    ledger.open(e)
+
+
+def close_it(ledger: DynamoLedger, e: ReconException) -> None:
+    ledger.close(Closing(e, closed_by=C1.evidence))
+
+
+@pytest.mark.parametrize("write", [open_it, close_it])
+def test_an_exception_that_is_only_partly_written_is_not_read(
+    client: DynamoDBClient, table_name: str, write: Callable[[DynamoLedger, ReconException], None]
+) -> None:
+    exception = exception_with(2001)
+    ledger = ledger_on(FaultyClient(client, [LOST_RESPONSE]), table_name, [])
+    with pytest.raises(ReadTimeoutError):
+        write(ledger, exception)
+    # The extra items are there, and the main item is not.
+    assert client.scan(TableName=table_name, Select="COUNT")["Count"] == 2
+    assert ledger.exceptions() == []
+    assert ledger.closed_exceptions() == []
+
+    write(ledger, exception)
+
+    [stored] = [*ledger.exceptions(), *(c.exception for c in ledger.closed_exceptions())]
+    assert stored == exception
+
+
+def test_exceptions_are_written_while_a_change_holds_them(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    contended = ContendedClient(client)
+    ledger = DynamoLedger(cast(DynamoDBClient, contended), table_name)
+    ledger.apply(CAPTURED)
+    exception = missing_in_settlement(C1)
+    overdue = flag_overdue(CAPTURED.after)
+    paid = settle(overdue.after, Match(C1, LATE))
+    ledger.apply(overdue)
+    start = Barrier(9)
+
+    def at_once(write: Callable[[], object]) -> object:
+        start.wait()
+        return write()
+
+    with ThreadPoolExecutor(9) as pool:
+        writes = [pool.submit(at_once, lambda: ledger.open(exception)) for _ in range(8)]
+        assert pool.submit(at_once, lambda: ledger.apply(paid)).result() is True
+        for write in writes:
+            write.result()
+
+    assert contended.conflicts > 0
+    assert ledger.exceptions() == []
+    assert ledger.closed_exceptions() == [paid.closes]

@@ -11,6 +11,7 @@ from domain.errors import PostingConflict
 from domain.events import Evidence
 from domain.journal import Entry, Line
 from domain.matching import ReasonCode, ReconException
+from domain.payments import Closing
 from tests.assembly import AnyLedger
 from tests.fakes import digest_of
 
@@ -122,6 +123,71 @@ def test_an_exception_with_thousands_of_ids_is_read_back_whole(ledger: AnyLedger
     for exception in (big, small, big):
         ledger.put_exception(exception)
     assert sorted(ledger.exceptions(), key=lambda e: len(e.evidence)) == [small, big]
+
+
+FEE = ReconException("w1", ReasonCode.FEE_MISMATCH, C1_R1)
+UNKNOWN = ReconException("w1", ReasonCode.MISSING_IN_LEDGER, (Evidence("w1", "r2"),))
+CAPTURE_CAME = Closing(UNKNOWN, closed_by=Evidence("w2", "c2"))
+
+
+def test_an_exception_is_open_until_it_is_closed(ledger: AnyLedger) -> None:
+    ledger.open(FEE)
+    ledger.open(UNKNOWN)
+    assert sorted(ledger.exceptions(), key=lambda e: e.reason) == [FEE, UNKNOWN]
+    assert ledger.closed_exceptions() == []
+
+    ledger.close(CAPTURE_CAME)
+
+    assert ledger.exceptions() == [FEE]
+    assert ledger.closed_exceptions() == [CAPTURE_CAME]
+
+
+def test_opening_and_closing_twice_changes_nothing(ledger: AnyLedger) -> None:
+    for _ in range(2):
+        ledger.open(UNKNOWN)
+    assert ledger.exceptions() == [UNKNOWN]
+    for _ in range(2):
+        ledger.close(CAPTURE_CAME)
+    ledger.open(UNKNOWN)
+    assert ledger.exceptions() == []
+    assert ledger.closed_exceptions() == [CAPTURE_CAME]
+
+
+def test_a_close_can_come_before_the_exception(ledger: AnyLedger) -> None:
+    ledger.close(CAPTURE_CAME)
+    assert ledger.closed_exceptions() == [CAPTURE_CAME]
+    ledger.open(UNKNOWN)
+    assert ledger.exceptions() == []
+    assert ledger.closed_exceptions() == [CAPTURE_CAME]
+
+
+def test_the_first_close_is_final(ledger: AnyLedger) -> None:
+    ledger.open(UNKNOWN)
+    ledger.close(CAPTURE_CAME)
+    ledger.close(replace(CAPTURE_CAME, closed_by=Evidence("w3", "c3")))
+    assert ledger.closed_exceptions() == [CAPTURE_CAME]
+
+
+def test_opening_and_closing_at_once_ends_closed(ledger: AnyLedger) -> None:
+    with ThreadPoolExecutor(8) as pool:
+        for done in [
+            pool.submit(ledger.close, CAPTURE_CAME) if n % 2 else pool.submit(ledger.open, UNKNOWN)
+            for n in range(8)
+        ]:
+            done.result()
+    assert ledger.exceptions() == []
+    assert ledger.closed_exceptions() == [CAPTURE_CAME]
+
+
+def test_an_exception_with_thousands_of_ids_can_be_closed(ledger: AnyLedger) -> None:
+    evidence = tuple(Evidence("w1", f"{n:05}") for n in range(2500))
+    big = ReconException("w1", ReasonCode.DUPLICATE_ROW, evidence)
+    ledger.open(big)
+    assert ledger.exceptions() == [big]
+    closing = Closing(big, closed_by=Evidence("w2", "c2"))
+    ledger.close(closing)
+    assert ledger.exceptions() == []
+    assert ledger.closed_exceptions() == [closing]
 
 
 def test_amounts_stay_exact(ledger: AnyLedger, cap: Entry) -> None:
