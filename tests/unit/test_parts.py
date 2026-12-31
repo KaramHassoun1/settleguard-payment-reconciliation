@@ -123,3 +123,5 @@ def test_matching_the_parts_equals_matching_the_window(
     assert sorted(matches, key=lambda m: m.capture.event_id) == list(whole.matches)
     exceptions = [exception for result in results for exception in result.exceptions]
     assert sorted(exceptions, key=lambda e: e.exception_id) == list(whole.exceptions)
+    waiting = [capture for result in results for capture in result.waiting]
+    assert sorted(waiting, key=lambda c: c.event_id) == list(whole.waiting)

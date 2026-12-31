@@ -8,7 +8,18 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.matching import Match, MatchResult, ReasonCode, ReconException, match
+from domain.matching import (
+    Decision,
+    Match,
+    MatchResult,
+    PaymentFacts,
+    ReasonCode,
+    ReconException,
+    by_payment,
+    decide,
+    duplicate_row,
+    match,
+)
 from domain.refs import make_ref
 
 Expected = list[tuple[ReasonCode, tuple[str, ...]]]
@@ -32,21 +43,31 @@ def reported(result: MatchResult) -> Expected:
     [
         pytest.param(
             [replace(R1, payment_ref=GARBLED_REF)],
-            [
-                (ReasonCode.GARBLED_REFERENCE, ("r1",)),
-                (ReasonCode.MISSING_IN_SETTLEMENT, ("c1",)),
-            ],
+            [(ReasonCode.GARBLED_REFERENCE, ("r1",))],
             id="garbled",
         ),
         pytest.param(
             [replace(R1, payment_ref=make_ref(2))],
-            [
-                (ReasonCode.MISSING_IN_LEDGER, ("r1",)),
-                (ReasonCode.MISSING_IN_SETTLEMENT, ("c1",)),
-            ],
+            [(ReasonCode.MISSING_IN_LEDGER, ("r1",))],
             id="unknown",
         ),
-        pytest.param([], [(ReasonCode.MISSING_IN_SETTLEMENT, ("c1",))], id="no-row"),
+        pytest.param([], [], id="no-row"),
+    ],
+)
+def test_a_capture_without_a_row_posts_and_waits(
+    rows: list[SettlementRow], expected: Expected
+) -> None:
+    result = match([C1], rows)
+
+    assert reported(result) == expected
+    assert result.matches == ()
+    assert result.postable_captures == (C1,)
+    assert result.waiting == (C1,)
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
         pytest.param(
             [replace(R1, currency="EUR")],
             [(ReasonCode.CURRENCY_MISMATCH, ("c1", "r1"))],
@@ -100,10 +121,11 @@ def test_unsettleable_capture_still_posts(rows: list[SettlementRow], expected: E
     assert reported(result) == expected
     assert result.matches == ()
     assert result.postable_captures == (C1,)
+    assert result.waiting == ()
 
 
 def test_clean_pair_matches() -> None:
-    assert match([C1], [R1]) == MatchResult((C1,), (Match(C1, R1),), ())
+    assert match([C1], [R1]) == MatchResult((C1,), (Match(C1, R1),), (), ())
 
 
 def test_identical_rows_keep_the_lowest_event_id() -> None:
@@ -140,6 +162,7 @@ def test_duplicate_captures_never_post(
 
     assert result.postable_captures == ()
     assert result.matches == ()
+    assert result.waiting == ()
     assert reported(result) == [(ReasonCode.DUPLICATE_CAPTURE, evidence)]
 
 
@@ -151,6 +174,91 @@ def test_each_row_without_a_payment_is_reported_alone(ref: str, reason: ReasonCo
     result = match([], [replace(R1, payment_ref=ref), replace(R2, payment_ref=ref)])
 
     assert reported(result) == [(reason, ("r1",)), (reason, ("r2",))]
+
+
+LATE_1 = replace(R1, window_id="w2")
+LATE_2 = replace(R2, window_id="w2")
+C1_ID, LATE_1_ID, LATE_2_ID = Evidence("w1", "c1"), Evidence("w2", "r1"), Evidence("w2", "r2")
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param([LATE_1], Decision(Match(C1, LATE_1), ()), id="clean"),
+        pytest.param(
+            [LATE_2, LATE_1],
+            Decision(
+                Match(C1, LATE_1),
+                (ReconException("w2", ReasonCode.DUPLICATE_ROW, (LATE_1_ID, LATE_2_ID)),),
+            ),
+            id="identical-rows",
+        ),
+        pytest.param(
+            [LATE_1, replace(LATE_2, currency="EUR")],
+            Decision(
+                None,
+                (ReconException("w2", ReasonCode.DUPLICATE_ROW, (C1_ID, LATE_1_ID, LATE_2_ID)),),
+            ),
+            id="differing-rows",
+        ),
+        pytest.param(
+            [replace(LATE_1, currency="EUR")],
+            Decision(
+                None, (ReconException("w2", ReasonCode.CURRENCY_MISMATCH, (C1_ID, LATE_1_ID)),)
+            ),
+            id="currency",
+        ),
+        pytest.param(
+            [replace(LATE_1, gross_minor=1100, net_minor=1070)],
+            Decision(None, (ReconException("w2", ReasonCode.AMOUNT_MISMATCH, (C1_ID, LATE_1_ID)),)),
+            id="amount",
+        ),
+        pytest.param(
+            [replace(LATE_1, fee_minor=40, net_minor=960)],
+            Decision(None, (ReconException("w2", ReasonCode.FEE_MISMATCH, (C1_ID, LATE_1_ID)),)),
+            id="fee",
+        ),
+    ],
+)
+def test_exceptions_for_late_rows_belong_to_the_window_of_the_rows(
+    rows: list[SettlementRow], expected: Decision
+) -> None:
+    assert decide(C1, rows) == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "problem"),
+    [
+        pytest.param([], "no rows", id="no-rows"),
+        pytest.param([R1, LATE_2], "one window", id="two-windows"),
+        pytest.param([replace(R1, payment_ref=make_ref(2))], make_ref(2), id="another-reference"),
+        pytest.param(
+            [R1, replace(R2, payment_ref=make_ref(2))], make_ref(2), id="one-other-reference"
+        ),
+    ],
+)
+def test_a_payment_is_decided_only_by_its_own_rows_of_one_window(
+    rows: list[SettlementRow], problem: str
+) -> None:
+    with pytest.raises(ValueError, match=problem):
+        decide(C1, rows)
+
+
+def test_a_second_payout_belongs_to_its_own_window_and_names_the_first() -> None:
+    assert duplicate_row(R1.evidence, LATE_1) == ReconException(
+        "w2", ReasonCode.DUPLICATE_ROW, (Evidence("w1", "r1"), LATE_1_ID)
+    )
+
+
+def test_facts_are_grouped_by_the_reference_they_name() -> None:
+    unknown = replace(R3, payment_ref=GARBLED_REF)
+    unpaid = replace(C1, event_id="c2", payment_ref=make_ref(2))
+
+    assert by_payment(iter([C1, unpaid]), iter([R1, unknown, R2])) == {
+        REF: PaymentFacts([C1], [R1, R2]),
+        make_ref(2): PaymentFacts([unpaid], []),
+        GARBLED_REF: PaymentFacts([], [unknown]),
+    }
 
 
 def test_exception_id_is_stable_and_evidence_is_sorted() -> None:
@@ -172,13 +280,14 @@ def test_exception_ids_tell_windows_and_line_breaks_apart() -> None:
 
 
 def test_outputs_are_sorted() -> None:
-    captures = [replace(C1, event_id=f"c{n}", payment_ref=make_ref(n)) for n in (3, 1, 2)]
+    captures = [replace(C1, event_id=f"c{n}", payment_ref=make_ref(n)) for n in (5, 3, 1, 4, 2)]
     rows = [replace(R1, event_id=f"r{n}", payment_ref=make_ref(n)) for n in (2, 3, 1, 9, 8, 7)]
 
     result = match(captures, rows)
 
-    assert [c.event_id for c in result.postable_captures] == ["c1", "c2", "c3"]
+    assert [c.event_id for c in result.postable_captures] == ["c1", "c2", "c3", "c4", "c5"]
     assert [m.capture.event_id for m in result.matches] == ["c1", "c2", "c3"]
+    assert [c.event_id for c in result.waiting] == ["c4", "c5"]
     ids = [e.exception_id for e in result.exceptions]
     assert len(ids) == 3
     assert ids == sorted(ids)
@@ -278,3 +387,29 @@ def test_every_row_is_accounted_for_and_no_payment_matches_twice(
     refs = [m.capture.payment_ref for m in result.matches]
     assert len(refs) == len(set(refs))
     assert all(m.capture in result.postable_captures for m in result.matches)
+
+
+@given(windows())
+def test_each_payment_is_matched_without_regard_to_the_others(
+    window: tuple[list[PaymentCaptured], list[SettlementRow]],
+) -> None:
+    captures, rows = window
+    alone = [
+        match(
+            [capture for capture in captures if capture.payment_ref == ref],
+            [row for row in rows if row.payment_ref == ref],
+        )
+        for ref in {c.payment_ref for c in captures} | {r.payment_ref for r in rows}
+    ]
+
+    # Sorted lists and not sets, so that an item reported for two references is noticed.
+    postable = [capture for result in alone for capture in result.postable_captures]
+    matches = [match for result in alone for match in result.matches]
+    exceptions = [exception for result in alone for exception in result.exceptions]
+    waiting = [capture for result in alone for capture in result.waiting]
+    assert match(captures, rows) == MatchResult(
+        postable_captures=tuple(sorted(postable, key=lambda c: c.event_id)),
+        matches=tuple(sorted(matches, key=lambda m: m.capture.event_id)),
+        exceptions=tuple(sorted(exceptions, key=lambda e: e.exception_id)),
+        waiting=tuple(sorted(waiting, key=lambda c: c.event_id)),
+    )

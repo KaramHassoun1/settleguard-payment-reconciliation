@@ -45,15 +45,31 @@ def test_matcher_agrees_with_answer_key(seed: int) -> None:
     result = match(data.captures, data.rows)
 
     assert frozenset(result.exceptions) == data.answer_key
-    assert {e.reason for e in data.answer_key} == set(ReasonCode) - {ReasonCode.DUPLICATE_CAPTURE}
+    assert frozenset(result.waiting) == data.waiting
+    # A payment without a row is an exception only days later, never within its window.
+    assert {e.reason for e in data.answer_key} == set(ReasonCode) - {
+        ReasonCode.DUPLICATE_CAPTURE,
+        ReasonCode.MISSING_IN_SETTLEMENT,
+    }
+
+
+def test_the_payments_behind_garbled_rows_wait_like_those_without_a_row() -> None:
+    data = generate(1, 500)
+    garbled = [e for e in data.answer_key if e.reason is ReasonCode.GARBLED_REFERENCE]
+
+    assert 0 < len(garbled) < len(data.waiting)
+    assert data.waiting <= set(data.captures)
+    assert not {c.payment_ref for c in data.waiting} & {row.payment_ref for row in data.rows}
 
 
 @pytest.mark.parametrize("seed", range(200))
 def test_smallest_window_has_exactly_the_rows_asked_for(seed: int) -> None:
     data = generate(seed, 20)
 
+    result = match(data.captures, data.rows)
     assert len(data.rows) == 20
-    assert frozenset(match(data.captures, data.rows).exceptions) == data.answer_key
+    assert frozenset(result.exceptions) == data.answer_key
+    assert frozenset(result.waiting) == data.waiting
 
 
 def test_fewer_than_20_rows_is_rejected() -> None:
@@ -104,9 +120,10 @@ def test_references_stay_within_twice_the_row_count(seed: int) -> None:
     assert {ref for ref in refs(data) if is_valid_ref(ref)} <= allowed
 
 
-def test_exceptions_are_not_clustered_at_the_start_of_the_reference_range() -> None:
+def test_problems_are_not_clustered_at_the_start_of_the_reference_range() -> None:
     data = generate(1, 500)
     flagged = {x.event_id for e in data.answer_key for x in e.evidence}
+    flagged |= {capture.event_id for capture in data.waiting}
     first_refs = {make_ref(number) for number in range(1, 8)}
     flagged_refs = {f.payment_ref for f in facts(data) if f.event_id in flagged}
 

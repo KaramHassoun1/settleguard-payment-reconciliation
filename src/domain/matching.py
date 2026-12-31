@@ -3,9 +3,11 @@
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from itertools import chain
+from typing import NamedTuple
 
 from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.refs import is_valid_ref
@@ -46,80 +48,134 @@ class Match:
     row: SettlementRow
 
 
+class PaymentFacts(NamedTuple):
+    """What one window holds about one payment reference."""
+
+    captures: list[PaymentCaptured]
+    rows: list[SettlementRow]
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """What the rows of one window mean for one payment."""
+
+    match: Match | None  # None if no row of the window settles the payment
+    exceptions: tuple[ReconException, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class MatchResult:
     postable_captures: tuple[PaymentCaptured, ...]
     matches: tuple[Match, ...]
     exceptions: tuple[ReconException, ...]
+    # The postable captures without a row. A later window may still bring one.
+    waiting: tuple[PaymentCaptured, ...]
 
 
 def match(captures: Iterable[PaymentCaptured], rows: Iterable[SettlementRow]) -> MatchResult:
-    """Match one window. The result depends on the set of inputs, never on their order."""
+    """Match one window by itself. The result depends on the set of inputs, never on their order."""
     captures, rows = list(captures), list(rows)
-    window_id = _single_window(captures, rows)
-    captures_by_ref = _by_ref(captures)
-    rows_by_ref = _by_ref(rows)
+    _require_one_window(chain(captures, rows))
 
     postable: list[PaymentCaptured] = []
+    waiting: list[PaymentCaptured] = []
     matches: list[Match] = []
     exceptions: list[ReconException] = []
 
-    def report(reason: ReasonCode, *events: PaymentCaptured | SettlementRow) -> None:
-        exceptions.append(ReconException(window_id, reason, tuple(e.evidence for e in events)))
-
-    for ref, ref_rows in rows_by_ref.items():
-        if not is_valid_ref(ref):
-            for row in ref_rows:
-                report(ReasonCode.GARBLED_REFERENCE, row)
-        elif ref not in captures_by_ref:
-            for row in ref_rows:
-                report(ReasonCode.MISSING_IN_LEDGER, row)
-
-    for ref, ref_captures in captures_by_ref.items():
-        ref_rows = rows_by_ref.get(ref, [])
-        if len(ref_captures) > 1:
-            report(ReasonCode.DUPLICATE_CAPTURE, *ref_captures, *ref_rows)
+    for ref, (ref_captures, ref_rows) in by_payment(captures, rows).items():
+        if not ref_captures:
+            report = missing_in_ledger if is_valid_ref(ref) else garbled_reference
+            exceptions.extend(map(report, ref_rows))
             continue
 
-        capture = ref_captures[0]
+        capture, *others = ref_captures
+        if others:
+            evidence = [c.evidence for c in ref_captures] + [r.evidence for r in ref_rows]
+            exceptions.append(duplicate_capture(capture.window_id, evidence))
+            continue
+
         postable.append(capture)
         if not ref_rows:
-            report(ReasonCode.MISSING_IN_SETTLEMENT, capture)
+            waiting.append(capture)
             continue
 
-        kept, *extras = sorted(ref_rows, key=lambda row: row.event_id)
-        if any(replace(extra, event_id=kept.event_id) != kept for extra in extras):
-            report(ReasonCode.DUPLICATE_ROW, capture, kept, *extras)
-            continue
-
-        for extra in extras:
-            report(ReasonCode.DUPLICATE_ROW, kept, extra)
-        mismatch = _mismatch(capture, kept)
-        if mismatch is None:
-            matches.append(Match(capture, kept))
-        else:
-            report(mismatch, capture, kept)
+        decision = decide(capture, ref_rows)
+        exceptions.extend(decision.exceptions)
+        if decision.match is not None:
+            matches.append(decision.match)
 
     return MatchResult(
         postable_captures=tuple(sorted(postable, key=lambda c: c.event_id)),
         matches=tuple(sorted(matches, key=lambda m: m.capture.event_id)),
         exceptions=tuple(sorted(exceptions, key=lambda e: e.exception_id)),
+        waiting=tuple(sorted(waiting, key=lambda c: c.event_id)),
     )
 
 
-def _single_window(captures: list[PaymentCaptured], rows: list[SettlementRow]) -> str:
-    window_ids = {c.window_id for c in captures} | {r.window_id for r in rows}
+def by_payment(
+    captures: Iterable[PaymentCaptured], rows: Iterable[SettlementRow]
+) -> dict[str, PaymentFacts]:
+    """Group the facts by the reference they name, garbled ones included."""
+    payments: defaultdict[str, PaymentFacts] = defaultdict(lambda: PaymentFacts([], []))
+    for capture in captures:
+        payments[capture.payment_ref].captures.append(capture)
+    for row in rows:
+        payments[row.payment_ref].rows.append(row)
+    return dict(payments)
+
+
+def decide(capture: PaymentCaptured, rows: Sequence[SettlementRow]) -> Decision:
+    """Judge the rows that one window holds for the payment, whatever their order.
+
+    The capture may come from another window. The exceptions belong to the window of the rows.
+    """
+    if not rows:
+        raise ValueError(f"there are no rows to decide {capture.payment_ref} with")
+    _require_one_window(rows)
+    if other_refs := {row.payment_ref for row in rows} - {capture.payment_ref}:
+        raise ValueError(f"rows for {sorted(other_refs)} cannot decide {capture.payment_ref}")
+
+    kept, *extras = sorted(rows, key=lambda row: row.event_id)
+
+    def report(reason: ReasonCode, *events: PaymentCaptured | SettlementRow) -> ReconException:
+        return ReconException(kept.window_id, reason, tuple(e.evidence for e in events))
+
+    if any(replace(extra, event_id=kept.event_id) != kept for extra in extras):
+        return Decision(None, (report(ReasonCode.DUPLICATE_ROW, capture, kept, *extras),))
+
+    repeats = tuple(duplicate_row(kept.evidence, extra) for extra in extras)
+    mismatch = _mismatch(capture, kept)
+    if mismatch is None:
+        return Decision(Match(capture, kept), repeats)
+    return Decision(None, (*repeats, report(mismatch, capture, kept)))
+
+
+def garbled_reference(row: SettlementRow) -> ReconException:
+    return ReconException(row.window_id, ReasonCode.GARBLED_REFERENCE, (row.evidence,))
+
+
+def missing_in_ledger(row: SettlementRow) -> ReconException:
+    return ReconException(row.window_id, ReasonCode.MISSING_IN_LEDGER, (row.evidence,))
+
+
+def missing_in_settlement(capture: PaymentCaptured) -> ReconException:
+    return ReconException(capture.window_id, ReasonCode.MISSING_IN_SETTLEMENT, (capture.evidence,))
+
+
+def duplicate_row(settled_by: Evidence, row: SettlementRow) -> ReconException:
+    """For a row that repeats the one in `settled_by`, which may come from another window."""
+    return ReconException(row.window_id, ReasonCode.DUPLICATE_ROW, (settled_by, row.evidence))
+
+
+def duplicate_capture(window_id: str, evidence: Iterable[Evidence]) -> ReconException:
+    """For the window whose capture is not posted. The evidence may name a capture of another."""
+    return ReconException(window_id, ReasonCode.DUPLICATE_CAPTURE, tuple(evidence))
+
+
+def _require_one_window(events: Iterable[PaymentCaptured | SettlementRow]) -> None:
+    window_ids = {event.window_id for event in events}
     if len(window_ids) > 1:
         raise ValueError(f"inputs must come from one window, got: {sorted(window_ids)}")
-    # With no inputs there is nothing to report, so the ID is never used.
-    return next(iter(window_ids), "")
-
-
-def _by_ref[T: (PaymentCaptured, SettlementRow)](events: list[T]) -> dict[str, list[T]]:
-    groups: defaultdict[str, list[T]] = defaultdict(list)
-    for event in events:
-        groups[event.payment_ref].append(event)
-    return groups
 
 
 def _mismatch(capture: PaymentCaptured, row: SettlementRow) -> ReasonCode | None:

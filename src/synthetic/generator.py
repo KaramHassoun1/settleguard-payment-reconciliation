@@ -1,7 +1,7 @@
 """Seeded windows of payments and settlement rows, with an answer key for their problems.
 
-The answer key comes from the problem chosen for each payment, never from the matcher, so the
-two can be checked against each other.
+The answer key and the payments that wait come from the problem chosen for each payment, never from
+the matcher, so the two can be checked against each other.
 """
 
 import random
@@ -37,6 +37,9 @@ _PROBLEMS = (
 )
 _CLEAN_PERCENT = 100 - len(_PROBLEMS)  # each problem takes 1 percent of the rest
 
+# These leave a capture without a row that names it, so it waits for one from a later window.
+_WAITING = (ReasonCode.GARBLED_REFERENCE, ReasonCode.MISSING_IN_SETTLEMENT)
+
 
 @dataclass(frozen=True, slots=True)
 class Dataset:
@@ -44,6 +47,8 @@ class Dataset:
     rows: tuple[SettlementRow, ...]
     close: WindowClosed
     answer_key: frozenset[ReconException]
+    # Captured without a row, which is not an exception. The answer key leaves them out.
+    waiting: frozenset[PaymentCaptured]
 
     def events(self) -> list[Event]:
         return [*self.captures, *self.rows, self.close]
@@ -66,6 +71,7 @@ def generate(
     captures: list[PaymentCaptured] = []
     settlement: list[SettlementRow] = []
     answer_key: list[ReconException] = []
+    waiting: list[PaymentCaptured] = []
 
     for number, scenario in enumerate(_plan(rng, rows), start=first_ref):
         capture = _capture(rng, window_id, make_ref(number))
@@ -75,13 +81,17 @@ def generate(
             captures.append(capture)
         settlement.extend(claimed)
         answer_key.extend(_exceptions(scenario, capture, claimed))
+        if scenario in _WAITING:
+            waiting.append(capture)
 
     rng.shuffle(captures)
     rng.shuffle(settlement)
     close = WindowClosed(
         f"{window_id}-close", window_id, len(captures), len(settlement), window_date
     )
-    return Dataset(tuple(captures), tuple(settlement), close, frozenset(answer_key))
+    return Dataset(
+        tuple(captures), tuple(settlement), close, frozenset(answer_key), frozenset(waiting)
+    )
 
 
 def _plan(rng: random.Random, rows: int) -> list[_Scenario]:
@@ -166,20 +176,14 @@ def _exceptions(
     scenario: _Scenario, capture: PaymentCaptured, rows: list[SettlementRow]
 ) -> list[ReconException]:
     """What a correct matcher must report for a payment in the given scenario."""
-    if scenario is None:
+    if scenario is None or scenario is ReasonCode.MISSING_IN_SETTLEMENT:
         return []
 
     def exception(reason: ReasonCode, *events: PaymentCaptured | SettlementRow) -> ReconException:
         return ReconException(capture.window_id, reason, tuple(e.evidence for e in events))
 
     match scenario:
-        case ReasonCode.GARBLED_REFERENCE:
-            # The capture is left without a row, so it is reported too.
-            return [
-                exception(scenario, *rows),
-                exception(ReasonCode.MISSING_IN_SETTLEMENT, capture),
-            ]
-        case ReasonCode.MISSING_IN_LEDGER | ReasonCode.DUPLICATE_ROW:
+        case ReasonCode.GARBLED_REFERENCE | ReasonCode.MISSING_IN_LEDGER | ReasonCode.DUPLICATE_ROW:
             return [exception(scenario, *rows)]
         case _:
             return [exception(scenario, capture, *rows)]
