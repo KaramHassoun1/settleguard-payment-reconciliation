@@ -14,7 +14,6 @@ from application.ports import (
     Fact,
     FactReader,
     FactRecorder,
-    JournalWriter,
     LedgerReader,
     Message,
     MessageQueue,
@@ -22,7 +21,6 @@ from application.ports import (
     OutgoingMessage,
     PartProgress,
     PaymentCards,
-    PostResult,
     RowKeeper,
     WaitingList,
     WindowState,
@@ -30,9 +28,9 @@ from application.ports import (
 from application.use_cases.record_fact import RecordFact
 from application.waiting import section_of
 from domain.digest import ledger_digest
-from domain.errors import FactConflict, PostingConflict
+from domain.errors import FactConflict
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from domain.journal import STATUS_CHANGES, Entry
+from domain.journal import Entry
 from domain.matching import ReconException
 from domain.payments import Card, Change, Closing
 from synthetic.generator import Dataset
@@ -41,33 +39,15 @@ from synthetic.generator import Dataset
 WINDOW_DATE = date(2027, 1, 1)
 
 
-class InMemoryLedger(
-    JournalWriter, PaymentCards, RowKeeper, WaitingList, ExceptionWriter, LedgerReader
-):
+class InMemoryLedger(PaymentCards, RowKeeper, WaitingList, ExceptionWriter, LedgerReader):
     def __init__(self) -> None:
         self._lock = Lock()
         self._entries: dict[str, Entry] = {}
-        # Of the payments that `post` moved. A payment that a change moved has its status on a card.
-        self._statuses: dict[str, str] = {}
         self._cards: dict[str, Card] = {}
         self._waiting: set[tuple[date, str]] = set()
         self._rows: defaultdict[tuple[str, str], dict[str, SettlementRow]] = defaultdict(dict)
         self._exceptions: dict[str, ReconException] = {}  # the open ones
         self._closed: dict[str, Closing] = {}
-
-    def post(self, entry: Entry) -> PostResult:
-        before, after = STATUS_CHANGES[entry.kind]
-        with self._lock:
-            posted = self._entries.get(entry.entry_id)
-            if posted == entry:
-                return PostResult.ALREADY_POSTED
-            if posted is not None:
-                raise PostingConflict(f"{entry.entry_id} is already posted with other content")
-            if self._statuses.get(entry.payment_ref) != before:
-                raise PostingConflict(f"{entry.entry_id} needs the payment to be {before}")
-            self._entries[entry.entry_id] = entry
-            self._statuses[entry.payment_ref] = after
-            return PostResult.POSTED
 
     def card(self, payment_ref: str) -> Card:
         with self._lock:
@@ -115,10 +95,6 @@ class InMemoryLedger(
             lines = sorted(self._waiting)
         return (ref for day, ref in lines if day <= until and section_of(ref) == section)
 
-    def put_exception(self, e: ReconException) -> None:
-        with self._lock:
-            self._exceptions[e.exception_id] = e
-
     def open(self, e: ReconException) -> None:
         with self._lock:
             self._open(e)
@@ -144,12 +120,15 @@ class InMemoryLedger(
 
     def payment_statuses(self) -> dict[str, str]:
         with self._lock:
-            on_cards = {ref: card.status for ref, card in self._cards.items() if card.status}
-            return self._statuses | on_cards
+            return {ref: card.status for ref, card in self._cards.items() if card.status}
 
     def cards(self) -> list[Card]:
         with self._lock:
             return list(self._cards.values())
+
+    def keeps_rows(self) -> bool:
+        with self._lock:
+            return any(self._rows.values())
 
     def waiting(self) -> set[tuple[date, str]]:
         with self._lock:
@@ -279,7 +258,7 @@ class Interrupted(Exception):
 
 
 class InterruptedLedger(InMemoryLedger):
-    """Stops at the given write, counting entries and exceptions."""
+    """Stops just before the given write, counting changes of a card and exceptions."""
 
     def __init__(self, stop_at: int) -> None:
         super().__init__()
@@ -291,13 +270,34 @@ class InterruptedLedger(InMemoryLedger):
         if self.writes == self.stop_at:
             raise Interrupted
 
-    def post(self, entry: Entry) -> PostResult:
+    def apply(self, change: Change) -> bool:
         self._count()
-        return super().post(entry)
+        return super().apply(change)
 
-    def put_exception(self, e: ReconException) -> None:
+    def open(self, e: ReconException) -> None:
         self._count()
-        super().put_exception(e)
+        super().open(e)
+
+    def close(self, closing: Closing) -> None:
+        self._count()
+        super().close(closing)
+
+
+class RefusingLedger(InMemoryLedger):
+    """Refuses every change of one payment, although its card is as it was read.
+
+    A table does so if it holds an entry of a payment without its card.
+    """
+
+    def __init__(self, payment_ref: str) -> None:
+        super().__init__()
+        self._payment_ref = payment_ref
+        self.refuses = True
+
+    def apply(self, change: Change) -> bool:
+        if self.refuses and change.before.payment_ref == self._payment_ref:
+            return False
+        return super().apply(change)
 
 
 class AddsBeforeClosing(InMemoryFactStore):
@@ -327,8 +327,22 @@ def stored(facts: Iterable[Fact]) -> InMemoryFactStore:
     return store
 
 
-def is_empty(ledger: LedgerReader) -> bool:
-    return not (ledger.entries() or ledger.payment_statuses() or ledger.exceptions())
+def contents(ledger: LedgerReader) -> tuple[object, ...]:
+    """Everything that can be read back. Kept rows are not in it, because a ledger has no way to
+    list them.
+    """
+    return (
+        sorted(ledger.entries(), key=lambda e: e.entry_id),
+        ledger.payment_statuses(),
+        sorted(ledger.cards(), key=lambda c: c.payment_ref),
+        ledger.waiting(),
+        sorted(ledger.exceptions(), key=lambda e: e.exception_id),
+        sorted(ledger.closed_exceptions(), key=lambda c: c.exception.exception_id),
+    )
+
+
+def is_empty(ledger: InMemoryLedger) -> bool:
+    return not (any(contents(ledger)) or ledger.keeps_rows())
 
 
 def facts_of(data: Dataset) -> list[Fact]:

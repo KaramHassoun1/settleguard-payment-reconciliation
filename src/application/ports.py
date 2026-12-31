@@ -15,11 +15,6 @@ from domain.payments import Card, Change, Closing
 Fact = PaymentCaptured | SettlementRow
 
 
-class PostResult(StrEnum):
-    POSTED = auto()
-    ALREADY_POSTED = auto()
-
-
 class AddResult(StrEnum):
     ADDED = auto()
     EXISTS = auto()
@@ -85,16 +80,6 @@ class PartProgress(Protocol):
         ...
 
 
-class JournalWriter(Protocol):
-    def post(self, entry: Entry) -> PostResult:
-        """Write the entry and move its payment to the next status, both or neither.
-
-        An identical entry that is already there is left alone. Raises PostingConflict if the
-        entry ID holds other content, or if the payment is not in the status the entry requires.
-        """
-        ...
-
-
 class PaymentCards(Protocol):
     def card(self, payment_ref: str) -> Card:
         """The latest card, or one with revision 0 if none is stored."""
@@ -136,10 +121,6 @@ class WaitingList(Protocol):
 
 
 class ExceptionWriter(Protocol):
-    def put_exception(self, e: ReconException) -> None:
-        """Store an exception. Storing it again changes nothing."""
-        ...
-
     def open(self, e: ReconException) -> None:
         """Store the exception, unless it is already there, open or closed."""
         ...

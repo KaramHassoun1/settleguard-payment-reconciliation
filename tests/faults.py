@@ -15,13 +15,8 @@ def client_error(code: str, reasons: Iterable[str] = ()) -> ClientError:
     return ClientError(response, "TransactWriteItems")
 
 
-def cancelled(first_reason: str, second_reason: str, stored: Any = None) -> ClientError:
-    """`stored` is the item that failed the first condition."""
-    error = client_error("TransactionCanceledException", (first_reason, second_reason))
-    if stored is not None:
-        reasons: Any = error.response["CancellationReasons"]
-        reasons[0]["Item"] = stored
-    return error
+def cancelled(first_reason: str, second_reason: str) -> ClientError:
+    return client_error("TransactionCanceledException", (first_reason, second_reason))
 
 
 class FaultyClient:

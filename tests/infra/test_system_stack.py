@@ -549,12 +549,7 @@ def test_each_role_allows_what_its_function_needs_and_nothing_else(
         "post_parts": [
             (
                 arn(table),
-                {
-                    "dynamodb:GetItem",
-                    "dynamodb:Query",
-                    "dynamodb:PutItem",
-                    "dynamodb:UpdateItem",
-                },
+                {"dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"},
             ),
             (arn(parts), RECEIVE),
             (arn(parts_dead_letters), SEND),

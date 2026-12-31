@@ -10,7 +10,9 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqs.sender import SqsSender
 from application.use_cases.deliver_part import DeliverPart
+from application.use_cases.post_facts import PostFacts
 from application.use_cases.post_part import PostPart
+from application.use_cases.reconcile_payment import ReconcilePayment
 from entrypoints.lambdas import settings
 
 
@@ -20,7 +22,8 @@ def deliver_part() -> DeliverPart:
     facts = DynamoFactStore(dynamodb, table)
     ledger = DynamoLedger(dynamodb, table)
     dead_letters = SqsSender(aws.sqs_client(), settings.read(settings.PARTS_DEAD_LETTERS_URL))
+    reconcile = ReconcilePayment(cards=ledger, rows=ledger, exceptions=ledger)
     post_part = PostPart(
-        windows=facts, facts=facts, progress=facts, journal=ledger, exceptions=ledger
+        windows=facts, facts=facts, progress=facts, post_facts=PostFacts(reconcile)
     )
     return DeliverPart(post_part=post_part, dead_letters=dead_letters)

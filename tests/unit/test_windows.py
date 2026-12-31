@@ -1,18 +1,18 @@
 """The window rules, on in-memory ports."""
 
 import threading
-import time
 from dataclasses import replace
 from datetime import date
 
 import pytest
 
-from application.ports import Fact, PostResult
+from application.ports import Fact
 from application.use_cases.record_fact import RecordFact
-from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
+from domain.errors import FactConflict, LateFact, WindowOverflow
 from domain.events import PaymentCaptured, WindowClosed
-from domain.journal import Entry, trial_balance
-from domain.matching import match
+from domain.journal import capture_entry, trial_balance
+from domain.matching import ReasonCode, ReconException, match
+from domain.payments import Change
 from domain.refs import make_ref
 from synthetic.generator import generate
 from tests.assembly import close_window
@@ -83,6 +83,7 @@ def test_closing_reconciles_the_window(workers: int) -> None:
     assert close_window(facts, ledger, workers)(DATA.close) is True
 
     assert set(ledger.exceptions()) == DATA.answer_key
+    assert ledger.waiting() == {(DATA.close.window_date, c.payment_ref) for c in DATA.waiting}
     expected = match(DATA.captures, DATA.rows)
     settled = {e.payment_ref for e in ledger.entries() if e.kind == "settlement"}
     assert settled == {m.capture.payment_ref for m in expected.matches}
@@ -94,15 +95,22 @@ def test_closing_reconciles_the_window(workers: int) -> None:
     assert totals == {"USD": 0, "EUR": 0, "JPY": 0}
 
 
-def test_a_payment_captured_in_two_windows_stops_the_second() -> None:
+def test_a_payment_captured_in_two_windows_is_an_exception_in_the_second() -> None:
     first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
-    facts = stored([first, replace(first, event_id="c2", window_id="w2")])
-    ledger = InMemoryLedger()
+    second = replace(first, event_id="c2", window_id="w2")
+    facts, ledger = stored([first, second]), InMemoryLedger()
     assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0, WINDOW_DATE))
-    before = digest_of(ledger)
-    with pytest.raises(PostingConflict):
-        close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0, WINDOW_DATE))
-    assert digest_of(ledger) == before
+    assert close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0, WINDOW_DATE))
+    assert ledger.entries() == [capture_entry(first)]
+    evidence = (first.evidence, second.evidence)
+    assert ledger.exceptions() == [ReconException("w2", ReasonCode.DUPLICATE_CAPTURE, evidence)]
+
+
+def test_a_payment_waits_since_the_date_of_its_window() -> None:
+    ledger = InMemoryLedger()
+    close = WindowClosed("close", "w1", 1, 0, date(2027, 3, 9))
+    assert close_window(stored([LATE]), ledger)(close)
+    assert ledger.waiting() == {(date(2027, 3, 9), LATE.payment_ref)}
 
 
 @pytest.mark.parametrize("expected_captures", [0, 2])
@@ -237,37 +245,34 @@ def test_an_extra_fact_accepted_just_before_the_close_is_an_overflow() -> None:
 # Threads
 
 
-class SlowCaptures(InMemoryLedger):
-    """Records how many captures were still unposted when each settlement started."""
+class MeetingLedger(InMemoryLedger):
+    """Holds the first changes back until there are as many as `threads`, each on its own thread."""
 
-    def __init__(self, captures: int) -> None:
+    def __init__(self, threads: int) -> None:
         super().__init__()
-        self._captures = captures
-        self.missing_at_settlement: list[int] = []
+        self._met = threading.Barrier(threads)
+        self._first = threading.local()
 
-    def post(self, entry: Entry) -> PostResult:
-        if entry.kind == "capture":
-            time.sleep(0.002)
-        else:
-            posted = sum(e.kind == "capture" for e in self.entries())
-            self.missing_at_settlement.append(self._captures - posted)
-        return super().post(entry)
+    def apply(self, change: Change) -> bool:
+        if not hasattr(self._first, "met"):
+            self._first.met = True
+            self._met.wait(timeout=5)
+        return super().apply(change)
 
 
-def test_settlements_wait_for_every_capture() -> None:
-    ledger = SlowCaptures(len(DATA.captures))
+def test_as_many_payments_as_there_are_workers_are_posted_at_once() -> None:
+    ledger = MeetingLedger(threads=8)
     close_window(stored(facts_of(DATA)), ledger, workers=8)(DATA.close)
-    assert ledger.missing_at_settlement
-    assert set(ledger.missing_at_settlement) == {0}
+    in_turn = InMemoryLedger()
+    close_window(stored(facts_of(DATA)), in_turn, workers=1)(DATA.close)
+    assert digest_of(ledger) == digest_of(in_turn)
 
 
 @pytest.mark.parametrize("workers", [1, 8])
-def test_a_failed_capture_reaches_the_caller_before_any_settlement(workers: int) -> None:
+def test_a_failed_write_reaches_the_caller(workers: int) -> None:
     ledger = InterruptedLedger(stop_at=5)
     with pytest.raises(Interrupted):
         close_window(stored(facts_of(DATA)), ledger, workers)(DATA.close)
-    assert {e.kind for e in ledger.entries()} == {"capture"}
-    assert ledger.exceptions() == []
 
 
 class RecordsThreads(InMemoryLedger):
@@ -275,17 +280,21 @@ class RecordsThreads(InMemoryLedger):
         super().__init__()
         self.posts: list[tuple[str, threading.Thread]] = []
 
-    def post(self, entry: Entry) -> PostResult:
-        self.posts.append((entry.entry_id, threading.current_thread()))
-        return super().post(entry)
+    def apply(self, change: Change) -> bool:
+        if change.entry is not None:
+            self.posts.append((change.entry.entry_id, threading.current_thread()))
+        return super().apply(change)
 
 
 def test_one_worker_posts_in_order_on_the_calling_thread() -> None:
     ledger = RecordsThreads()
     close_window(stored(facts_of(DATA)), ledger, workers=1)(DATA.close)
-    expected = match(DATA.captures, DATA.rows)
+    settled = {m.capture for m in match(DATA.captures, DATA.rows).matches}
+    # One payment after the other, each of them to its end.
     assert [entry_id for entry_id, _ in ledger.posts] == [
-        *(f"capture:{c.payment_ref}" for c in expected.postable_captures),
-        *(f"settle:{m.capture.payment_ref}" for m in expected.matches),
+        f"{kind}:{capture.payment_ref}"
+        for capture in DATA.captures
+        for kind in ("capture", "settle")
+        if kind == "capture" or capture in settled
     ]
     assert {thread for _, thread in ledger.posts} == {threading.current_thread()}

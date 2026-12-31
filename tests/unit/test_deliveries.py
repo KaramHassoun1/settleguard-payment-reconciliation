@@ -9,13 +9,13 @@ from application.codec import part_to_json, to_json
 from application.deliveries import PERMANENT_ERRORS, Outcome
 from application.messages import MAX_ATTRIBUTE_CHARS, REASON, can_carry
 from application.parts import Part
-from application.ports import OutgoingMessage, PostResult
+from application.ports import OutgoingMessage
 from application.use_cases.deliver_event import MAX_WAITS, WAITS, DeliverEvent, wait_seconds
 from application.use_cases.deliver_part import DeliverPart
 from application.use_cases.handle_event import HandleEvent
 from application.use_cases.record_fact import RecordFact
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from domain.journal import Entry
+from domain.payments import Change
 from domain.refs import make_ref
 from tests.assembly import close_window, post_part
 from tests.fakes import (
@@ -23,6 +23,7 @@ from tests.fakes import (
     InMemoryFactStore,
     InMemoryLedger,
     RecordingSender,
+    RefusingLedger,
     is_empty,
     stored,
 )
@@ -62,7 +63,7 @@ class FailingLedger(InMemoryLedger):
         super().__init__()
         self._error = error
 
-    def post(self, entry: Entry) -> PostResult:
+    def apply(self, change: Change) -> bool:
         raise self._error
 
 
@@ -205,11 +206,7 @@ def test_an_unreadable_part_is_a_dead_letter(body: str, error: str) -> None:
 
 def test_a_part_that_contradicts_the_ledger_is_a_dead_letter() -> None:
     delivery = closed_delivery()
-    # The same payment, captured with another amount in an earlier window.
-    other = stored([PaymentCaptured("c0", "w0", make_ref(1), 500, "USD", 10)])
-    assert close_window(other, delivery.ledger, workers=1)(
-        WindowClosed("close0", "w0", 1, 0, WINDOW_DATE)
-    )
+    delivery.ledger = RefusingLedger(CAPTURE.payment_ref)
     body = part_to_json(Part("w1", 0, 1))
 
     assert delivery.part(body) is Outcome.DEAD_LETTERED

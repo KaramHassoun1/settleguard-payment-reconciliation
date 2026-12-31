@@ -12,7 +12,9 @@ from application.use_cases.deliver_event import DeliverEvent
 from application.use_cases.deliver_part import DeliverPart
 from application.use_cases.drain_queue import DrainQueue
 from application.use_cases.handle_event import HandleEvent
+from application.use_cases.post_facts import PostFacts
 from application.use_cases.post_part import PostPart
+from application.use_cases.reconcile_payment import ReconcilePayment
 from application.use_cases.record_fact import RecordFact
 from tests.fakes import InMemoryFactStore, InMemoryLedger
 
@@ -20,8 +22,12 @@ AnyFactStore = InMemoryFactStore | DynamoFactStore
 AnyLedger = InMemoryLedger | DynamoLedger
 
 
+def post_facts(ledger: AnyLedger, workers: int = 8) -> PostFacts:
+    return PostFacts(ReconcilePayment(ledger, ledger, ledger), workers)
+
+
 def close_window(facts: AnyFactStore, ledger: AnyLedger, workers: int = 8) -> CloseWindow:
-    return CloseWindow(facts, facts, ledger, ledger, workers)
+    return CloseWindow(facts, facts, post_facts(ledger, workers))
 
 
 def close_in_parts(
@@ -31,7 +37,7 @@ def close_in_parts(
 
 
 def post_part(facts: AnyFactStore, ledger: AnyLedger, workers: int = 8) -> PostPart:
-    return PostPart(facts, facts, facts, ledger, ledger, workers)
+    return PostPart(facts, facts, facts, post_facts(ledger, workers))
 
 
 def deliver_event(

@@ -6,7 +6,6 @@ DynamoDB Local never reports a conflict by itself, so the writers compete throug
 import random
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from dataclasses import replace
 from threading import Barrier, Event
 from typing import Any, cast
@@ -18,14 +17,22 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.parts import split
-from application.ports import PostResult
 from application.use_cases.record_fact import RecordFact
-from domain.errors import PostingConflict
-from domain.journal import Entry
+from domain.events import PaymentCaptured, SettlementRow
+from domain.matching import Match
+from domain.payments import Card, capture_payment, settle
+from domain.refs import make_ref
 from synthetic.generator import Dataset, generate
 from tests.assembly import close_in_parts, close_window, post_part
 from tests.contention import ContendedClient
-from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, digest_of, facts_of
+from tests.fakes import (
+    WINDOW_DATE,
+    InMemoryFactStore,
+    InMemoryLedger,
+    RecordingSender,
+    digest_of,
+    facts_of,
+)
 
 WRITERS = 20
 
@@ -123,28 +130,32 @@ def test_two_workers_that_post_the_same_part_at_once_give_the_ledger_of_a_quiet_
 
 @pytest.mark.db
 def test_racing_settlements_with_different_entry_ids_settle_once(
-    client: DynamoDBClient, table_name: str, cap: Entry, stl: Entry
+    client: DynamoDBClient, table_name: str
 ) -> None:
     contended = ContendedClient(client)
     _, ledger = stores_on(contended, table_name)
-    ledger.post(cap)
-    start = Barrier(8)
+    ref = make_ref(1)
+    sale = PaymentCaptured("c1", "w1", ref, 1000, "USD", 30)
+    row = SettlementRow("r1", "w1", ref, 1000, 30, 970, "USD")
+    capture = capture_payment(Card(ref), sale, WINDOW_DATE, has_rows=True)
+    assert ledger.apply(capture)
+    change = settle(capture.after, Match(sale, row))
+    assert change.entry is not None
+    entry, start = change.entry, Barrier(8)
 
-    def settle(number: int) -> PostResult | None:
-        entry = replace(stl, entry_id=f"settle:{number}")
+    def race(number: int) -> bool:
+        another = replace(change, entry=replace(entry, entry_id=f"settle:{number}"))
         start.wait()
-        with suppress(PostingConflict):
-            return ledger.post(entry)
-        return None
+        return ledger.apply(another)
 
     with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(settle, range(8)))
+        results = list(pool.map(race, range(8)))
 
-    assert results.count(PostResult.POSTED) == 1
-    assert results.count(None) == 7
+    assert results.count(True) == 1
+    assert results.count(False) == 7
     assert contended.conflicts > 0
     assert sorted(entry.kind for entry in ledger.entries()) == ["capture", "settlement"]
-    assert ledger.payment_statuses() == {cap.payment_ref: "SETTLED"}
+    assert ledger.payment_statuses() == {ref: "SETTLED"}
 
 
 class DuringEachTransaction:

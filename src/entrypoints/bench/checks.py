@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Set
+from collections.abc import Set
+from datetime import date
 from typing import NamedTuple
 
 from application.ports import LedgerReader
-from domain.matching import ReconException, match
+from domain.matching import MatchResult, ReconException, match
 from entrypoints.reports import balances_to_zero
 from synthetic.generator import Dataset
 
 
-def matches_answer_key(
-    exceptions: Iterable[ReconException], answer_key: Set[ReconException]
-) -> bool:
-    return set(exceptions) == answer_key
+def matches_answer_key(result: MatchResult, data: Dataset) -> bool:
+    """Compares the payments that wait as well, because they are in no exception."""
+    return set(result.exceptions) == data.answer_key and set(result.waiting) == data.waiting
+
+
+def waiting_lines(data: Dataset) -> frozenset[tuple[date, str]]:
+    """What the waiting list should hold once the window of the data is posted."""
+    return frozenset((data.close.window_date, capture.payment_ref) for capture in data.waiting)
 
 
 def count_expected_entries(data: Dataset) -> int:
@@ -32,6 +37,7 @@ def count_double_posts(written: int, before: int, after: int) -> int:
 
 
 class LedgerChecks(NamedTuple):
+    # The exceptions and the waiting list.
     answer_key_ok: bool
     trial_balance_ok: bool
     # The entries the ledger holds beyond the earlier ones.
@@ -42,11 +48,12 @@ class LedgerChecks(NamedTuple):
 def check_ledger(
     ledger: LedgerReader,
     answer_key: Set[ReconException],
+    waiting: Set[tuple[date, str]],
     earlier_entries: int,
     expected_entries: int,
 ) -> LedgerChecks:
     """Check the whole ledger, in which `earlier_entries` were there before the sample."""
-    answer_key_ok = matches_answer_key(ledger.exceptions(), answer_key)
+    answer_key_ok = set(ledger.exceptions()) == answer_key and ledger.waiting() == waiting
     entries = ledger.entries()
     posted = len(entries) - earlier_entries
     return LedgerChecks(

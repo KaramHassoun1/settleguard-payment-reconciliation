@@ -21,15 +21,15 @@ from application.messages import REASON
 from application.parts import split
 from application.ports import (
     ExceptionWriter,
-    JournalWriter,
     LedgerReader,
     OutgoingMessage,
-    PostResult,
+    PaymentCards,
+    RowKeeper,
 )
-from domain.events import Event, WindowClosed
+from domain.events import Event, SettlementRow, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
-from domain.payments import Card, Closing
+from domain.payments import Card, Change, Closing
 from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, AnyLedger, close_window
 from tests.fakes import (
@@ -169,25 +169,31 @@ def test_uploading_a_posted_window_again_changes_nothing(run: Run) -> None:
     check(run, pipeline, DATA)
 
 
-class FailsNowAndThen(JournalWriter, ExceptionWriter, LedgerReader):
-    """A ledger that raises on the given posts, counted over the whole run."""
+class FailsNowAndThen(PaymentCards, RowKeeper, ExceptionWriter, LedgerReader):
+    """A ledger that raises on the given changes of a card, counted over the whole run."""
 
     def __init__(self, ledger: AnyLedger, failing: Collection[int]) -> None:
         self._ledger = ledger
         self._failing = failing
         self._lock = Lock()
-        self.posts = 0
+        self.changes = 0
 
-    def post(self, entry: Entry) -> PostResult:
+    def card(self, payment_ref: str) -> Card:
+        return self._ledger.card(payment_ref)
+
+    def apply(self, change: Change) -> bool:
         with self._lock:
-            self.posts += 1
-            number = self.posts
+            self.changes += 1
+            number = self.changes
         if number in self._failing:
-            raise RuntimeError(f"post {number} fails")
-        return self._ledger.post(entry)
+            raise RuntimeError(f"change {number} fails")
+        return self._ledger.apply(change)
 
-    def put_exception(self, e: ReconException) -> None:
-        self._ledger.put_exception(e)
+    def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
+        self._ledger.keep_rows(rows)
+
+    def kept_rows(self, payment_ref: str, window_id: str) -> list[SettlementRow]:
+        return self._ledger.kept_rows(payment_ref, window_id)
 
     def open(self, e: ReconException) -> None:
         self._ledger.open(e)
@@ -224,7 +230,7 @@ def test_a_ledger_that_fails_now_and_then_gives_the_same_ledger(run: Run) -> Non
 
     pipeline.run()
 
-    assert ledger.posts > 90
+    assert ledger.changes > 90
     check(run, pipeline, DATA)
 
 
@@ -263,6 +269,7 @@ def test_a_window_that_misses_a_fact_ends_as_a_dead_letter_and_can_be_sent_back(
     assert letter.body == to_json(DATA.close)
     assert letter.attributes[REASON].startswith("still waiting for facts")
     assert 23.9 < pipeline.clock.now / 3600 < 24.1
+    assert isinstance(run.ledger, InMemoryLedger)
     assert is_empty(run.ledger)
 
     pipeline.upload("inbox/b.jsonl", jsonl([missing]))

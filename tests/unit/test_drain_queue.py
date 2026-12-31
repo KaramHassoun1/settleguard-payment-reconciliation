@@ -11,7 +11,6 @@ import pytest
 from adapters.sqlite.queue import SqliteQueue
 from application.codec import to_json
 from application.deliveries import PERMANENT_ERRORS, dead_letter_reason
-from application.ports import PostResult
 from application.use_cases.drain_queue import DrainReport
 from application.use_cases.handle_event import HandleEvent
 from application.use_cases.record_fact import RecordFact
@@ -19,15 +18,24 @@ from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     Event,
+    Evidence,
     PaymentCaptured,
     SettlementRow,
     WindowClosed,
 )
-from domain.journal import Entry
+from domain.matching import ReasonCode, ReconException
+from domain.payments import Change
 from domain.refs import make_ref
 from synthetic.generator import generate
 from tests.assembly import close_window, drain_queue
-from tests.fakes import WINDOW_DATE, InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of
+from tests.fakes import (
+    WINDOW_DATE,
+    InMemoryFactStore,
+    InMemoryLedger,
+    InMemoryQueue,
+    RefusingLedger,
+    digest_of,
+)
 
 FIRST = generate(1, 20, window_id="w1")
 SECOND = generate(2, 20, window_id="w2", first_ref=1000)
@@ -55,10 +63,10 @@ class BrokenLedger(InMemoryLedger):
         self.broken = True
         self._error = error or RuntimeError("ledger is down")
 
-    def post(self, entry: Entry) -> PostResult:
+    def apply(self, change: Change) -> bool:
         if self.broken:
             raise self._error
-        return super().post(entry)
+        return super().apply(change)
 
 
 def test_a_complete_window_is_processed() -> None:
@@ -152,7 +160,7 @@ def test_an_overflowing_window_is_dead_lettered() -> None:
     assert books.errors() == ["WindowOverflow"]
 
 
-def test_a_payment_already_settled_elsewhere_is_dead_lettered() -> None:
+def test_a_payment_already_settled_elsewhere_is_reported_and_not_dead_lettered() -> None:
     def window(window_id: str) -> list[Event]:
         ref = make_ref(1)
         return [
@@ -165,7 +173,21 @@ def test_a_payment_already_settled_elsewhere_is_dead_lettered() -> None:
 
     report = books.drain(window("w1") + window("w2"))
 
-    assert report == DrainReport(processed=5, dead_lettered=1, waiting=0)
+    assert report == DrainReport(processed=6, dead_lettered=0, waiting=0)
+    captures = (Evidence("w1", "w1-c"), Evidence("w2", "w2-c"))
+    rows = (Evidence("w1", "w1-r"), Evidence("w2", "w2-r"))
+    assert set(books.ledger.exceptions()) == {
+        ReconException("w2", ReasonCode.DUPLICATE_CAPTURE, captures),
+        ReconException("w2", ReasonCode.DUPLICATE_ROW, rows),
+    }
+
+
+def test_a_window_that_contradicts_the_ledger_is_dead_lettered() -> None:
+    books = Books(RefusingLedger(FIRST.captures[0].payment_ref))
+
+    report = books.drain(FIRST.events())
+
+    assert report == DrainReport(len(FIRST.events()) - 1, dead_lettered=1, waiting=0)
     assert books.errors() == ["PostingConflict"]
 
 

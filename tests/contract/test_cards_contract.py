@@ -24,6 +24,7 @@ from domain.payments import (
 )
 from domain.refs import make_ref
 from tests.assembly import AnyLedger
+from tests.fakes import contents
 
 REF = make_ref(1)
 DEC_31, JAN_1, JAN_2 = date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 2)
@@ -64,18 +65,6 @@ def apply(ledger: AnyLedger, *steps: Step) -> Card:
         assert ledger.apply(change) is True
         card = change.after
     return card
-
-
-def contents(ledger: AnyLedger) -> object:
-    """Everything that can be read back, apart from kept rows, which no change touches."""
-    return (
-        sorted(ledger.entries(), key=lambda e: e.entry_id),
-        ledger.payment_statuses(),
-        sorted(ledger.cards(), key=lambda c: c.payment_ref),
-        ledger.waiting(),
-        sorted(ledger.exceptions(), key=lambda e: e.exception_id),
-        sorted(ledger.closed_exceptions(), key=lambda c: c.exception.exception_id),
-    )
 
 
 def test_a_change_is_applied_once(ledger: AnyLedger) -> None:
@@ -297,7 +286,7 @@ def test_kept_rows_are_not_taken_for_anything_else(ledger: AnyLedger) -> None:
     names = ["ENTRY", "PAYMENT", "EXC", "EVIDENCE#00001", f"2027-01-01#{REF}"]
     rows = [replace(LATE, event_id=name) for name in names]
     ledger.keep_rows(rows)
-    assert contents(ledger) == ([], {}, [], set(), [], [])
+    assert not any(contents(ledger))
     assert by_id(ledger.kept_rows(REF, "w9")) == by_id(rows)
 
 

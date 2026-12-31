@@ -30,17 +30,14 @@ from adapters.dynamodb.items import (
 from adapters.dynamodb.transactions import Item, transact
 from application.ports import (
     ExceptionWriter,
-    JournalWriter,
     LedgerReader,
     PaymentCards,
-    PostResult,
     RowKeeper,
     WaitingList,
 )
 from application.waiting import SECTIONS
-from domain.errors import PostingConflict
 from domain.events import Evidence, SettlementRow
-from domain.journal import STATUS_CHANGES, Entry
+from domain.journal import Entry
 from domain.matching import ReconException
 from domain.payments import Card, Change, Closing
 
@@ -60,9 +57,7 @@ def _no_hook(point: str) -> None:
     pass
 
 
-class DynamoLedger(
-    JournalWriter, PaymentCards, RowKeeper, WaitingList, ExceptionWriter, LedgerReader
-):
+class DynamoLedger(PaymentCards, RowKeeper, WaitingList, ExceptionWriter, LedgerReader):
     """`hook` is called with the name of the point that a write has reached, so that tests can stop
     the process there: "before_post" and "after_post" for an entry, "before_change" and
     "after_change" for a change of a card without one, and "before_exception" before an exception
@@ -81,13 +76,6 @@ class DynamoLedger(
         self._table = table
         self._hook = hook
         self._sleep = sleep
-
-    def post(self, entry: Entry) -> PostResult:
-        self._hook("before_post")
-        result = self._write(entry)
-        if result is PostResult.POSTED:
-            self._hook("after_post")
-        return result
 
     def card(self, payment_ref: str) -> Card:
         response = self._client.get_item(
@@ -123,12 +111,6 @@ class DynamoLedger(
         for item in items:
             _, payment_ref = to_waiting(item)
             yield payment_ref
-
-    def put_exception(self, e: ReconException) -> None:
-        # The keys are derived from the content, so writing again replaces like with like.
-        # The main item comes last, so that an exception that can be read is complete.
-        for item in from_exception(e):
-            self._client.put_item(TableName=self._table, Item=item)
 
     def open(self, e: ReconException) -> None:
         self._store_exception(from_exception(e), _IS_NEW)
@@ -186,60 +168,23 @@ class DynamoLedger(
             )
         return first + tuple(e for item in extras for e in to_evidence_list(item["evidence"]))
 
-    def _write(self, entry: Entry) -> PostResult:
-        refusal = transact(self._client, self._actions(entry), self._sleep)
-        if refusal is None:
-            return PostResult.POSTED
-        if refusal.action == 0:
-            if to_entry(refusal.stored) != entry:
-                raise PostingConflict(f"{entry.entry_id} is already posted with other content")
-            return PostResult.ALREADY_POSTED
-        before, _ = STATUS_CHANGES[entry.kind]
-        raise PostingConflict(
-            f"{entry.entry_id} needs payment {entry.payment_ref} to be {before or 'new'}"
-        )
-
-    def _actions(self, entry: Entry) -> Sequence[TransactWriteItemTypeDef]:
-        """The entry first, as it is what tells a repeated post from a new one."""
-        before, after = STATUS_CHANGES[entry.kind]
-        values = {":after": {"S": after}, ":ref": {"S": entry.payment_ref}}
-        if before is None:
-            condition = "attribute_not_exists(pk)"
-        else:
-            condition = "#status = :before"
-            values[":before"] = {"S": before}
-        return [
-            {
-                "Put": {
-                    "TableName": self._table,
-                    "Item": from_entry(entry),
-                    "ConditionExpression": "attribute_not_exists(pk)",
-                    "ReturnValuesOnConditionCheckFailure": "ALL_OLD",
-                }
-            },
-            {
-                "Update": {
-                    "TableName": self._table,
-                    "Key": card_key(entry.payment_ref),
-                    "ConditionExpression": condition,
-                    "UpdateExpression": "SET #status = :after, payment_ref = :ref",
-                    "ExpressionAttributeNames": {"#status": "status"},
-                    "ExpressionAttributeValues": values,
-                }
-            },
-        ]
-
     def _actions_of(self, change: Change) -> Sequence[TransactWriteItemTypeDef]:
-        """The entry and the card first, as they are what tells an old change from a new one."""
+        """The card first, because after a refusal the caller reads it again.
+
+        AWS documents that while a transaction finishes, some of its items can be read as new and
+        others as old. If the entry of another writer refused this change, the card could still be
+        the old one, as if the two contradicted each other. With the card first, `transact` waits
+        until the card itself is no longer held.
+        """
         before, after = change.before, change.after
         actions = []
-        if change.entry is not None:
-            actions.append(self._put(from_entry(change.entry), _IS_NEW))
         if before.revision == 0:
             actions.append(self._put(from_card(after), _IS_NEW))
         else:
             revision = {":before": {"N": str(before.revision)}}
             actions.append(self._put(from_card(after), "revision = :before", revision))
+        if change.entry is not None:
+            actions.append(self._put(from_entry(change.entry), _IS_NEW))
         actions += self._waiting_actions(before, after)
         # A change names a single capture in its exception, so there are no extra items to write.
         if change.opens is not None:

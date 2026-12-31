@@ -18,6 +18,8 @@ from adapters.sqlite.queue import SqliteQueue
 from application.use_cases.close_window import CloseWindow
 from application.use_cases.drain_queue import DrainQueue
 from application.use_cases.handle_event import HandleEvent
+from application.use_cases.post_facts import PostFacts
+from application.use_cases.reconcile_payment import ReconcilePayment
 from application.use_cases.record_fact import RecordFact
 
 
@@ -36,7 +38,8 @@ def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:
     client = make_client()
     facts, ledger = DynamoFactStore(client, table), DynamoLedger(client, table, crash)
     # One thread, so that the nth call is the same write on every run.
-    close_window = CloseWindow(facts, facts, ledger, ledger, workers=1)
+    post_facts = PostFacts(ReconcilePayment(ledger, ledger, ledger), workers=1)
+    close_window = CloseWindow(facts, facts, post_facts)
     handle_event = HandleEvent(RecordFact(facts), close_window)
     with closing(SqliteQueue(queue_path)) as queue:
         DrainQueue(queue, handle_event, crash)()

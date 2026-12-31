@@ -10,11 +10,11 @@ import pytest
 from adapters.sqs.sender import SendFailed
 from application.codec import part_to_json, to_json
 from application.parts import Part
-from application.ports import AddResult, Fact, OutgoingMessage, PostResult
+from application.ports import AddResult, Fact, OutgoingMessage
 from application.use_cases.deliver_event import WAITS, wait_seconds
 from application.use_cases.split_file import SplitFile
 from domain.events import PaymentCaptured, WindowClosed
-from domain.journal import Entry
+from domain.payments import Change
 from domain.refs import make_ref
 from entrypoints.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
 from entrypoints.lambdas.post_parts.handler import handle_parts
@@ -241,7 +241,7 @@ def test_a_part_that_cannot_be_posted_yet_is_reported() -> None:
 
 def test_a_part_whose_ledger_fails_is_reported() -> None:
     class Failing(InMemoryLedger):
-        def post(self, entry: Entry) -> PostResult:
+        def apply(self, change: Change) -> bool:
             raise ConnectionError("no answer from the table")
 
     function = Function(stored(CAPTURES))

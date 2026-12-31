@@ -26,12 +26,7 @@ class PostPartsStack(PartStack):
             sends_to={settings.PARTS_DEAD_LETTERS_URL: self.queues.dead_letters},
             permissions=[
                 allow(
-                    [
-                        "dynamodb:GetItem",
-                        "dynamodb:Query",
-                        "dynamodb:PutItem",
-                        "dynamodb:UpdateItem",
-                    ],
+                    ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"],
                     table.table_arn,
                 )
             ],

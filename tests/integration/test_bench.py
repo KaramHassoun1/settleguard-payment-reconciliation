@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -12,18 +12,20 @@ import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from adapters.dynamodb.client import create_table
+from adapters.dynamodb.items import from_entry
 from adapters.dynamodb.ledger import DynamoLedger
 from application.parts import Part
-from application.ports import PostResult
 from application.use_cases.close_in_parts import CloseInParts
 from application.use_cases.close_window import CloseWindow
 from application.use_cases.post_part import PostPart
-from domain.events import WindowClosed
-from domain.journal import Entry
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.matching import MatchResult, match
+from domain.payments import Card, Change
 from entrypoints.bench import command as command_line
 from entrypoints.bench import measure, wiring
 from entrypoints.bench.environment import Environment
 from entrypoints.bench.report import BenchReport, StageResult
+from synthetic.generator import generate
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
@@ -170,39 +172,43 @@ class SkipsASettlement(DynamoLedger):
 
     skipped = False
 
-    def post(self, entry: Entry) -> PostResult:
-        sample = entry.evidence[0].event_id.startswith("sample-")
-        if sample and entry.kind == "settlement" and not self.skipped:
+    def apply(self, change: Change) -> bool:
+        settled_by = change.after.settled_by
+        if settled_by is not None and settled_by.window_id == "sample" and not self.skipped:
             self.skipped = True
-            return PostResult.POSTED
-        return super().post(entry)
+            return True
+        return super().apply(change)
 
 
 class PostsAgain(DynamoLedger):
     """Writes a second copy of an entry that it is asked to post again."""
 
-    def post(self, entry: Entry) -> PostResult:
-        result = super().post(entry)
-        if result is PostResult.ALREADY_POSTED:
-            key = {"pk": {"S": f"ENTRY#{entry.entry_id}"}, "sk": {"S": "ENTRY"}}
-            item = self._client.get_item(TableName=self._table, Key=key)["Item"]
-            copy = {**item, "pk": {"S": f"ENTRY#copy:{entry.entry_id}"}}
+    def apply(self, change: Change) -> bool:
+        written = super().apply(change)
+        if not written and change.entry is not None:
+            item = from_entry(change.entry)
+            copy = {**item, "pk": {"S": f"ENTRY#copy:{change.entry.entry_id}"}}
             self._client.put_item(TableName=self._table, Item=copy)
-        return result
+        return written
 
 
 class PostsWithoutConditions(DynamoLedger):
     """Overwrites whatever is there, so a repeated post is a write that adds no entry."""
 
-    def _actions(self, entry: Entry) -> "Sequence[TransactWriteItemTypeDef]":
-        put, update = deepcopy(super()._actions(entry))
-        del put["Put"]["ConditionExpression"]
-        del update["Update"]["ConditionExpression"]
-        update["Update"]["ExpressionAttributeValues"] = {
-            ":after": update["Update"]["ExpressionAttributeValues"][":after"],
-            ":ref": {"S": entry.payment_ref},
-        }
-        return [put, update]
+    def _actions_of(self, change: Change) -> "Sequence[TransactWriteItemTypeDef]":
+        actions = deepcopy(super()._actions_of(change))
+        for action in actions:
+            if "Put" in action:
+                action["Put"].pop("ConditionExpression", None)
+                action["Put"].pop("ExpressionAttributeValues", None)
+        return actions
+
+
+class ForgetsTheWaitingList(DynamoLedger):
+    """Posts a payment without its line on the waiting list."""
+
+    def _waiting_actions(self, before: Card, after: Card) -> "list[TransactWriteItemTypeDef]":
+        return []
 
 
 @pytest.mark.db
@@ -228,8 +234,10 @@ def test_an_entry_posted_twice_is_counted_and_fails_the_run(
 
     report = measure.run(rows=100, post_rows=40, seed=1)
 
-    # Every entry of the repeat window, which is as large as the sample here.
-    assert report.double_posts > 40
+    # Every capture of the repeat window. A payment that is settled is not settled again, as its
+    # card says so.
+    repeat = generate(1, 40, "repeat", first_ref=81)
+    assert report.double_posts == len(repeat.captures) > 30
     assert report.all_entries_posted is True
     assert report.passed is False
 
@@ -249,6 +257,42 @@ def test_posting_without_conditions_fails_the_run(
     # The ledger looks right afterwards, so no other check notices.
     assert (report.answer_key_ok, report.trial_balance_ok) == (True, True)
     assert report.all_entries_posted is True
+
+
+@pytest.mark.db
+def test_a_payment_that_is_missing_from_the_waiting_list_fails_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wiring, "DynamoLedger", ForgetsTheWaitingList)
+
+    report = measure.run(rows=100, post_rows=40, seed=1)
+
+    assert report.answer_key_ok is False
+    assert report.passed is False
+    # No other check notices, which is why this one is needed.
+    assert (report.trial_balance_ok, report.double_posts) == (True, 0)
+    assert report.all_entries_posted is True
+
+
+@pytest.mark.db
+def test_a_matcher_that_leaves_a_paid_payment_waiting_fails_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def leave_one_waiting(
+        captures: Iterable[PaymentCaptured], rows: Iterable[SettlementRow]
+    ) -> MatchResult:
+        result = match(captures, rows)
+        first, *matches = result.matches
+        return replace(result, matches=tuple(matches), waiting=(*result.waiting, first.capture))
+
+    # Only where matching is measured. What the ledger should hold is worked out in `checks`.
+    monkeypatch.setattr(measure, "match", leave_one_waiting)
+
+    report = measure.run(rows=100, post_rows=40, seed=1)
+
+    assert report.answer_key_ok is False
+    assert report.passed is False
+    assert (report.trial_balance_ok, report.all_entries_posted) == (True, True)
 
 
 PASSING = BenchReport(

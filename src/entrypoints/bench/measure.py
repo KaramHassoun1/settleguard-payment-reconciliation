@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from itertools import batched, chain
 from typing import NamedTuple
 
@@ -19,7 +19,9 @@ from application.parts import require_facts_per_part
 from application.ports import FactRecorder, MessageSender, OutgoingMessage
 from application.use_cases.close_in_parts import CloseInParts
 from application.use_cases.close_window import CloseWindow
+from application.use_cases.post_facts import PostFacts
 from application.use_cases.post_part import PostPart
+from application.use_cases.reconcile_payment import ReconcilePayment
 from application.use_cases.record_fact import RecordFact
 from domain.events import WindowClosed
 from domain.matching import ReconException, match
@@ -28,6 +30,7 @@ from entrypoints.bench.checks import (
     count_double_posts,
     count_expected_entries,
     matches_answer_key,
+    waiting_lines,
 )
 from entrypoints.bench.environment import environment
 from entrypoints.bench.report import BenchReport, StageResult
@@ -124,6 +127,7 @@ def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None = None)
             checked = check_ledger(
                 ledger,
                 answer_key=sample.answer_key | repeat.answer_key,
+                waiting=sample.waiting | repeat.waiting,
                 earlier_entries=repeat_entries,
                 expected_entries=sample.expected_entries,
             )
@@ -174,7 +178,7 @@ def _match_all(rows: int, seed: int) -> tuple[bool, dict[str, StageResult]]:
             start = time.perf_counter()
             result = match(data.captures, data.rows)
             seconds.append(time.perf_counter() - start)
-            agrees = agrees and matches_answer_key(result.exceptions, data.answer_key)
+            agrees = agrees and matches_answer_key(result, data)
 
     return agrees, {
         "generate": StageResult(rows, rows, "rows", generating.seconds),
@@ -188,6 +192,8 @@ class _Window:
 
     close: WindowClosed
     answer_key: frozenset[ReconException]
+    # The lines it should leave on the waiting list.
+    waiting: frozenset[tuple[date, str]]
     # Capture and settlement entries that closing it should post.
     expected_entries: int
     stage: StageResult
@@ -212,6 +218,7 @@ def _record_window(
     return _Window(
         close=data.close,
         answer_key=data.answer_key,
+        waiting=waiting_lines(data),
         expected_entries=count_expected_entries(data),
         stage=StageResult(rows, total, "facts", timer.seconds),
     )
@@ -241,12 +248,12 @@ def _close(stores: Stores, event: WindowClosed, facts_per_part: int | None) -> _
     A part that is already posted is not sent again, so a second close may post nothing.
     """
     facts, ledger = stores
+    reconcile = ReconcilePayment(cards=ledger, rows=ledger, exceptions=ledger)
+    post_facts = PostFacts(reconcile, workers=WORKERS)
     outbox = _Outbox()
     close_seconds = 0.0
     if facts_per_part is None:
-        closed = CloseWindow(
-            windows=facts, facts=facts, journal=ledger, exceptions=ledger, workers=WORKERS
-        )(event)
+        closed = CloseWindow(windows=facts, facts=facts, post_facts=post_facts)(event)
     else:
         close_in_parts = CloseInParts(
             windows=facts, progress=facts, parts=outbox, facts_per_part=facts_per_part
@@ -256,14 +263,7 @@ def _close(stores: Stores, event: WindowClosed, facts_per_part: int | None) -> _
         close_seconds = time.perf_counter() - start
     if not closed:
         raise RuntimeError(f"window {event.window_id} is missing facts that were recorded")
-    post_part = PostPart(
-        windows=facts,
-        facts=facts,
-        progress=facts,
-        journal=ledger,
-        exceptions=ledger,
-        workers=WORKERS,
-    )
+    post_part = PostPart(windows=facts, facts=facts, progress=facts, post_facts=post_facts)
     seconds = []
     for message in outbox.messages:
         # Decoded from the message, as the function that posts a part gets it.
