@@ -601,12 +601,14 @@ def test_functions_get_the_environment_the_handlers_read(
         settings.EVENTS_DEAD_LETTERS_URL: ref(system.dead_letters("record_events")),
         settings.PARTS_QUEUE_URL: ref(system.queue("post_parts")),
         settings.PARTS_DEAD_LETTERS_URL: ref(system.dead_letters("post_parts")),
+        settings.WAITING_DAYS: "7",
     }
     read = []
 
     def read_setting(name: str) -> str:
         read.append(name)
-        return "set"
+        # The one setting that is not a name, so the function has to be able to read it.
+        return str(resources[name]) if name == settings.WAITING_DAYS else "set"
 
     monkeypatch.setattr(settings, "read", read_setting)
     # Past the cache, which would keep this use case for the tests that follow.

@@ -90,7 +90,8 @@ def deliver_part(
     workers: int = 8,
     calendar: Calendar | None = None,
 ) -> DeliverPart:
-    return DeliverPart(post_part(facts, ledger, workers, calendar), dead_letters)
+    flag_section = FlagSection(ledger, FlagPayment(ledger), workers=workers)
+    return DeliverPart(post_part(facts, ledger, workers, calendar), flag_section, dead_letters)
 
 
 def drain_queue(

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 from application.parts import BUCKETS, bucket_of
+from domain.events import EARLIEST_DATE
 
 # Calendar days from the date of its window until a payment without a row is overdue.
 WAITING_DAYS = 7
@@ -23,6 +24,16 @@ class Section:
     index: int
 
     def __post_init__(self) -> None:
+        # A section comes from a queue, so the types are checked too, as those of a part are.
+        # datetime is a subclass of date, but has a time of day.
+        if type(self.day) is not date:
+            raise TypeError(f"day must be a date, not {type(self.day).__name__}")
+        # As in an event. It also leaves room to count the waiting days back.
+        if self.day < EARLIEST_DATE:
+            raise ValueError(f"day is before {EARLIEST_DATE}: {self.day}")
+        # bool is a subclass of int, but True is not the number of a section.
+        if not isinstance(self.index, int) or isinstance(self.index, bool):
+            raise TypeError(f"index must be an int, not {type(self.index).__name__}")
         if not 0 <= self.index < SECTIONS:
             raise ValueError(f"index must be between 0 and {SECTIONS - 1}: {self.index}")
 

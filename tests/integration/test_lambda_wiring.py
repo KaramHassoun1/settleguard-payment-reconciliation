@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import os
 import pkgutil
 import sys
 from collections import Counter
@@ -46,7 +47,7 @@ NEEDED = {
         "PARTS_QUEUE_URL",
         "EVENTS_DEAD_LETTERS_URL",
     ],
-    "post_parts": ["TABLE_NAME", "PARTS_DEAD_LETTERS_URL"],
+    "post_parts": ["TABLE_NAME", "PARTS_DEAD_LETTERS_URL", "WAITING_DAYS"],
 }
 
 
@@ -61,6 +62,7 @@ class Deployment:
             name: self.sqs.create_queue(QueueName=name)["QueueUrl"] for name in QUEUES.values()
         }
         monkeypatch.setenv("INBOX_BUCKET", BUCKET)
+        monkeypatch.setenv("WAITING_DAYS", "7")
         for variable, name in QUEUES.items():
             monkeypatch.setenv(variable, self.urls[name])
 
@@ -181,6 +183,47 @@ def test_a_day_goes_to_the_calendar_and_to_every_section(
     assert deployment.receive("parts-dead-letters") == []
 
 
+@pytest.mark.db
+def test_the_setting_of_the_waiting_days_reaches_late_windows_and_sections(
+    client: DynamoDBClient, table_name: str, aws: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TABLE_NAME", table_name)
+    monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
+    deployment = Deployment(monkeypatch)
+    monkeypatch.setenv("WAITING_DAYS", "3")
+    # Both windows are 3 days old on 8 January, which is not overdue with the usual 7.
+    first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    late = PaymentCaptured("c2", "w2", make_ref(2), 1000, "USD", 30)
+
+    def post_window(sale: PaymentCaptured) -> None:
+        close = WindowClosed("close", sale.window_id, 1, 0, date(2027, 1, 5))
+        for event in (sale, close):
+            deployment.call("record_events", sqs_record("m0", to_json(event)))
+        deployment.drain("parts", "post_parts")
+
+    post_window(first)
+    day = to_json(DayStarted(date(2027, 1, 8)))
+    deployment.call("record_events", sqs_record("m1", day))
+    deployment.drain("parts", "post_parts")
+    ledger = DynamoLedger(client, table_name)
+    assert ledger.exceptions() == [missing_in_settlement(first)]
+
+    post_window(late)
+
+    expected = [missing_in_settlement(first), missing_in_settlement(late)]
+    assert Counter(ledger.exceptions()) == Counter(expected)
+    assert deployment.receive("parts-dead-letters") == []
+
+
+@pytest.mark.parametrize("value", ["0", "366", "7.5", "seven"])
+def test_waiting_days_that_are_no_number_from_1_to_365_are_refused_by_name(
+    deployment: Deployment, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("WAITING_DAYS", value)
+    with pytest.raises(RuntimeError, match="WAITING_DAYS"):
+        deployment.call("post_parts")
+
+
 def test_what_can_never_work_goes_to_the_dead_letters_of_its_queue(deployment: Deployment) -> None:
     deployment.s3.put_object(Bucket=BUCKET, Key="inbox/a.jsonl", Body=b"{\x00}")
     deployment.call("split_files", sqs_record("m0", notification("inbox/a.jsonl")))
@@ -218,10 +261,11 @@ def test_a_second_call_builds_no_new_client(deployment: Deployment, function: st
 def test_a_missing_environment_variable_is_named(
     deployment: Deployment, monkeypatch: pytest.MonkeyPatch, function: str, variable: str
 ) -> None:
+    value = os.environ[variable]
     monkeypatch.delenv(variable)
     with pytest.raises(RuntimeError, match=variable):
         deployment.call(function)
 
     # The next call looks again.
-    monkeypatch.setenv(variable, "set")
+    monkeypatch.setenv(variable, value)
     deployment.call(function)

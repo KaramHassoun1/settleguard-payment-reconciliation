@@ -3,6 +3,8 @@
 import json
 import logging
 from collections.abc import Iterable
+from dataclasses import replace
+from datetime import date
 from threading import Barrier, Event, Lock
 
 import pytest
@@ -13,16 +15,31 @@ from application.parts import Part
 from application.ports import AddResult, Fact, OutgoingMessage
 from application.use_cases.deliver_event import WAITS, wait_seconds
 from application.use_cases.split_file import SplitFile
-from domain.events import PaymentCaptured, WindowClosed
+from application.waiting import SECTIONS
+from domain.events import DayStarted, PaymentCaptured, SettlementRow, WindowClosed
 from domain.payments import Change
 from domain.refs import make_ref
 from entrypoints.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
 from entrypoints.lambdas.post_parts.handler import handle_parts
 from entrypoints.lambdas.record_events.handler import handle_events
 from entrypoints.lambdas.split_files.handler import handle_files
-from tests.assembly import deliver_event, deliver_part
-from tests.fakes import WINDOW_DATE, InMemoryFactStore, InMemoryLedger, RecordingSender, stored
-from tests.simulated_aws import S3_TEST_MESSAGE, InMemoryFiles, notification, sqs_record
+from tests.assembly import deliver_event, deliver_part, post_facts, start_day
+from tests.fakes import (
+    WINDOW_DATE,
+    InMemoryCalendar,
+    InMemoryFactStore,
+    InMemoryLedger,
+    RecordingSender,
+    open_result,
+    stored,
+)
+from tests.simulated_aws import (
+    S3_TEST_MESSAGE,
+    InMemoryFiles,
+    Pipeline,
+    notification,
+    sqs_record,
+)
 
 CAPTURES = [PaymentCaptured(f"c{n}", "w1", make_ref(n + 1), 1000, "USD", 30) for n in range(10)]
 CLOSE = WindowClosed("close", "w1", len(CAPTURES), 0, WINDOW_DATE)
@@ -60,17 +77,20 @@ class Function:
         self.events = RecordingSender()
         self.parts = RecordingSender()
         self.dead_letters = RecordingSender()
+        self.calendar = InMemoryCalendar()
 
     def split(self, *bodies: str) -> BatchResponse:
         split_file = SplitFile(self.files, self.events, self.dead_letters)
         return handle_files(event(bodies), split_file)
 
     def record(self, *records: SqsRecord) -> BatchResponse:
-        deliver = deliver_event(self.facts, self.events, self.parts, self.dead_letters)
+        deliver = deliver_event(
+            self.facts, self.events, self.parts, self.dead_letters, calendar=self.calendar
+        )
         return handle_events({"Records": list(records)}, deliver)
 
     def post(self, *bodies: str) -> BatchResponse:
-        deliver = deliver_part(self.facts, self.ledger, self.dead_letters)
+        deliver = deliver_part(self.facts, self.ledger, self.dead_letters, calendar=self.calendar)
         return handle_parts(event(bodies), deliver)
 
 
@@ -251,6 +271,55 @@ def test_a_part_whose_ledger_fails_is_reported() -> None:
     assert function.post(part_to_json(PART)) == failed("m0")
 
     assert function.facts.posted_parts("w1") == set()
+
+
+# Days
+
+
+def test_a_day_through_both_functions_flags_what_starting_it_in_one_go_flags() -> None:
+    day = DayStarted(date(2027, 1, 8))
+    # One payment of the window of 1 January is paid, the others are not. That of 2 January is not
+    # overdue yet.
+    paid = SettlementRow("r0", "w1", CAPTURES[0].payment_ref, 1000, 30, 970, "USD")
+    young = replace(CAPTURES[0], event_id="y", window_id="w2", payment_ref=make_ref(100))
+    function, in_one_go, calendar = Function(), InMemoryLedger(), InMemoryCalendar()
+    for ledger in (function.ledger, in_one_go):
+        post_facts(ledger)(CAPTURES, [paid], WINDOW_DATE)
+        post_facts(ledger)([young], [], date(2027, 1, 2))
+    start_day(in_one_go, calendar)(day)
+
+    assert function.record(sqs_record("m0", to_json(day))) == failed()
+    assert function.post(*(message.body for message in function.parts.messages)) == failed()
+
+    assert len(function.parts.messages) == SECTIONS
+    assert len(function.ledger.exceptions()) == len(CAPTURES) - 1
+    assert open_result(function.ledger) == open_result(in_one_go)
+    assert function.dead_letters.messages == []
+
+
+def test_a_day_comes_back_if_its_sections_cannot_be_sent() -> None:
+    function = Function()
+    function.parts = FailingSender()
+
+    assert function.record(sqs_record("m0", to_json(DayStarted(date(2027, 1, 8))))) == failed("m0")
+
+    assert function.calendar.latest() == date(2027, 1, 8)
+
+
+def test_the_functions_of_a_pipeline_see_the_same_days() -> None:
+    facts, ledger = InMemoryFactStore(), InMemoryLedger()
+    pipeline = Pipeline(facts, ledger, seed=1)
+    pipeline.events.send([OutgoingMessage(to_json(DayStarted(date(2027, 1, 8))))])
+    pipeline.run()
+
+    # A window that is posted after the day is overdue already.
+    lines = [*map(to_json, CAPTURES), to_json(CLOSE)]
+    pipeline.upload("inbox/a.jsonl", "\n".join(lines).encode())
+    pipeline.run()
+
+    assert len(ledger.exceptions()) == len(CAPTURES)
+    assert ledger.waiting() == set()
+    assert pipeline.dead_letters() == []
 
 
 # A message whose replacement cannot be sent has to come back, or what it asks for is lost.

@@ -15,6 +15,7 @@ from urllib.parse import quote_plus
 from adapters.sqs.sender import SendFailed
 from application.parts import FACTS_PER_PART
 from application.ports import (
+    Calendar,
     FileStore,
     MessageSender,
     OutgoingMessage,
@@ -25,6 +26,7 @@ from entrypoints.lambdas.post_parts.handler import handle_parts
 from entrypoints.lambdas.record_events.handler import handle_events
 from entrypoints.lambdas.split_files.handler import handle_files
 from tests.assembly import AnyFactStore, AnyLedger, deliver_event, deliver_part
+from tests.fakes import InMemoryCalendar
 
 MAX_RECEIVES = 5
 
@@ -272,6 +274,7 @@ class Pipeline:
         facts_per_part: int = FACTS_PER_PART,
         workers: int = 1,
         repeats: float = 0.1,
+        calendar: Calendar | None = None,
     ) -> None:
         self._rng = random.Random(seed)
         self.clock = Clock()
@@ -287,10 +290,12 @@ class Pipeline:
         self.parts = queue("parts", self.parts_dead_letters)
         self._inbox = InMemoryFiles()
         split_file = SplitFile(self._inbox, self.events, self.events_dead_letters)
+        # One for both, as the table of the functions is.
+        calendar = calendar or InMemoryCalendar()
         record = deliver_event(
-            facts, self.events, self.parts, self.events_dead_letters, facts_per_part
+            facts, self.events, self.parts, self.events_dead_letters, facts_per_part, calendar
         )
-        post = deliver_part(facts, ledger, self.parts_dead_letters, workers)
+        post = deliver_part(facts, ledger, self.parts_dead_letters, workers, calendar)
         self._functions = [
             _Function(self.files, 1, lambda event: handle_files(event, split_file)),
             _Function(self.events, 10, lambda event: handle_events(event, record, workers)),

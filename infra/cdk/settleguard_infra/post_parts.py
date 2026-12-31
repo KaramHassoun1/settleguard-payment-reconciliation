@@ -1,4 +1,4 @@
-"""The function `post_parts`, with the queue of the parts that it posts."""
+"""The function `post_parts`, with the queue of its parts and sections."""
 
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_sns as sns
@@ -22,7 +22,7 @@ class PostPartsStack(PartStack):
             self,
             _WORKER,
             self.queues.main,
-            environment={settings.TABLE_NAME: table.table_name},
+            environment={settings.TABLE_NAME: table.table_name, settings.WAITING_DAYS: "7"},
             sends_to={settings.PARTS_DEAD_LETTERS_URL: self.queues.dead_letters},
             permissions=[
                 allow(

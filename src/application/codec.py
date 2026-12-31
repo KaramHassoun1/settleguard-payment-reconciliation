@@ -1,7 +1,8 @@
 """JSON encoding of events, of the parts of a window, and of the sections of the waiting list.
 
 `from_json` raises ValueError for text that is not a known event or has bad values,
-and TypeError for missing, extra or wrongly typed fields. `part_from_json` does the same for parts.
+and TypeError for missing, extra or wrongly typed fields. `part_from_json` does the same for parts,
+and `work_from_json` for what a queue of parts holds: parts and sections.
 A date is written as YYYY-MM-DD, and read in no other form, except for the day of a day message.
 """
 
@@ -56,6 +57,18 @@ def part_from_json(text: str) -> Part:
 
 def section_to_json(section: Section) -> str:
     return _encode(_SECTION, section)
+
+
+def work_from_json(text: str) -> Part | Section:
+    """What the parts queue holds: a part of a window, or a section of the waiting list."""
+    name, fields = _decode(text)
+    if name == _PART:
+        return Part(**fields)
+    if name == _SECTION:
+        if isinstance(fields.get("day"), str):
+            fields["day"] = _to_date("day", fields["day"])
+        return Section(**fields)
+    raise ValueError(f"not a part of a window or a section of the waiting list: {name!r}")
 
 
 def _encode(name: str, value: Event | Part | Section) -> str:
