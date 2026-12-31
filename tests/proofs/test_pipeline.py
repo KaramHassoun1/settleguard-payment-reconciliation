@@ -6,13 +6,14 @@ use several threads, whose timing no seed decides.
 """
 
 import random
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from datetime import date
 from threading import Lock
 from typing import NamedTuple, cast
 
 import pytest
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqs.sender import SendFailed
@@ -20,6 +21,7 @@ from application.codec import to_json
 from application.messages import REASON
 from application.parts import split
 from application.ports import (
+    Calendar,
     ExceptionWriter,
     LedgerReader,
     OutgoingMessage,
@@ -28,12 +30,15 @@ from application.ports import (
 )
 from domain.events import Event, SettlementRow, WindowClosed
 from domain.journal import Entry
-from domain.matching import ReconException
+from domain.matching import ReasonCode, ReconException
 from domain.payments import Card, Change, Closing
 from synthetic.generator import Dataset, generate
+from synthetic.history import generate_history
 from tests.assembly import AnyFactStore, AnyLedger, close_window
+from tests.comparing import answer_key_of, check_accounts, result_of
 from tests.fakes import (
     WINDOW_DATE,
+    InMemoryCalendar,
     InMemoryFactStore,
     InMemoryLedger,
     digest_of,
@@ -48,6 +53,11 @@ DATA = generate(3, 60)
 # Two windows with no payment in common: the references of the first are numbered below 61.
 FIRST = generate(4, 30, window_id="w1")
 SECOND = generate(5, 30, window_id="w2", first_ref=1000)
+# Five windows and their day messages, with payments that are paid late, never or wrongly.
+HISTORY = generate_history(9, 60)
+HISTORY_FILES = 12
+# The longest delay of a waiting close.
+LONGEST_WAIT_SECONDS = 900
 
 
 class Run(NamedTuple):
@@ -57,6 +67,8 @@ class Run(NamedTuple):
     ledger: AnyLedger
     seed: int
     workers: int
+    # None for the runs without day messages.
+    calendar: Calendar | None = None
 
     def pipeline(self, ledger: AnyLedger | None = None, repeats: float = 0.1) -> Pipeline:
         return Pipeline(
@@ -66,6 +78,7 @@ class Run(NamedTuple):
             facts_per_part=FACTS_PER_PART,
             workers=self.workers,
             repeats=repeats,
+            calendar=self.calendar,
         )
 
 
@@ -74,9 +87,10 @@ def run(request: pytest.FixtureRequest) -> Run:
     store, seed = request.param
     if store == "memory":
         # One thread, so that a failure can be repeated exactly.
-        return Run(InMemoryFactStore(), InMemoryLedger(), seed, workers=1)
+        return Run(InMemoryFactStore(), InMemoryLedger(), seed, 1, InMemoryCalendar())
     client, table = request.getfixturevalue("client"), request.getfixturevalue("table_name")
-    return Run(DynamoFactStore(client, table), DynamoLedger(client, table), seed, workers=4)
+    facts, ledger = DynamoFactStore(client, table), DynamoLedger(client, table)
+    return Run(facts, ledger, seed, 4, DynamoCalendar(client, table))
 
 
 def runs(memory: int, dynamodb: int = 0) -> pytest.MarkDecorator:
@@ -107,6 +121,41 @@ def upload(pipeline: Pipeline, seed: int, *windows: Dataset, name: str = "day") 
     files = [(f"inbox/{name} {n}.jsonl", jsonl(events[n::3])) for n in range(3)]
     for file, content in [*files, rng.choice(files)]:
         pipeline.upload(file, content)
+
+
+def in_order_of_arrival(seed: int) -> list[Event]:
+    """Every event of the history, and a quarter as many repeats, roughly as they could arrive.
+
+    A window comes at any time, with its events spread over a stretch. The day messages come nearly
+    in the order of their days, and run behind the windows, so that there are days to come when a
+    window is posted. In an even shuffle a late day would nearly always come first, and every window
+    would then flag its own payments.
+    """
+    rng = random.Random(seed)
+    places: list[tuple[float, Event]] = []
+    for window in HISTORY.windows:
+        start = rng.random()
+        places += [(start + rng.random() / 4, event) for event in window]
+    days = HISTORY.days
+    places += [(0.5 + (n + 2 * rng.random()) / len(days), day) for n, day in enumerate(days)]
+    repeats = rng.choices(places, k=len(places) // 4)
+    # A repeat comes after what it repeats.
+    places += [(place + rng.random() / 4, event) for place, event in repeats]
+    return [event for _, event in sorted(places, key=lambda place: place[0])]
+
+
+def upload_history(pipeline: Pipeline, seed: int) -> None:
+    """Upload the history in files, one after the other. One of them is sent twice."""
+    events = in_order_of_arrival(seed)
+    size = -(-len(events) // HISTORY_FILES)
+    files = [
+        (f"inbox/{n}.jsonl", jsonl(events[n * size : (n + 1) * size])) for n in range(HISTORY_FILES)
+    ]
+    for name, content in [*files, random.Random(seed).choice(files)]:
+        pipeline.upload(name, content)
+        # Long enough for a close that waits for its facts to be looked at again, so that a window
+        # does not wait for the last file.
+        pipeline.run(until=pipeline.clock.now + LONGEST_WAIT_SECONDS)
 
 
 def digest_of_close_window(*windows: Dataset) -> str:
@@ -167,6 +216,42 @@ def test_uploading_a_posted_window_again_changes_nothing(run: Run) -> None:
     assert digest_of(run.ledger) == digest
     assert pipeline.parts.sent == parts_sent
     check(run, pipeline, DATA)
+
+
+@runs(memory=10, dynamodb=1)
+def test_the_files_of_a_history_give_its_answer_key(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found_overdue: list[str] = []
+    waiting_since = run.ledger.waiting_since
+
+    def spy(section: int, until: date) -> Iterator[str]:
+        """Only a day message reads the list."""
+        for payment_ref in waiting_since(section, until):
+            found_overdue.append(payment_ref)
+            yield payment_ref
+
+    monkeypatch.setattr(run.ledger, "waiting_since", spy)
+    pipeline = run.pipeline()
+    upload_history(pipeline, run.seed)
+
+    pipeline.run()
+
+    assert pipeline.dead_letters() == []
+    closes = [e for e in HISTORY.events() if isinstance(e, WindowClosed)]
+    parts = [split(close, FACTS_PER_PART) for close in closes]
+    # Some windows are large enough to be posted in several parts.
+    assert sum(map(len, parts)) > len(closes)
+    for close, of_window in zip(closes, parts, strict=True):
+        assert run.facts.posted_parts(close.window_id) == set(of_window)
+    check_accounts(run.ledger)
+    result = result_of(run.ledger, HISTORY.events())
+    assert (result.statuses, result.waiting, result.exceptions) == answer_key_of(HISTORY)
+    # Else the run would show little: rows came before their sales, and day messages found
+    # payments to flag, because not every window came after every day.
+    closed = {closing.exception.reason for closing in run.ledger.closed_exceptions()}
+    assert ReasonCode.MISSING_IN_LEDGER in closed
+    assert found_overdue
 
 
 class FailsNowAndThen(PaymentCards, RowKeeper, ExceptionWriter, LedgerReader):
