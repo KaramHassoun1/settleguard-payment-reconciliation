@@ -3,8 +3,8 @@
 from collections.abc import Sequence
 from datetime import date
 
+from application.changing import change_card
 from application.ports import ExceptionWriter, PaymentCards, RowKeeper
-from domain.errors import PostingConflict
 from domain.events import PaymentCaptured, SettlementRow
 from domain.matching import (
     PaymentFacts,
@@ -16,7 +16,6 @@ from domain.matching import (
 )
 from domain.payments import (
     Card,
-    Change,
     Closing,
     capture_payment,
     find_wrong_row,
@@ -59,7 +58,9 @@ class ReconcilePayment:
         # Without reading the card, because nearly every payment is new when its capture comes.
         card = Card(capture.payment_ref)
         while card.capture is None:
-            card = self._apply(capture_payment(card, capture, window_date, has_rows=bool(rows)))
+            card = change_card(
+                self._cards, capture_payment(card, capture, window_date, has_rows=bool(rows))
+            )
         posted = card.capture
         if posted != capture:
             evidence = (posted.evidence, capture.evidence)
@@ -77,7 +78,7 @@ class ReconcilePayment:
             # Before the window is noted, so that a capture that finds it noted finds every row.
             self._rows.keep_rows(rows)
         while card.capture is None and window_id not in card.noted_windows:
-            card = self._apply(note_window(card, window_id))
+            card = change_card(self._cards, note_window(card, window_id))
         if card.capture is not None:
             self._decide(card, card.capture, rows)
             return
@@ -102,27 +103,11 @@ class ReconcilePayment:
             self._exceptions.open(exception)
         if decision.match is None:
             while card.awaiting is not None:
-                card = self._apply(find_wrong_row(card, rows[0]))
+                card = change_card(self._cards, find_wrong_row(card, rows[0]))
             return card
         while card.settled_by is None:
-            card = self._apply(settle(card, decision.match))
+            card = change_card(self._cards, settle(card, decision.match))
         row = decision.match.row
         if card.settled_by != row.evidence:
             self._exceptions.open(duplicate_row(card.settled_by, row))
-        return card
-
-    def _apply(self, change: Change) -> Card:
-        """The card after the change, or the latest card if the change was refused.
-
-        The caller goes by the card alone, because a refused change may still be its own.
-        """
-        if self._cards.apply(change):
-            return change.after
-        card = self._cards.card(change.before.payment_ref)
-        if card.revision == change.before.revision:
-            # Trying again would never end.
-            raise PostingConflict(
-                f"{card.payment_ref} cannot be changed, although its card has not moved: "
-                "the ledger holds an entry or an exception that the card does not know of"
-            )
         return card

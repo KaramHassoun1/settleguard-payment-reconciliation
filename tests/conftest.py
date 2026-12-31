@@ -9,11 +9,13 @@ from botocore.exceptions import BotoCoreError
 from moto import mock_aws
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import create_table, make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
+from application.ports import Calendar
 from tests.assembly import AnyFactStore, AnyLedger
-from tests.fakes import InMemoryFactStore, InMemoryLedger
+from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger
 
 
 @pytest.fixture(scope="session")
@@ -56,6 +58,13 @@ def facts(request: pytest.FixtureRequest) -> AnyFactStore:
     if request.param == "memory":
         return InMemoryFactStore()
     return DynamoFactStore(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
+
+
+@pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
+def calendar(request: pytest.FixtureRequest) -> Calendar:
+    if request.param == "memory":
+        return InMemoryCalendar()
+    return DynamoCalendar(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
 
 
 @pytest.fixture

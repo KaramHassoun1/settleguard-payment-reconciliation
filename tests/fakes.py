@@ -10,6 +10,7 @@ from adapters.sqlite.queue import SqliteQueue
 from application.parts import Part
 from application.ports import (
     AddResult,
+    Calendar,
     ExceptionWriter,
     Fact,
     FactReader,
@@ -201,6 +202,21 @@ class InMemoryFactStore(FactRecorder, WindowState, FactReader, PartProgress):
             return {part for part in self._posted if part.window_id == window_id}
 
 
+class InMemoryCalendar(Calendar):
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._latest: date | None = None
+
+    def advance(self, day: date) -> None:
+        with self._lock:
+            if self._latest is None or day > self._latest:
+                self._latest = day
+
+    def latest(self) -> date | None:
+        with self._lock:
+            return self._latest
+
+
 class InMemoryQueue(MessageQueue):
     def __init__(self) -> None:
         self._messages: dict[str, Message] = {}
@@ -300,6 +316,20 @@ class RefusingLedger(InMemoryLedger):
         return super().apply(change)
 
 
+class ForgetfulLedger(InMemoryLedger):
+    """Writes one change and says that it did not, as after a lost response."""
+
+    forgets = False
+
+    def apply(self, change: Change) -> bool:
+        written = super().apply(change)
+        if self.forgets:
+            assert written
+            self.forgets = False
+            return False
+        return written
+
+
 class AddsBeforeClosing(InMemoryFactStore):
     """Another worker records one more fact between the count and the close."""
 
@@ -338,6 +368,16 @@ def contents(ledger: LedgerReader) -> tuple[object, ...]:
         ledger.waiting(),
         sorted(ledger.exceptions(), key=lambda e: e.exception_id),
         sorted(ledger.closed_exceptions(), key=lambda c: c.exception.exception_id),
+    )
+
+
+def open_result(ledger: LedgerReader) -> tuple[object, ...]:
+    """What has to be the same in any order. Closed exceptions tell what had arrived by then."""
+    return (
+        sorted(ledger.entries(), key=lambda e: e.entry_id),
+        ledger.payment_statuses(),
+        ledger.waiting(),
+        sorted(ledger.exceptions(), key=lambda e: e.exception_id),
     )
 
 

@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
@@ -64,8 +65,10 @@ def test_the_roles_allow_exactly_the_calls_that_the_handlers_make(
     ledger = DynamoLedger(parts_client, table_name)
     waiting, parts, dead_letters = RecordingSender(), RecordingSender(), RecordingSender()
     data = generate(1, 20)
-    record = deliver_event(facts, waiting, parts, dead_letters)
-    post = deliver_part(facts_for_parts, ledger, dead_letters)
+    calendar = DynamoCalendar(events_client, table_name)
+    calendar_for_parts = DynamoCalendar(parts_client, table_name)
+    record = deliver_event(facts, waiting, parts, dead_letters, calendar=calendar)
+    post = deliver_part(facts_for_parts, ledger, dead_letters, calendar=calendar_for_parts)
 
     # A window with every kind of problem. Then everything again, as SQS may deliver it twice.
     for _ in range(2):

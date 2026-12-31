@@ -1,5 +1,6 @@
 """The list of payments that wait for their payout, and how long they may be on it."""
 
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 from application.parts import BUCKETS, bucket_of
@@ -12,6 +13,18 @@ _MAX_WAITING_DAYS = 365
 
 # The list is split by payment reference, so that several workers can go through it at once.
 SECTIONS = 16
+
+
+@dataclass(frozen=True, slots=True)
+class Section:
+    """One section of the list, to be read for the day that has started."""
+
+    day: date
+    index: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.index < SECTIONS:
+            raise ValueError(f"index must be between 0 and {SECTIONS - 1}: {self.index}")
 
 
 def section_of(payment_ref: str) -> int:

@@ -84,7 +84,8 @@ def test_close_event_counts_the_captures_and_rows() -> None:
     assert data.close.expected_captures == len(data.captures)
     assert data.close.expected_rows == len(data.rows)
     assert data.events() == [*data.captures, *data.rows, data.close]
-    assert {e.window_id for e in data.events()} == {"w7"}
+    assert {capture.window_id for capture in data.captures} == {"w7"}
+    assert {row.window_id for row in data.rows} == {"w7"}
 
 
 def test_the_close_event_has_the_date_of_the_window() -> None:

@@ -19,6 +19,7 @@ from application.parts import require_facts_per_part
 from application.ports import FactRecorder, MessageSender, OutgoingMessage
 from application.use_cases.close_in_parts import CloseInParts
 from application.use_cases.close_window import CloseWindow
+from application.use_cases.flag_payment import FlagPayment
 from application.use_cases.post_facts import PostFacts
 from application.use_cases.post_part import PostPart
 from application.use_cases.reconcile_payment import ReconcilePayment
@@ -99,7 +100,7 @@ def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None = None)
     repeat_rows = min(REPEAT_ROWS, post_rows)
     posted = _Tally()
     with temporary_stores(posted.add) as stores:
-        facts, ledger = stores
+        facts, ledger, _ = stores
         matching_ok, matching = _match_all(rows, seed)
 
         # Closed again first, while the table is small, so that counting the entries is quick.
@@ -247,9 +248,11 @@ def _close(stores: Stores, event: WindowClosed, facts_per_part: int | None) -> _
 
     A part that is already posted is not sent again, so a second close may post nothing.
     """
-    facts, ledger = stores
+    facts, ledger, calendar = stores
     reconcile = ReconcilePayment(cards=ledger, rows=ledger, exceptions=ledger)
-    post_facts = PostFacts(reconcile, workers=WORKERS)
+    flag = FlagPayment(cards=ledger)
+    # No day starts in a run, so nothing is overdue.
+    post_facts = PostFacts(reconcile, flag, calendar, workers=WORKERS)
     outbox = _Outbox()
     close_seconds = 0.0
     if facts_per_part is None:

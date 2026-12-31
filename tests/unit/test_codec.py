@@ -1,10 +1,12 @@
 import json
+from datetime import date
 
 import pytest
 
-from application.codec import from_json, part_from_json, part_to_json, to_json
+from application.codec import from_json, part_from_json, part_to_json, section_to_json, to_json
 from application.parts import Part
-from domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from application.waiting import Section
+from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
 from domain.refs import make_ref
 from tests.fakes import WINDOW_DATE
 
@@ -12,6 +14,7 @@ EVENTS: list[Event] = [
     PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30),
     SettlementRow("r1", "w1", "PAY-garbled", -1000, 0, -1000, "GBP"),
     WindowClosed("x1", "w1", 1, 1, WINDOW_DATE),
+    DayStarted(date(2027, 1, 8)),
 ]
 
 
@@ -67,6 +70,80 @@ def test_a_window_without_a_date_raises_type_error() -> None:
     del data["window_date"]
     with pytest.raises(TypeError, match="window_date"):
         from_json(json.dumps(data))
+
+
+# Days
+
+
+def day_json(value: object) -> str:
+    return json.dumps({"type": "day_started", "day": value})
+
+
+def test_the_json_of_a_day_names_the_type_and_the_date() -> None:
+    assert to_json(DayStarted(date(2027, 1, 8))) == '{"day": "2027-01-08", "type": "day_started"}'
+
+
+@pytest.mark.parametrize(
+    "value", ["2027-01-08", "2027-01-08T00:00:00Z", "2027-01-08T06:00:00Z", "2027-01-08T23:59:59Z"]
+)
+def test_a_day_is_a_date_or_a_time_in_utc(value: str) -> None:
+    assert from_json(day_json(value)) == DayStarted(date(2027, 1, 8))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "08.01.2027",
+        "20270108",
+        "2027-02-30",
+        "2027-01-08T06:00:00",
+        "2027-01-08T06:00:00+02:00",
+        "2027-01-08T06:00:00+00:00",
+        "2027-01-08T06:00:00z",
+        "2027-01-08 06:00:00Z",
+        "2027-01-08T06:00Z",
+        "2027-01-08T25:00:00Z",
+        "2027-02-30T06:00:00Z",
+        "2027-01-08T06:00:00Z\n",
+        "1999-12-31",
+        "1999-12-31T06:00:00Z",
+        "",
+    ],
+)
+def test_a_day_in_another_form_raises_value_error(value: str) -> None:
+    with pytest.raises(ValueError, match=r"^day "):
+        from_json(day_json(value))
+
+
+@pytest.mark.parametrize("value", [20270108, None, ["2027-01-08"]])
+def test_a_day_that_is_not_text_raises_type_error(value: object) -> None:
+    with pytest.raises(TypeError, match=r"^day "):
+        from_json(day_json(value))
+
+
+def test_a_day_message_without_a_day_or_with_more_raises_type_error() -> None:
+    with pytest.raises(TypeError, match="'day'"):
+        from_json('{"type": "day_started"}')
+    with pytest.raises(TypeError, match="'event_id'"):
+        from_json('{"type": "day_started", "day": "2027-01-08", "event_id": "d1"}')
+
+
+def test_a_window_date_is_a_date_without_a_time() -> None:
+    # Only the schedule of the day message adds one.
+    data = json.loads(to_json(EVENTS[2]))
+    with pytest.raises(ValueError, match="window_date"):
+        from_json(json.dumps(data | {"window_date": "2027-01-01T06:00:00Z"}))
+
+
+def test_the_json_of_a_section_names_the_type_and_sorts_keys() -> None:
+    assert section_to_json(Section(date(2027, 1, 8), 0)) == (
+        '{"day": "2027-01-08", "index": 0, "type": "waiting_section"}'
+    )
+
+
+def test_a_section_is_not_an_event() -> None:
+    with pytest.raises(ValueError):
+        from_json(section_to_json(Section(date(2027, 1, 8), 0)))
 
 
 # Parts of a window

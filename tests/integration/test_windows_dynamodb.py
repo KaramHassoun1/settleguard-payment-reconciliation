@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import date
 from threading import Barrier
 from typing import Any, cast
 
@@ -13,13 +14,14 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.items import from_entry
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import part_from_json, to_json
 from application.parts import Part
-from application.ports import AddResult, Fact
+from application.ports import AddResult, Calendar, Fact
 from application.use_cases.drain_queue import DrainReport
 from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
@@ -27,13 +29,15 @@ from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
+    DayStarted,
     Event,
     PaymentCaptured,
     SettlementRow,
     WindowClosed,
 )
 from domain.journal import capture_entry, settlement_entry
-from domain.matching import Match, ReasonCode, ReconException
+from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.payments import Closing
 from domain.refs import make_ref
 from synthetic.generator import Dataset, generate
 from tests.assembly import (
@@ -44,9 +48,11 @@ from tests.assembly import (
     drain_queue,
     post_facts,
     post_part,
+    start_day,
 )
 from tests.fakes import (
     WINDOW_DATE,
+    InMemoryCalendar,
     InMemoryFactStore,
     InMemoryLedger,
     InMemoryQueue,
@@ -178,6 +184,49 @@ def test_late_payments_give_the_same_ledger_on_dynamodb_and_in_memory(
         ReasonCode.MISSING_IN_LEDGER: 1,
     }
     assert len(ledger.closed_exceptions()) == 2
+
+
+def test_days_flag_the_same_payments_on_dynamodb_and_in_memory(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    def sale(number: int, window_id: str) -> PaymentCaptured:
+        return PaymentCaptured(f"c{number}", window_id, make_ref(number), 1000, "USD", 30)
+
+    in_time = [sale(number, "w1") for number in range(40)]
+    a_day_later = [sale(number, "w2") for number in range(40, 60)]
+    uploaded_late = [sale(number, "w3") for number in range(60, 100)]
+    payout = SettlementRow("r1", "w4", make_ref(0), 1000, 30, 970, "USD")
+
+    def run(ledger: AnyLedger, calendar: Calendar) -> None:
+        def post(facts: list[PaymentCaptured], rows: list[SettlementRow], day: date) -> None:
+            post_facts(ledger, calendar=calendar)(facts, rows, day)
+
+        def start(day: date) -> None:
+            start_day(ledger, calendar)(DayStarted(day))
+
+        post(in_time, [], date(2027, 1, 1))
+        post(a_day_later, [], date(2027, 1, 2))
+        start(date(2027, 1, 7))
+        assert ledger.exceptions() == []
+        # Twice, and with an older one between.
+        for day in (8, 7, 8):
+            start(date(2027, 1, day))
+        post(uploaded_late, [], date(2026, 12, 20))
+        post([], [payout], date(2027, 1, 9))
+
+    ledger, calendar = DynamoLedger(client, table_name), DynamoCalendar(client, table_name)
+    in_memory = InMemoryLedger()
+    run(ledger, calendar)
+    run(in_memory, InMemoryCalendar())
+
+    assert contents(ledger) == contents(in_memory)
+    assert calendar.latest() == date(2027, 1, 8)
+    paid, *unpaid = in_time
+    assert set(ledger.exceptions()) == {
+        missing_in_settlement(capture) for capture in (*unpaid, *uploaded_late)
+    }
+    assert ledger.closed_exceptions() == [Closing(missing_in_settlement(paid), payout.evidence)]
+    assert ledger.waiting() == {(date(2027, 1, 2), c.payment_ref) for c in a_day_later}
 
 
 def test_thousands_of_rows_that_share_a_reference_are_posted_in_parts(

@@ -1,10 +1,12 @@
 """The functions as Lambda calls them: use cases built from the environment, once per process."""
 
 import importlib
+import json
 import pkgutil
 import sys
 from collections import Counter
 from collections.abc import Callable
+from datetime import date
 from typing import Any
 
 import pytest
@@ -14,10 +16,13 @@ from mypy_boto3_sqs import SQSClient
 
 import entrypoints
 from adapters import aws as clients
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import to_json
-from domain.events import Event
+from domain.events import DayStarted, Event, PaymentCaptured, WindowClosed
+from domain.matching import missing_in_settlement
+from domain.refs import make_ref
 from synthetic.generator import generate
 from tests.assembly import close_window
 from tests.fakes import InMemoryLedger, digest_of, facts_of, stored
@@ -138,6 +143,40 @@ def test_a_window_goes_through_the_three_functions(
     assert close_window(stored(facts_of(data)), expected, workers=1)(data.close)
     assert digest_of(DynamoLedger(client, table_name)) == digest_of(expected)
     assert len(DynamoFactStore(client, table_name).posted_parts("w1")) == 1
+    assert deployment.receive("events-dead-letters") == []
+    assert deployment.receive("parts-dead-letters") == []
+
+
+@pytest.mark.db
+def test_a_day_goes_to_the_calendar_and_to_every_section(
+    client: DynamoDBClient, table_name: str, aws: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TABLE_NAME", table_name)
+    monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
+    deployment = Deployment(monkeypatch)
+    day = to_json(DayStarted(date(2027, 1, 8))).replace("2027-01-08", "2027-01-08T06:00:00Z")
+
+    deployment.call("record_events", sqs_record("m0", day))
+
+    assert DynamoCalendar(client, table_name).latest() == date(2027, 1, 8)
+    sections = []
+    while messages := deployment.receive("parts"):
+        sections += [json.loads(message["body"]) for message in messages]
+    assert sorted(section["index"] for section in sections) == list(range(16))
+    assert {(section["type"], section["day"]) for section in sections} == {
+        ("waiting_section", "2027-01-08")
+    }
+
+    # A window that is posted after it finds the day in the table.
+    sale = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    deployment.call("record_events", sqs_record("m1", to_json(sale)))
+    close = WindowClosed("close", "w1", 1, 0, date(2027, 1, 1))
+    deployment.call("record_events", sqs_record("m2", to_json(close)))
+    deployment.drain("parts", "post_parts")
+
+    ledger = DynamoLedger(client, table_name)
+    assert ledger.exceptions() == [missing_in_settlement(sale)]
+    assert ledger.waiting() == set()
     assert deployment.receive("events-dead-letters") == []
     assert deployment.receive("parts-dead-letters") == []
 

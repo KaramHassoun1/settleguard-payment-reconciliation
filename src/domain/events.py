@@ -161,4 +161,14 @@ class WindowClosed:
         )
 
 
-Event = PaymentCaptured | SettlementRow | WindowClosed
+@dataclass(frozen=True, slots=True)
+class DayStarted:
+    """A day has begun, so some payments may have waited too long by now. Belongs to no window."""
+
+    day: date
+
+    def __post_init__(self) -> None:
+        _require_date(day=self.day)
+
+
+Event = PaymentCaptured | SettlementRow | WindowClosed | DayStarted

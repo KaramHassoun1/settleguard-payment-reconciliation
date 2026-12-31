@@ -3,11 +3,10 @@
 Each window is a list of facts. The windows are posted one after the other, on the in-memory ledger.
 """
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import date
-from functools import partial
-from itertools import count, permutations, product
+from itertools import permutations
 
 import pytest
 
@@ -16,10 +15,19 @@ from domain.errors import PostingConflict
 from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import capture_entry, settlement_entry
 from domain.matching import Match, ReasonCode, ReconException
-from domain.payments import Card, Change, Closing, flag_overdue
+from domain.payments import Closing, flag_overdue
 from domain.refs import make_ref
 from tests.assembly import post_facts
-from tests.fakes import InMemoryLedger, Interrupted, InterruptedLedger, RefusingLedger, contents
+from tests.fakes import (
+    ForgetfulLedger,
+    InMemoryLedger,
+    Interrupted,
+    InterruptedLedger,
+    RefusingLedger,
+    contents,
+    open_result,
+)
+from tests.overtaking import Action, overtaken_runs
 
 REF = make_ref(1)
 JAN_1 = date(2027, 1, 1)
@@ -338,16 +346,6 @@ HISTORIES = [
 ]
 
 
-def open_result(ledger: InMemoryLedger) -> object:
-    """What has to be the same in any order. Closed exceptions tell what had arrived by then."""
-    return (
-        sorted(ledger.entries(), key=lambda e: e.entry_id),
-        ledger.payment_statuses(),
-        ledger.waiting(),
-        sorted(ledger.exceptions(), key=lambda e: e.exception_id),
-    )
-
-
 @pytest.mark.parametrize("windows", HISTORIES)
 def test_posting_every_window_again_changes_nothing(windows: Sequence[Window]) -> None:
     ledger = InMemoryLedger()
@@ -420,79 +418,25 @@ def test_a_stopped_window_can_be_posted_again_after_the_others(windows: Sequence
         assert open_result(ledger) == open_result(whole)
 
 
-class OvertakenLedger(InMemoryLedger):
-    """Lets another window go first, from start to end, just before the given call."""
+def posting(windows: Sequence[Window]) -> list[Action]:
+    """No day has started, so the calendar plays no part."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls = 0
-        self._at = 0
-        self._overtake: Callable[[], None] = lambda: None
+    def action(window: Window) -> Action:
+        return lambda ledger, calendar: post(ledger, window)
 
-    def overtake_at(self, call: int, overtake: Callable[[], None]) -> None:
-        """Counted from the next call on."""
-        self.calls, self._at, self._overtake = 0, call, overtake
-
-    def _count(self) -> None:
-        self.calls += 1
-        if self.calls == self._at:
-            self._overtake()
-
-    def card(self, payment_ref: str) -> Card:
-        self._count()
-        return super().card(payment_ref)
-
-    def apply(self, change: Change) -> bool:
-        self._count()
-        return super().apply(change)
-
-    def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
-        self._count()
-        super().keep_rows(rows)
-
-    def kept_rows(self, payment_ref: str, window_id: str) -> list[SettlementRow]:
-        self._count()
-        return super().kept_rows(payment_ref, window_id)
-
-    def open(self, e: ReconException) -> None:
-        self._count()
-        super().open(e)
-
-    def close(self, closing: Closing) -> None:
-        self._count()
-        super().close(closing)
-
-
-def overtaken_runs(windows: Sequence[Window]) -> Iterator[InMemoryLedger]:
-    """The ledger of every run in which one window is overtaken at one of its calls.
-
-    It can be overtaken by itself too, as a queue may deliver it to two workers at once.
-    """
-    for number, overtaken in enumerate(windows):
-        others = [*windows[:number], *windows[number + 1 :]]
-        for overtaking, before in product(windows, range(len(others) + 1)):
-            for at in count(1):
-                ledger = OvertakenLedger()
-                post(ledger, *others[:before])
-                ledger.overtake_at(at, partial(post, ledger, overtaking))
-                post(ledger, overtaken)
-                if ledger.calls < at:
-                    assert at > 1
-                    break  # it was done before it could be overtaken
-                post(ledger, *others[before:])
-                yield ledger
+    return [action(window) for window in windows]
 
 
 @pytest.mark.parametrize("windows", HISTORIES)
 def test_a_window_can_be_overtaken_by_another_at_any_call(windows: Sequence[Window]) -> None:
     in_turn = InMemoryLedger()
     post(in_turn, *windows)
-    for ledger in overtaken_runs(windows):
+    for ledger in overtaken_runs(posting(windows)):
         assert open_result(ledger) == open_result(in_turn)
 
 
 def test_payouts_that_overtake_each_other_settle_once() -> None:
-    for ledger in overtaken_runs([SALE, [R1], RIGHT]):
+    for ledger in overtaken_runs(posting([SALE, [R1], RIGHT])):
         assert ledger.payment_statuses() == {REF: "SETTLED"}
         assert ledger.waiting() == set()
         [exception] = ledger.exceptions()
@@ -512,20 +456,6 @@ CHANGES = [
     pytest.param([SALE], [R1], id="settlement"),
     pytest.param([SALE], WRONG, id="wrong-row"),
 ]
-
-
-class ForgetfulLedger(InMemoryLedger):
-    """Writes one change and says that it did not, as after a lost response."""
-
-    forgets = False
-
-    def apply(self, change: Change) -> bool:
-        written = super().apply(change)
-        if self.forgets:
-            assert written
-            self.forgets = False
-            return False
-        return written
 
 
 @pytest.mark.parametrize(("earlier", "window"), CHANGES)

@@ -1,33 +1,60 @@
-"""Builds use cases for the tests, from one fact store and one ledger that play every role."""
+"""Builds use cases for the tests, from one fact store and one ledger that play every role.
+
+Without a calendar, no day has started.
+"""
 
 from collections.abc import Callable
 
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.parts import FACTS_PER_PART
-from application.ports import MessageQueue, MessageSender
+from application.ports import Calendar, MessageQueue, MessageSender
 from application.use_cases.close_in_parts import CloseInParts
 from application.use_cases.close_window import CloseWindow
 from application.use_cases.deliver_event import DeliverEvent
 from application.use_cases.deliver_part import DeliverPart
 from application.use_cases.drain_queue import DrainQueue
+from application.use_cases.flag_payment import FlagPayment
+from application.use_cases.flag_section import FlagSection
 from application.use_cases.handle_event import HandleEvent
 from application.use_cases.post_facts import PostFacts
 from application.use_cases.post_part import PostPart
 from application.use_cases.reconcile_payment import ReconcilePayment
 from application.use_cases.record_fact import RecordFact
-from tests.fakes import InMemoryFactStore, InMemoryLedger
+from application.use_cases.start_day import StartDay
+from application.use_cases.start_day_in_sections import StartDayInSections
+from application.waiting import WAITING_DAYS
+from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger
 
 AnyFactStore = InMemoryFactStore | DynamoFactStore
 AnyLedger = InMemoryLedger | DynamoLedger
 
 
-def post_facts(ledger: AnyLedger, workers: int = 8) -> PostFacts:
-    return PostFacts(ReconcilePayment(ledger, ledger, ledger), workers)
+def post_facts(
+    ledger: AnyLedger,
+    workers: int = 8,
+    calendar: Calendar | None = None,
+    waiting_days: int = WAITING_DAYS,
+) -> PostFacts:
+    reconcile = ReconcilePayment(ledger, ledger, ledger)
+    calendar = calendar or InMemoryCalendar()
+    return PostFacts(reconcile, FlagPayment(ledger), calendar, waiting_days, workers)
 
 
-def close_window(facts: AnyFactStore, ledger: AnyLedger, workers: int = 8) -> CloseWindow:
-    return CloseWindow(facts, facts, post_facts(ledger, workers))
+def start_day(
+    ledger: AnyLedger,
+    calendar: Calendar | None = None,
+    workers: int = 8,
+    waiting_days: int = WAITING_DAYS,
+) -> StartDay:
+    flag_section = FlagSection(ledger, FlagPayment(ledger), waiting_days, workers)
+    return StartDay(calendar or InMemoryCalendar(), flag_section)
+
+
+def close_window(
+    facts: AnyFactStore, ledger: AnyLedger, workers: int = 8, calendar: Calendar | None = None
+) -> CloseWindow:
+    return CloseWindow(facts, facts, post_facts(ledger, workers, calendar))
 
 
 def close_in_parts(
@@ -36,8 +63,10 @@ def close_in_parts(
     return CloseInParts(facts, facts, parts, facts_per_part)
 
 
-def post_part(facts: AnyFactStore, ledger: AnyLedger, workers: int = 8) -> PostPart:
-    return PostPart(facts, facts, facts, post_facts(ledger, workers))
+def post_part(
+    facts: AnyFactStore, ledger: AnyLedger, workers: int = 8, calendar: Calendar | None = None
+) -> PostPart:
+    return PostPart(facts, facts, facts, post_facts(ledger, workers, calendar))
 
 
 def deliver_event(
@@ -46,16 +75,22 @@ def deliver_event(
     parts: MessageSender,
     dead_letters: MessageSender,
     facts_per_part: int = FACTS_PER_PART,
+    calendar: Calendar | None = None,
 ) -> DeliverEvent:
-    """For a function with a time limit, which closes each window in parts."""
+    """For a function with a time limit, which hands on windows and days in parts."""
     close = close_in_parts(facts, parts, facts_per_part)
-    return DeliverEvent(HandleEvent(RecordFact(facts), close), events, dead_letters)
+    in_sections = StartDayInSections(calendar or InMemoryCalendar(), parts)
+    return DeliverEvent(HandleEvent(RecordFact(facts), close, in_sections), events, dead_letters)
 
 
 def deliver_part(
-    facts: AnyFactStore, ledger: AnyLedger, dead_letters: MessageSender, workers: int = 8
+    facts: AnyFactStore,
+    ledger: AnyLedger,
+    dead_letters: MessageSender,
+    workers: int = 8,
+    calendar: Calendar | None = None,
 ) -> DeliverPart:
-    return DeliverPart(post_part(facts, ledger, workers), dead_letters)
+    return DeliverPart(post_part(facts, ledger, workers, calendar), dead_letters)
 
 
 def drain_queue(
@@ -64,9 +99,13 @@ def drain_queue(
     ledger: AnyLedger,
     workers: int = 8,
     hook: Callable[[str], None] | None = None,
+    calendar: Calendar | None = None,
 ) -> DrainQueue:
-    """The worker for a queue, which closes each window in one go."""
-    handle_event = HandleEvent(RecordFact(facts), close_window(facts, ledger, workers))
+    """The worker for a queue, which closes each window and starts each day in one go."""
+    # One for both, so that a window sees the days that the same worker has started.
+    calendar = calendar or InMemoryCalendar()
+    close = close_window(facts, ledger, workers, calendar)
+    handle_event = HandleEvent(RecordFact(facts), close, start_day(ledger, calendar, workers))
     if hook is None:
         return DrainQueue(queue, handle_event)
     return DrainQueue(queue, handle_event, hook)

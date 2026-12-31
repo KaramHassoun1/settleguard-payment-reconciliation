@@ -8,6 +8,7 @@ from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
+    DayStarted,
     PaymentCaptured,
     SettlementRow,
     WindowClosed,
@@ -215,13 +216,18 @@ def test_empty_window_can_be_closed() -> None:
         (date(1999, 12, 31), ValueError),
     ],
 )
-def test_a_window_needs_a_plain_date_from_2000_on(value: Any, error: type[Exception]) -> None:
+def test_a_window_and_a_day_need_a_plain_date_from_2000_on(
+    value: Any, error: type[Exception]
+) -> None:
     with pytest.raises(error, match="window_date"):
         close(window_date=value)
+    with pytest.raises(error, match=r"^day "):
+        DayStarted(value)
 
 
-def test_the_earliest_date_of_a_window_is_the_first_day_of_2000() -> None:
+def test_the_earliest_date_is_the_first_day_of_2000() -> None:
     assert close(window_date=date(2000, 1, 1)).window_date == date(2000, 1, 1)
+    assert DayStarted(date(2000, 1, 1)).day == date(2000, 1, 1)
 
 
 @pytest.mark.parametrize("event", [capture(), row(), close()])

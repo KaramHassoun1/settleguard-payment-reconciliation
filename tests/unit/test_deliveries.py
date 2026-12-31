@@ -17,7 +17,7 @@ from application.use_cases.record_fact import RecordFact
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.payments import Change
 from domain.refs import make_ref
-from tests.assembly import close_window, post_part
+from tests.assembly import close_window, post_part, start_day
 from tests.fakes import (
     WINDOW_DATE,
     InMemoryFactStore,
@@ -43,7 +43,7 @@ class Delivery:
         self.dead_letters = RecordingSender()
 
     def closing_with(self, close: Callable[[WindowClosed], bool]) -> DeliverEvent:
-        handle_event = HandleEvent(RecordFact(self.facts), close)
+        handle_event = HandleEvent(RecordFact(self.facts), close, start_day(self.ledger))
         return DeliverEvent(handle_event, self.events, self.dead_letters)
 
     def event(self, body: str, waits: int = 0) -> Outcome:

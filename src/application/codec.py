@@ -1,27 +1,31 @@
-"""JSON encoding of events, and of the parts of a window.
+"""JSON encoding of events, of the parts of a window, and of the sections of the waiting list.
 
 `from_json` raises ValueError for text that is not a known event or has bad values,
 and TypeError for missing, extra or wrongly typed fields. `part_from_json` does the same for parts.
-A date is written as YYYY-MM-DD, and read in no other form.
+A date is written as YYYY-MM-DD, and read in no other form, except for the day of a day message.
 """
 
 import json
 import re
 from dataclasses import asdict
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from application.parts import Part
-from domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from application.waiting import Section
+from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
 
 _TYPES: dict[str, type[Event]] = {
     "payment_captured": PaymentCaptured,
     "settlement_row": SettlementRow,
     "window_closed": WindowClosed,
+    "day_started": DayStarted,
 }
 _NAMES = {cls: name for name, cls in _TYPES.items()}
 _PART = "window_part"
+_SECTION = "waiting_section"
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_UTC_TIME = re.compile(rf"{_DATE.pattern}T[0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}Z")
 
 
 def to_json(event: Event) -> str:
@@ -34,6 +38,8 @@ def from_json(text: str) -> Event:
         raise ValueError(f"unknown event type: {name!r}")
     if _TYPES[name] is WindowClosed and isinstance(fields.get("window_date"), str):
         fields["window_date"] = _to_date("window_date", fields["window_date"])
+    if _TYPES[name] is DayStarted and isinstance(fields.get("day"), str):
+        fields["day"] = _to_day("day", fields["day"])
     return _TYPES[name](**fields)
 
 
@@ -48,7 +54,11 @@ def part_from_json(text: str) -> Part:
     return Part(**fields)
 
 
-def _encode(name: str, value: Event | Part) -> str:
+def section_to_json(section: Section) -> str:
+    return _encode(_SECTION, section)
+
+
+def _encode(name: str, value: Event | Part | Section) -> str:
     # `default` is only asked about what JSON has no form for, which is a date.
     return json.dumps({"type": name, **asdict(value)}, default=date.isoformat, sort_keys=True)
 
@@ -69,3 +79,13 @@ def _to_date(field: str, text: str) -> date:
         return date.fromisoformat(text)
     except ValueError as error:
         raise ValueError(f"{field} is not a date: {text!r}") from error
+
+
+def _to_day(field: str, text: str) -> date:
+    """A date, or the date of a time in UTC, because a schedule on AWS can insert only a time."""
+    if not _UTC_TIME.fullmatch(text):
+        return _to_date(field, text)
+    try:
+        return datetime.fromisoformat(text).date()
+    except ValueError as error:
+        raise ValueError(f"{field} is not a time: {text!r}") from error

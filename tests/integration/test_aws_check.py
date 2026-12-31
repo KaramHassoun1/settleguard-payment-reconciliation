@@ -29,7 +29,14 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.s3.files import S3Files
 from application.codec import from_json
-from domain.events import Event, Evidence, PaymentCaptured, SettlementRow
+from domain.events import (
+    DayStarted,
+    Event,
+    Evidence,
+    PaymentCaptured,
+    SettlementRow,
+    WindowClosed,
+)
 from domain.journal import Entry
 from domain.matching import ReasonCode, ReconException
 from domain.refs import is_valid_ref, make_ref
@@ -66,6 +73,16 @@ STACKS = {
     "settleguard-dev-record-events": ["EventsDeadLettersUrl"],
     "settleguard-dev-split-files": ["InboxName", "FilesDeadLettersUrl"],
 }
+
+type WindowEvent = PaymentCaptured | SettlementRow | WindowClosed
+
+
+def window_event(line: str) -> WindowEvent:
+    event = from_json(line)
+    assert not isinstance(event, DayStarted)  # which the check never uploads
+    return event
+
+
 NO_STACK = ("ValidationError", "Stack with id settleguard-dev-alerts does not exist")
 URL = "https://service.us-east-1.amazonaws.com"
 OUT_OF_REACH = EndpointConnectionError(endpoint_url=URL)
@@ -124,7 +141,7 @@ class ImitatedStack:
         self.works = True
         self.damage: Callable[[bytes], bytes] = lambda content: content
         # Everything uploaded, by the name of the file.
-        self.files: dict[str, list[Event]] = {}
+        self.files: dict[str, list[WindowEvent]] = {}
         # Called with the name of each read and upload of the check. It can raise in place of an
         # answer. An upload has its content by then, so the lines it was made from are used up.
         self.before_read: Callable[[str], None] = lambda name: None
@@ -228,7 +245,7 @@ class ImitatedStack:
             name = object["Key"]
             if name not in self.files:
                 content = self._s3.get_object(Bucket=INBOX, Key=name)["Body"].read()
-                self.files[name] = [from_json(line) for line in content.decode().splitlines()]
+                self.files[name] = [window_event(line) for line in content.decode().splitlines()]
                 self.pipeline.upload(name, self.damage(content))
         if self.works:
             self.pipeline.clock.now = int(self.seconds)
@@ -245,7 +262,7 @@ class ImitatedStack:
         """Put a message in a dead-letter queue."""
         self.sqs.send_message(QueueUrl=self.urls[output], MessageBody=body)
 
-    def uploaded(self) -> list[Event]:
+    def uploaded(self) -> list[WindowEvent]:
         return [event for events in self.files.values() for event in events]
 
     def _expect_metrics(

@@ -1,4 +1,4 @@
-"""The adapters of a run: its two stores, on a table of their own in DynamoDB Local."""
+"""The adapters of a run: its stores, on a table of their own in DynamoDB Local."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from functools import partial
 from typing import NamedTuple
 from uuid import uuid4
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import create_table, make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
@@ -16,11 +17,12 @@ from adapters.dynamodb.ledger import DynamoLedger
 class Stores(NamedTuple):
     facts: DynamoFactStore
     ledger: DynamoLedger
+    calendar: DynamoCalendar
 
 
 @contextmanager
 def temporary_stores(on_new_entry: Callable[[], None]) -> Iterator[Stores]:
-    """A fact store and a ledger on a new table, which is deleted however the run ends.
+    """The stores on a new table, which is deleted however the run ends.
 
     `on_new_entry` is called once for each entry that is newly written.
     """
@@ -29,7 +31,7 @@ def temporary_stores(on_new_entry: Callable[[], None]) -> Iterator[Stores]:
     create_table(client, table)
     try:
         ledger = DynamoLedger(client, table, partial(_report_new, on_new_entry))
-        yield Stores(DynamoFactStore(client, table), ledger)
+        yield Stores(DynamoFactStore(client, table), ledger, DynamoCalendar(client, table))
     finally:
         client.delete_table(TableName=table)
 
