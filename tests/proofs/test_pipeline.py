@@ -30,7 +30,15 @@ from domain.journal import Entry
 from domain.matching import ReconException
 from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, AnyLedger, close_window
-from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of, facts_of, is_empty, stored
+from tests.fakes import (
+    WINDOW_DATE,
+    InMemoryFactStore,
+    InMemoryLedger,
+    digest_of,
+    facts_of,
+    is_empty,
+    stored,
+)
 from tests.simulated_aws import MAX_RECEIVES, Clock, Pipeline, Refused, StandardQueue
 
 FACTS_PER_PART = 20
@@ -275,7 +283,9 @@ def test_a_second_close_with_other_counts_is_a_dead_letter(run: Run) -> None:
     check(run, pipeline, DATA)
     captures, rows = DATA.close.expected_counts
 
-    pipeline.upload("inbox/late.jsonl", jsonl([WindowClosed("second", "w1", captures + 1, rows)]))
+    pipeline.upload(
+        "inbox/late.jsonl", jsonl([WindowClosed("second", "w1", captures + 1, rows, WINDOW_DATE)])
+    )
     pipeline.run()
 
     [reason] = reasons(pipeline)

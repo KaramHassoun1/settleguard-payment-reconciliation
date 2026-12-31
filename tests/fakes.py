@@ -3,6 +3,7 @@
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
+from datetime import date
 from threading import Lock
 
 from adapters.sqlite.queue import SqliteQueue
@@ -30,6 +31,9 @@ from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import STATUS_CHANGES, Entry
 from domain.matching import ReconException
 from synthetic.generator import Dataset
+
+# For the tests where the date of a window makes no difference.
+WINDOW_DATE = date(2027, 1, 1)
 
 
 class InMemoryLedger(JournalWriter, ExceptionWriter, LedgerReader):
@@ -114,8 +118,10 @@ class InMemoryFactStore(FactRecorder, WindowState, FactReader, PartProgress):
     def mark_closed(self, event: WindowClosed) -> None:
         with self._lock:
             closed = self._closed.setdefault(event.window_id, event)
-        if closed.expected_counts != event.expected_counts:
-            raise FactConflict(f"window {event.window_id} is already closed with other counts")
+        if not closed.agrees_with(event):
+            raise FactConflict(
+                f"window {event.window_id} is already closed with other counts or another date"
+            )
 
     def mark_posted(self, part: Part) -> None:
         with self._lock:

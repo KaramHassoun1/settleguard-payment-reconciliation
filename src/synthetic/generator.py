@@ -6,6 +6,7 @@ two can be checked against each other.
 
 import random
 from dataclasses import dataclass, replace
+from datetime import date
 
 from domain.events import (
     CURRENCIES,
@@ -48,7 +49,13 @@ class Dataset:
         return [*self.captures, *self.rows, self.close]
 
 
-def generate(seed: int, rows: int, window_id: str = "w1", first_ref: int = 1) -> Dataset:
+def generate(
+    seed: int,
+    rows: int,
+    window_id: str = "w1",
+    first_ref: int = 1,
+    window_date: date = date(2027, 1, 1),
+) -> Dataset:
     """Build one window of `rows` settlement rows.
 
     References are numbered from `first_ref` and stay below `first_ref + 2 * rows`.
@@ -71,7 +78,9 @@ def generate(seed: int, rows: int, window_id: str = "w1", first_ref: int = 1) ->
 
     rng.shuffle(captures)
     rng.shuffle(settlement)
-    close = WindowClosed(f"{window_id}-close", window_id, len(captures), len(settlement))
+    close = WindowClosed(
+        f"{window_id}-close", window_id, len(captures), len(settlement), window_date
+    )
     return Dataset(tuple(captures), tuple(settlement), close, frozenset(answer_key))
 
 

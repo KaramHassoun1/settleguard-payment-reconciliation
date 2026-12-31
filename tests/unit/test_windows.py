@@ -3,6 +3,7 @@
 import threading
 import time
 from dataclasses import replace
+from datetime import date
 
 import pytest
 
@@ -16,6 +17,7 @@ from domain.refs import make_ref
 from synthetic.generator import generate
 from tests.assembly import close_window
 from tests.fakes import (
+    WINDOW_DATE,
     AddsBeforeClosing,
     InMemoryFactStore,
     InMemoryLedger,
@@ -68,7 +70,10 @@ def test_too_many_captures_are_an_error_even_while_rows_are_missing() -> None:
 
 def test_an_empty_window_closes() -> None:
     ledger = InMemoryLedger()
-    assert close_window(InMemoryFactStore(), ledger)(WindowClosed("close", "w1", 0, 0)) is True
+    assert (
+        close_window(InMemoryFactStore(), ledger)(WindowClosed("close", "w1", 0, 0, WINDOW_DATE))
+        is True
+    )
     assert is_empty(ledger)
 
 
@@ -93,22 +98,39 @@ def test_a_payment_captured_in_two_windows_stops_the_second() -> None:
     first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
     facts = stored([first, replace(first, event_id="c2", window_id="w2")])
     ledger = InMemoryLedger()
-    assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0))
+    assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0, WINDOW_DATE))
     before = digest_of(ledger)
     with pytest.raises(PostingConflict):
-        close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0))
+        close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0, WINDOW_DATE))
     assert digest_of(ledger) == before
 
 
 @pytest.mark.parametrize("expected_captures", [0, 2])
 def test_closing_a_closed_window_with_other_counts_is_a_conflict(expected_captures: int) -> None:
     facts, ledger = stored([LATE]), InMemoryLedger()
-    close = WindowClosed("close", "w1", 1, 0)
+    close = WindowClosed("close", "w1", 1, 0, WINDOW_DATE)
     assert close_window(facts, ledger)(close) is True
     before = digest_of(ledger)
     with pytest.raises(FactConflict):
         close_window(facts, ledger)(replace(close, expected_captures=expected_captures))
     assert digest_of(ledger) == before
+
+
+def test_closing_a_closed_window_with_another_date_is_a_conflict() -> None:
+    facts, ledger = stored([LATE]), InMemoryLedger()
+    close = WindowClosed("close", "w1", 1, 0, date(2027, 1, 1))
+    assert close_window(facts, ledger)(close) is True
+    before = digest_of(ledger)
+    with pytest.raises(FactConflict, match="other counts or another date"):
+        close_window(facts, ledger)(replace(close, window_date=date(2027, 1, 2)))
+    assert digest_of(ledger) == before
+
+
+def test_another_date_is_a_conflict_while_facts_are_still_counted_short() -> None:
+    facts, ledger = InMemoryFactStore(), InMemoryLedger()
+    facts.mark_closed(WindowClosed("close", "w1", 1, 0, date(2027, 1, 1)))
+    with pytest.raises(FactConflict, match="other counts or another date"):
+        close_window(facts, ledger)(WindowClosed("again", "w1", 1, 0, date(2027, 1, 2)))
 
 
 class ClosedAfterCounting(InMemoryFactStore):
@@ -118,13 +140,13 @@ class ClosedAfterCounting(InMemoryFactStore):
         counted = super().counts(window_id)
         if self.closed_window(window_id) is None:
             self.add(LATE)
-            self.mark_closed(WindowClosed("other", window_id, 1, 0))
+            self.mark_closed(WindowClosed("other", window_id, 1, 0, WINDOW_DATE))
         return counted
 
 
 def test_a_close_that_another_worker_overtakes_is_not_a_conflict() -> None:
     facts, ledger = ClosedAfterCounting(), InMemoryLedger()
-    close = WindowClosed("close", "w1", 1, 0)
+    close = WindowClosed("close", "w1", 1, 0, WINDOW_DATE)
     assert close_window(facts, ledger)(close) is False
     assert close_window(facts, ledger)(close) is True
 
@@ -133,7 +155,7 @@ def test_facts_lost_after_closing_are_an_error_and_not_a_reason_to_wait() -> Non
     facts, ledger = LosesFacts(), InMemoryLedger()
     RecordFact(facts)(LATE)
     with pytest.raises(RuntimeError):
-        close_window(facts, ledger)(WindowClosed("close", "w1", 1, 0))
+        close_window(facts, ledger)(WindowClosed("close", "w1", 1, 0, WINDOW_DATE))
     assert is_empty(ledger)
 
 

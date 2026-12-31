@@ -12,6 +12,7 @@ import hashlib
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from adapters.dynamodb.transactions import Item, transact
@@ -113,8 +114,10 @@ class DynamoFactStore(FactRecorder, WindowState, FactReader, PartProgress):
         if refusal is None:
             return
         closed = _to_window(refusal.stored)
-        if closed.expected_counts != event.expected_counts:
-            raise FactConflict(f"window {event.window_id} is already closed with other counts")
+        if not closed.agrees_with(event):
+            raise FactConflict(
+                f"window {event.window_id} is already closed with other counts or another date"
+            )
 
     def mark_posted(self, part: Part) -> None:
         # The item is derived from the part alone, so writing again replaces like with like.
@@ -258,6 +261,7 @@ def _to_window(item: Item) -> WindowClosed:
         window_id=item["window_id"]["S"],
         expected_captures=int(item["expected_captures"]["N"]),
         expected_rows=int(item["expected_rows"]["N"]),
+        window_date=date.fromisoformat(item["window_date"]["S"]),
     )
 
 
@@ -275,8 +279,11 @@ def _to_part(window_id: str, item: Item) -> Part:
 
 
 def _from_fields(event: Fact | WindowClosed) -> Item:
-    """Event fields are all text or integers."""
-    return {
-        name: {"S": value} if isinstance(value, str) else {"N": str(value)}
-        for name, value in asdict(event).items()
-    }
+    """Event fields are all text, integers or dates. A date is stored as YYYY-MM-DD."""
+    return {name: _attribute(value) for name, value in asdict(event).items()}
+
+
+def _attribute(value: str | int | date) -> dict[str, str]:
+    if isinstance(value, int):
+        return {"N": str(value)}
+    return {"S": value.isoformat() if isinstance(value, date) else value}

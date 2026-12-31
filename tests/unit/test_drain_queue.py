@@ -27,7 +27,7 @@ from domain.journal import Entry
 from domain.refs import make_ref
 from synthetic.generator import generate
 from tests.assembly import close_window, drain_queue
-from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of
+from tests.fakes import WINDOW_DATE, InMemoryFactStore, InMemoryLedger, InMemoryQueue, digest_of
 
 FIRST = generate(1, 20, window_id="w1")
 SECOND = generate(2, 20, window_id="w2", first_ref=1000)
@@ -146,7 +146,7 @@ def test_a_reused_event_id_is_dead_lettered() -> None:
 
 def test_an_overflowing_window_is_dead_lettered() -> None:
     books = Books()
-    close = WindowClosed("close", "w1", 0, 0)
+    close = WindowClosed("close", "w1", 0, 0, WINDOW_DATE)
 
     assert books.drain([FIRST.captures[0], close]).dead_lettered == 1
     assert books.errors() == ["WindowOverflow"]
@@ -158,7 +158,7 @@ def test_a_payment_already_settled_elsewhere_is_dead_lettered() -> None:
         return [
             PaymentCaptured(f"{window_id}-c", window_id, ref, 1000, "USD", 30),
             SettlementRow(f"{window_id}-r", window_id, ref, 1000, 30, 970, "USD"),
-            WindowClosed(f"{window_id}-close", window_id, 1, 1),
+            WindowClosed(f"{window_id}-close", window_id, 1, 1, WINDOW_DATE),
         ]
 
     books = Books()
@@ -254,7 +254,7 @@ def test_one_message_can_be_handled_without_the_loop() -> None:
     facts, ledger = InMemoryFactStore(), InMemoryLedger()
     handle_event = HandleEvent(RecordFact(facts), close_window(facts, ledger))
     capture = to_json(PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30))
-    close = to_json(WindowClosed("close", "w1", 1, 0))
+    close = to_json(WindowClosed("close", "w1", 1, 0, WINDOW_DATE))
 
     assert handle_event(close) is False
     assert handle_event(capture) is True

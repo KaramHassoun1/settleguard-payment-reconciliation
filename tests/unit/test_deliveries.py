@@ -19,6 +19,7 @@ from domain.journal import Entry
 from domain.refs import make_ref
 from tests.assembly import close_window, post_part
 from tests.fakes import (
+    WINDOW_DATE,
     InMemoryFactStore,
     InMemoryLedger,
     RecordingSender,
@@ -28,7 +29,7 @@ from tests.fakes import (
 
 CAPTURE = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
 ROW = SettlementRow("r1", "w1", make_ref(1), 1000, 30, 970, "USD")
-CLOSE = WindowClosed("close", "w1", 1, 1)
+CLOSE = WindowClosed("close", "w1", 1, 1, WINDOW_DATE)
 
 
 class Delivery:
@@ -153,7 +154,7 @@ def test_an_unexpected_error_passes_through_and_sends_nothing(error: type[Except
 
 def test_a_reason_that_quotes_a_control_character_can_be_sent() -> None:
     delivery = Delivery()
-    delivery.facts.mark_closed(WindowClosed("close", "w1", 0, 0))
+    delivery.facts.mark_closed(WindowClosed("close", "w1", 0, 0, WINDOW_DATE))
     late = PaymentCaptured("late\u0001", "w1", make_ref(1), 1000, "USD", 30)
 
     assert delivery.event(to_json(late)) is Outcome.DEAD_LETTERED
@@ -206,7 +207,9 @@ def test_a_part_that_contradicts_the_ledger_is_a_dead_letter() -> None:
     delivery = closed_delivery()
     # The same payment, captured with another amount in an earlier window.
     other = stored([PaymentCaptured("c0", "w0", make_ref(1), 500, "USD", 10)])
-    assert close_window(other, delivery.ledger, workers=1)(WindowClosed("close0", "w0", 1, 0))
+    assert close_window(other, delivery.ledger, workers=1)(
+        WindowClosed("close0", "w0", 1, 0, WINDOW_DATE)
+    )
     body = part_to_json(Part("w1", 0, 1))
 
     assert delivery.part(body) is Outcome.DEAD_LETTERED

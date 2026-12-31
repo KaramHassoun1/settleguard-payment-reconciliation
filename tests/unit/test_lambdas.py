@@ -21,11 +21,11 @@ from entrypoints.lambdas.post_parts.handler import handle_parts
 from entrypoints.lambdas.record_events.handler import handle_events
 from entrypoints.lambdas.split_files.handler import handle_files
 from tests.assembly import deliver_event, deliver_part
-from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, stored
+from tests.fakes import WINDOW_DATE, InMemoryFactStore, InMemoryLedger, RecordingSender, stored
 from tests.simulated_aws import S3_TEST_MESSAGE, InMemoryFiles, notification, sqs_record
 
 CAPTURES = [PaymentCaptured(f"c{n}", "w1", make_ref(n + 1), 1000, "USD", 30) for n in range(10)]
-CLOSE = WindowClosed("close", "w1", len(CAPTURES), 0)
+CLOSE = WindowClosed("close", "w1", len(CAPTURES), 0, WINDOW_DATE)
 PART = Part("w1", 0, 1)
 
 

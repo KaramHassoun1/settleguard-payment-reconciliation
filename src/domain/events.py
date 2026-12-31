@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import date
 
 from domain.refs import is_valid_ref
 
@@ -12,6 +13,9 @@ CURRENCIES = frozenset({"USD", "EUR", "JPY"})
 MAX_AMOUNT_MINOR = 10**15
 MAX_ID_BYTES = 128
 MAX_REF_BYTES = 256
+
+# So that counting days back from the date of a window can never leave the range of `date`.
+EARLIEST_DATE = date(2000, 1, 1)
 
 _CURRENCY_CODE = re.compile(r"[A-Z]{3}")
 
@@ -52,6 +56,15 @@ def _require_amounts(**fields: int) -> None:
     for name, value in fields.items():
         if abs(value) > MAX_AMOUNT_MINOR:
             raise ValueError(f"{name} is beyond {MAX_AMOUNT_MINOR} minor units")
+
+
+def _require_date(**fields: object) -> None:
+    for name, value in fields.items():
+        # datetime is a subclass of date, but has a time of day.
+        if type(value) is not date:
+            raise TypeError(f"{name} must be a date, not {type(value).__name__}")
+        if value < EARLIEST_DATE:
+            raise ValueError(f"{name} is before {EARLIEST_DATE}: {value}")
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -120,23 +133,32 @@ class SettlementRow:
 
 @dataclass(frozen=True, slots=True)
 class WindowClosed:
-    """How many captures and rows a window should hold."""
+    """The date of a window, and how many captures and rows it should hold."""
 
     event_id: str
     window_id: str
     expected_captures: int
     expected_rows: int
+    window_date: date
 
     def __post_init__(self) -> None:
         _require_ids(self.event_id, self.window_id)
         _require_ints(expected_captures=self.expected_captures, expected_rows=self.expected_rows)
         if self.expected_captures < 0 or self.expected_rows < 0:
             raise ValueError("expected counts must not be negative")
+        _require_date(window_date=self.window_date)
 
     @property
     def expected_counts(self) -> tuple[int, int]:
         """Captures, then rows."""
         return self.expected_captures, self.expected_rows
+
+    def agrees_with(self, other: "WindowClosed") -> bool:
+        """Whether both say the same about their window. The event IDs may differ."""
+        return (self.expected_counts, self.window_date) == (
+            other.expected_counts,
+            other.window_date,
+        )
 
 
 Event = PaymentCaptured | SettlementRow | WindowClosed

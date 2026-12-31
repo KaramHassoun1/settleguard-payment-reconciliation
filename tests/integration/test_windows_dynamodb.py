@@ -43,6 +43,7 @@ from tests.assembly import (
     post_part,
 )
 from tests.fakes import (
+    WINDOW_DATE,
     InMemoryFactStore,
     InMemoryLedger,
     InMemoryQueue,
@@ -86,7 +87,7 @@ def test_messages_at_every_limit_are_stored_posted_and_read_back(
     unknown = SettlementRow(
         longest_id("u"), window, "?" * MAX_REF_BYTES, -most, -most, -most, "JPY"
     )
-    close = WindowClosed(longest_id("x"), window, 1, 2)
+    close = WindowClosed(longest_id("x"), window, 1, 2, WINDOW_DATE)
     facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
     queue = InMemoryQueue()
     events: list[Event] = [capture, row, unknown, close]
@@ -112,10 +113,10 @@ def test_a_payment_captured_in_two_windows_stops_the_second(
     first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
     RecordFact(facts)(first)
     RecordFact(facts)(replace(first, event_id="c2", window_id="w2"))
-    assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0))
+    assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0, WINDOW_DATE))
     before = digest_of(ledger)
     with pytest.raises(PostingConflict):
-        close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0))
+        close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0, WINDOW_DATE))
     assert digest_of(ledger) == before
 
 
@@ -129,7 +130,7 @@ def test_thousands_of_rows_that_share_a_reference_are_posted_in_parts(
         for n in range(5000)
     ]
     everything: list[Fact] = [shared, other, *rows]
-    close = WindowClosed("close", "w1", 2, len(rows))
+    close = WindowClosed("close", "w1", 2, len(rows), WINDOW_DATE)
     facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
     with ThreadPoolExecutor(8) as pool:
         assert all(pool.map(RecordFact(facts), everything))
@@ -238,7 +239,7 @@ def test_part_reads_are_consistent_and_cover_every_page(table_name: str) -> None
 
 
 FACT = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
-CLOSE = WindowClosed("close", "w1", 1, 0)
+CLOSE = WindowClosed("close", "w1", 1, 0, WINDOW_DATE)
 
 
 def store_on(faulty: FaultyClient, table: str) -> DynamoFactStore:

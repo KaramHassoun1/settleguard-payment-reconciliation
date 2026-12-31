@@ -1,4 +1,5 @@
 from dataclasses import FrozenInstanceError
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -12,6 +13,7 @@ from domain.events import (
     WindowClosed,
 )
 from domain.refs import make_ref
+from tests.fakes import WINDOW_DATE
 
 REF = make_ref(1)
 
@@ -47,6 +49,7 @@ def close(**changes: Any) -> WindowClosed:
         "window_id": "w1",
         "expected_captures": 1,
         "expected_rows": 1,
+        "window_date": WINDOW_DATE,
     }
     return WindowClosed(**(fields | changes))
 
@@ -200,6 +203,25 @@ def test_text_must_be_valid_utf8(build: Any, field: str) -> None:
 
 def test_empty_window_can_be_closed() -> None:
     assert close(expected_captures=0, expected_rows=0).expected_rows == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        # A datetime is a date to isinstance.
+        (datetime(2027, 1, 1, tzinfo=UTC), TypeError),
+        ("2027-01-01", TypeError),
+        (None, TypeError),
+        (date(1999, 12, 31), ValueError),
+    ],
+)
+def test_a_window_needs_a_plain_date_from_2000_on(value: Any, error: type[Exception]) -> None:
+    with pytest.raises(error, match="window_date"):
+        close(window_date=value)
+
+
+def test_the_earliest_date_of_a_window_is_the_first_day_of_2000() -> None:
+    assert close(window_date=date(2000, 1, 1)).window_date == date(2000, 1, 1)
 
 
 @pytest.mark.parametrize("event", [capture(), row(), close()])

@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+from datetime import date
 
 import pytest
 
@@ -68,6 +69,11 @@ def test_close_event_counts_the_captures_and_rows() -> None:
     assert data.close.expected_rows == len(data.rows)
     assert data.events() == [*data.captures, *data.rows, data.close]
     assert {e.window_id for e in data.events()} == {"w7"}
+
+
+def test_the_close_event_has_the_date_of_the_window() -> None:
+    assert generate(1, 100).close.window_date == date(2027, 1, 1)
+    assert generate(1, 100, window_date=date(2027, 3, 4)).close.window_date == date(2027, 3, 4)
 
 
 def test_event_ids_are_unique_and_opaque() -> None:

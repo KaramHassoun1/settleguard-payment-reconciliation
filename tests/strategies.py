@@ -4,6 +4,7 @@ from hypothesis import strategies as st
 
 from domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
 from domain.refs import make_ref
+from tests.fakes import WINDOW_DATE
 
 type _Payment = tuple[str, int, str, int]
 
@@ -42,7 +43,7 @@ def deliveries(draw: st.DrawFn) -> tuple[list[Event], list[Event]]:
             SettlementRow(f"r{i}", "w1", ref, gross, fee, gross - fee, currency)
             for i, (ref, gross, currency, fee) in enumerate(rows)
         ),
-        WindowClosed("close", "w1", len(captures), len(rows)),
+        WindowClosed("close", "w1", len(captures), len(rows), WINDOW_DATE),
     ]
     repeats = draw(st.lists(st.sampled_from(events), max_size=8))
     return events, draw(st.permutations(events + repeats))
