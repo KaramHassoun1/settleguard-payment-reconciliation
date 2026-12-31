@@ -1,4 +1,4 @@
-"""The budget, and the command line of the app that describes both stacks."""
+"""The budget, and the command line of the app that describes all stacks."""
 
 import json
 import os
@@ -9,12 +9,12 @@ from typing import Any
 
 import pytest
 
-from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStack
+from tests.infra.synthesized import ALERT_EMAIL, SynthesizedStacks
 
 APP = Path(__file__).parents[2] / "infra/cdk/app.py"
 
 
-def test_the_budget_ignores_credits(budget: SynthesizedStack) -> None:
+def test_the_budget_ignores_credits(budget: SynthesizedStacks) -> None:
     _, properties = budget.only("AWS::Budgets::Budget")
     assert properties["Budget"] == {
         "BudgetType": "COST",
@@ -24,7 +24,7 @@ def test_the_budget_ignores_credits(budget: SynthesizedStack) -> None:
     }
 
 
-def test_the_budget_sends_an_email_at_25_50_and_100_percent(budget: SynthesizedStack) -> None:
+def test_the_budget_sends_an_email_at_25_50_and_100_percent(budget: SynthesizedStacks) -> None:
     _, properties = budget.only("AWS::Budgets::Budget")
     assert properties["NotificationsWithSubscribers"] == [
         {
@@ -40,10 +40,11 @@ def test_the_budget_sends_an_email_at_25_50_and_100_percent(budget: SynthesizedS
     ]
 
 
-def test_the_budget_stack_holds_only_the_budget_and_has_no_tag(budget: SynthesizedStack) -> None:
+def test_the_budget_stack_holds_only_the_budget_and_has_no_tag(budget: SynthesizedStacks) -> None:
     # The check for leftovers looks for the tag, and the budget is meant to stay.
     assert len(budget.template["Resources"]) == 1
-    assert budget.artifact.tags == {}
+    [stack] = budget.artifacts.values()
+    assert stack.tags == {}
     assert "settleguard" not in json.dumps(budget.template)
 
 
@@ -81,11 +82,22 @@ def test_the_app_refuses_a_budget_that_is_not_a_whole_amount(tmp_path: Path, amo
     assert "Traceback" not in done.stderr
 
 
-def test_the_app_describes_both_stacks_with_the_given_budget(tmp_path: Path) -> None:
-    done = run_app(tmp_path, alert_email=ALERT_EMAIL, monthly_usd="25")
+@pytest.mark.parametrize("environment", ["prod", "Dev", ""])
+def test_the_app_refuses_an_environment_that_it_does_not_know(
+    tmp_path: Path, environment: str
+) -> None:
+    done = run_app(tmp_path, alert_email=ALERT_EMAIL, env=environment)
+
+    assert done.returncode == 1
+    assert "env must be one of dev" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+def test_the_app_describes_the_system_and_the_given_budget(tmp_path: Path) -> None:
+    done = run_app(tmp_path, alert_email=ALERT_EMAIL, env="dev", monthly_usd="25")
 
     assert done.returncode == 0, done.stderr
-    assert (tmp_path / "SettleGuard.template.json").exists()
+    assert (tmp_path / "settleguard-storage-dev.template.json").exists()
     template: Any = json.loads((tmp_path / "SettleGuardBudget.template.json").read_text())
     [budget] = template["Resources"].values()
     assert budget["Properties"]["Budget"]["BudgetLimit"]["Amount"] == 25

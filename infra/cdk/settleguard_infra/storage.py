@@ -8,7 +8,7 @@ from aws_cdk import aws_dynamodb as dynamodb
 from constructs import Construct
 
 
-class StorageStack(cdk.NestedStack):
+class StorageStack(cdk.Stack):
     def __init__(self, scope: Construct, id: str) -> None:
         super().__init__(scope, id)
         self.table = dynamodb.Table(
@@ -19,3 +19,4 @@ class StorageStack(cdk.NestedStack):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             removal_policy=cdk.RemovalPolicy.DESTROY,
         )
+        cdk.CfnOutput(self, "TableName", value=self.table.table_name)

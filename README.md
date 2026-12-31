@@ -143,7 +143,8 @@ flowchart TD
 
 `SplitFiles`, `RecordEvents` and `PostParts` are Lambda functions: code that AWS runs when a message
 arrives. S3 stores the files, and SQS queues carry the messages. No function runs while there is no
-work. Each function has a nested stack of its own, with its queue, and the table has another.
+work. Each function has a stack of its own, with its queue. The table has another, and so do the
+alerts. Their names end with the environment, such as `settleguard-storage-dev`.
 
 **Posting in parts.** One call of `PostParts` may take 5 minutes, so a window is posted in parts of
 about 10,000 facts. A payment belongs to a part by a hash of its reference. The matcher decides each
@@ -160,7 +161,7 @@ succeed or has failed 5 times, and an alarm that sends an email. One bad message
 the others, except that its window waits if a fact is missing.
 
 The reasons behind these choices are in the
-[design of milestone 2](docs/design/milestone-2-aws-ingestion.md), and those for the nested stacks in
+[design of milestone 2](docs/design/milestone-2-aws-ingestion.md), and those for the stacks in
 [docs/architecture.md](docs/architecture.md#stacks-on-aws). For deployment, cost and operation see
 [docs/aws.md](docs/aws.md).
 
@@ -190,8 +191,8 @@ The SQS and S3 adapters are tested against `moto`, which imitates both inside th
 The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
 around them differ, because the local queue is first in, first out, and SQS is not.
 
-[docs/architecture.md](docs/architecture.md) lists the ports, the use cases and the nested stacks,
-and gives the reasons for this structure.
+[docs/architecture.md](docs/architecture.md) lists the ports, the use cases and the stacks on
+AWS, and gives the reasons for this structure.
 
 ## Automated checks
 

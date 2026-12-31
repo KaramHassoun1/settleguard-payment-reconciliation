@@ -20,7 +20,7 @@ _WORKER = Worker(
 )
 
 
-class RecordEventsStack(cdk.NestedStack):
+class RecordEventsStack(cdk.Stack):
     def __init__(
         self,
         scope: Construct,

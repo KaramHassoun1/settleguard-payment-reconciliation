@@ -1,59 +1,50 @@
 """The system on AWS: an inbox in S3, three queues with a function behind each, and one table.
 
-The data and each function have a sub-stack of their own. Nothing in the system bills by the hour,
-and deleting the stack leaves nothing behind.
+The alerts, the data and each function have a stack of their own, once for every environment.
+Nothing in the system bills by the hour, and deleting the stacks leaves nothing behind.
 """
 
-from typing import cast
-
 import aws_cdk as cdk
-from aws_cdk import aws_sns as sns
-from aws_cdk import aws_sns_subscriptions as subscriptions
 from constructs import Construct
 
+from settleguard_infra.alerts import AlertsStack
 from settleguard_infra.post_parts import PostPartsStack
 from settleguard_infra.record_events import RecordEventsStack
 from settleguard_infra.split_files import SplitFilesStack
 from settleguard_infra.storage import StorageStack
 
+# Every copy of the system that may exist. The first one is described if none is asked for.
+ENVIRONMENTS = ("dev",)
 
-class SystemStack(cdk.Stack):
-    def __init__(self, scope: Construct, id: str, *, alert_email: str) -> None:
-        super().__init__(scope, id)
-        cdk.Tags.of(self).add("project", "settleguard")
 
-        alerts = sns.Topic(self, "Alerts")
-        alerts.add_subscription(subscriptions.EmailSubscription(alert_email))
+def add_system(scope: Construct, environment: str, *, alert_email: str) -> None:
+    """Add the stacks of one environment, called `settleguard-<part>-<environment>`.
 
-        storage = StorageStack(self, "Storage")
-        # The last function comes first, because each one sends to the queue of the next.
-        post_parts = PostPartsStack(self, "PostParts", alerts=alerts, table=storage.table)
-        record_events = RecordEventsStack(
-            self,
-            "RecordEvents",
-            alerts=alerts,
-            table=storage.table,
-            parts=post_parts.queues.main,
-        )
-        split_files = SplitFilesStack(
-            self, "SplitFiles", alerts=alerts, events=record_events.queues
-        )
+    To rename a stack after a deployment would make a new one next to it, with an empty table for
+    `storage`, and leave the old one behind.
+    """
 
-        # AWS builds the name of everything in a sub-stack from this ID, and shortens long names.
-        # The ID that the CDK makes is long and says everything twice. To change one after a
-        # deployment would replace all that is in its sub-stack, which for `Storage` is the table.
-        for sub_stack in (storage, post_parts, record_events, split_files):
-            resource = cast(cdk.CfnResource, sub_stack.nested_stack_resource)
-            resource.override_logical_id(sub_stack.node.id)
+    def name(part: str) -> str:
+        return f"settleguard-{part}-{environment}"
 
-        outputs = {
-            "InboxName": split_files.inbox.bucket_name,
-            "TableName": storage.table.table_name,
-            "FilesDeadLettersUrl": split_files.queues.dead_letters.queue_url,
-            "EventsDeadLettersUrl": record_events.queues.dead_letters.queue_url,
-            "PartsDeadLettersUrl": post_parts.queues.dead_letters.queue_url,
-            "EventsQueueUrl": record_events.queues.main.queue_url,
-            "PartsQueueUrl": post_parts.queues.main.queue_url,
-        }
-        for name, value in outputs.items():
-            cdk.CfnOutput(self, name, value=value)
+    alerts = AlertsStack(scope, name("alerts"), alert_email=alert_email)
+    storage = StorageStack(scope, name("storage"))
+    # The last function comes first, because each one sends to the queue of the next.
+    post_parts = PostPartsStack(scope, name("post-parts"), alerts=alerts.topic, table=storage.table)
+    record_events = RecordEventsStack(
+        scope,
+        name("record-events"),
+        alerts=alerts.topic,
+        table=storage.table,
+        parts=post_parts.queues.main,
+    )
+    split_files = SplitFilesStack(
+        scope, name("split-files"), alerts=alerts.topic, events=record_events.queues
+    )
+
+    # CloudFormation passes the tags of a stack on to its resources. The check for leftovers looks
+    # for both.
+    for stack in (alerts, storage, post_parts, record_events, split_files):
+        tags = cdk.Tags.of(stack)
+        tags.add("project", "settleguard")
+        tags.add("environment", environment)

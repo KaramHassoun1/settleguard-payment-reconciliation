@@ -159,57 +159,70 @@ window would have to be copied over the network before a part can be posted.
 
 ## Stacks on AWS
 
-`infra/cdk` describes two stacks. `SettleGuardBudget` holds the budget, which stays when the system
-is deleted. `SettleGuard` is the system. It holds the topic for the alerts, the outputs, and four
-nested stacks, called sub-stacks here. Each is a module in `infra/cdk/settleguard_infra`:
+The system is five stacks for each environment, called `settleguard-<part>-<environment>`. Each is a
+module in `infra/cdk/settleguard_infra`:
 
-| Sub-stack | Holds | Needs |
+| Stack | Holds | Needs |
 |---|---|---|
-| `Storage` | The table | |
-| `PostParts` | The function, its role and log group, the parts queue, its dead-letter queue and the alarm | The table and the alert topic |
-| `RecordEvents` | The same, with the events queue | The table, the parts queue and the alert topic |
-| `SplitFiles` | The same, with the files queue. Also the inbox, and the function that empties it when the stack is deleted | The events queue, its dead-letter queue and the alert topic |
+| `settleguard-alerts-dev` | The topic for the alerts, with the email address | |
+| `settleguard-storage-dev` | The table | |
+| `settleguard-post-parts-dev` | The function, its role and log group, the parts queue, its dead-letter queue and the alarm | The table and the alert topic |
+| `settleguard-record-events-dev` | The same, with the events queue | The table, the parts queue and the alert topic |
+| `settleguard-split-files-dev` | The same, with the files queue. Also the inbox, and the function that empties it when the stack is deleted | The events queue, its dead-letter queue and the alert topic |
 
-The three sub-stacks with a function are built with `worker.py`, and `system.py` passes each
-sub-stack what it needs. Each one needs something of the one above it, so they are created in this
-order and deleted the other way round. If the inbox cannot be deleted, the other sub-stacks stay as
-well, and another `cdk destroy` goes on from there. None of this has run on AWS yet.
+A sixth stack, `SettleGuardBudget`, holds the budget. It is there once for the whole account, and
+stays when the system is deleted.
 
-**A sub-stack per function.** What changes together is in one place. A queue, for example, hides a
+The three stacks with a function are built with `worker.py`, and `system.py` passes each stack what
+it needs. Each function needs something of the one above it, so the stacks are created in this order
+and deleted the other way round. The pattern `"settleguard-*-dev"` stands for all five in
+`cdk deploy` and `cdk destroy`. If one stack fails, the command stops there, and running it again
+goes on from there.
+
+**Environments.** `-c env=<name>` says which environment to describe, and without it that is `dev`,
+the only one so far. To add one, put its name in `ENVIRONMENTS` in `system.py`. Before that, settle
+two things that `dev` does not need:
+
+- **Limits of the account.** Environments in one account share its limit on functions that run at
+  once, which can be 10 in a new account. One environment already uses 10.
+- **Protection.** Deleting an environment deletes its table, on purpose. An environment with data to
+  keep needs another rule for `storage`.
+
+**A stack per function.** What changes together is in one place. A queue, for example, hides a
 message for six times the time limit of its function. A new function is a new module and a few lines
-in `system.py`. Rejected: sub-stacks by type, for storage, queues and functions. A new function
-would change two of them, and these two would have to share the time limits. That division fits
-where different teams own the parts. CloudFormation advises to [divide by lifecycle and
+in `system.py`. Rejected: stacks by type, for storage, queues and functions. A new function would
+change two of them, and these two would have to share the time limits. That division fits where
+different teams own the parts. CloudFormation advises to [divide by lifecycle and
 ownership](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/best-practices.html#organizingstacks).
 
 **The table apart from the functions.** Moving or renaming the code of a function never replaces the
 table. AWS advises to
 [keep data in a separate stack](https://docs.aws.amazon.com/cdk/v2/guide/best-practices.html#best-practices-apps-separate),
-which also protects it when the rest is deleted. A sub-stack does not do that:
-`cdk destroy SettleGuard` deletes the table too, on purpose.
+which can then be protected when the rest is deleted. The alerts are apart because every function
+has an alarm that uses the topic.
 
 The inbox is not with the table. The bucket names the queue, and the function names the bucket, so
-in two sub-stacks they would wait for each other. CloudFormation refuses that, but `cdk synth` only
-warns, so `test_no_sub_stacks_wait_for_each_other` looks for it.
+in two stacks they would wait for each other, which the CDK refuses.
 
-**One deployment.** Rejected: a stack of its own for each part. `cdk destroy SettleGuard` would no
-longer remove everything.
+**Separate stacks and not nested ones.** Until 2026-12-31 the parts were nested in one stack.
+CloudFormation makes up the name of a nested stack and ends it with random characters, so the name
+could not say which part of which environment it is. The price of separate stacks:
 
-**Sub-stacks and not only constructs.** This was a close call. AWS advises to
-[model with constructs and deploy with stacks](https://docs.aws.amazon.com/cdk/v2/guide/best-practices.html#best-practices-constructs-model),
-and all resources would fit into one stack. Sub-stacks group them in the AWS console. The price:
-
-- The names of the resources are longer, because they contain the name of the sub-stack.
-- A deployment should be slower, because each sub-stack waits for the one before it.
-- By default, `cdk deploy` looks for new permissions only in the template of `SettleGuard` itself.
-  It finds none there, and starts without a list or a question. With `requireApproval` and
-  `allowChange` in `infra/cdk/cdk.json` it lists those of the sub-stacks and asks.
+- `cdk deploy` asks once for each stack. Whoever stops half way has some stacks and not the others.
+- A stack imports what it needs from another by a fixed name. CloudFormation refuses to delete or
+  replace what is imported, such as the table or a queue, until nobody imports it. The setting
+  `defaultCrossStackReferences` in `infra/cdk/cdk.json` keeps this strict on purpose.
+- The AWS check has to read the outputs of several stacks.
 - The tests have to join the templates, in `tests/infra/synthesized.py`.
 
-**Decide where a resource goes before it is deployed.** If a sub-stack is renamed later, or a
-resource moves to another one, the next deployment makes a new resource and deletes the old one. The
-messages in a queue, the files in the inbox or the rows of the table would be lost. The same happens
-if the logical ID of a sub-stack changes. `system.py` sets these IDs, to keep the names short.
+**No resource has a name of its own.** CloudFormation makes the names of queues, functions and the
+table from the name of the stack, so two environments never collide. It shortens the long name of a
+function, which can cut off the environment.
+
+**Decide where a resource goes before it is deployed.** If a stack is renamed later, the next
+deployment makes a new one, and the old one stays until somebody deletes it. If a resource moves to
+another stack, it is made anew there and deleted here. The messages in a queue, the files in the
+inbox or the rows of the table would be lost.
 
 **Not a way to handle more load.** How much runs at once is set by the `max_concurrency` of each
 function, 10 in total, and by the number of parts that a window is split into.
@@ -229,19 +242,19 @@ The rules are in [CLAUDE.md](../CLAUDE.md#new-features). These places are easy t
   - in `src/entrypoints/lambdas`, a package with `handler.py` and `wiring.py`, and the names of new
     environment variables in `settings.py`
   - in `pyproject.toml`, a place in the contract "Functions do not depend on each other"
-  - in `infra/cdk/settleguard_infra`, a module with its sub-stack, built with `worker.py`. What it
+  - in `infra/cdk/settleguard_infra`, a module with its stack, built with `worker.py`. What it
     stores goes into `storage.py`.
-  - in `system.py`, the sub-stack, its place in the loop that sets the short logical IDs, and an
-    output with the URL of its dead-letter queue. Add the output to `DEAD_LETTER_OUTPUTS` in
-    `entrypoints/aws_check/stack.py` too, or the AWS check does not look at that queue.
+  - in `system.py`, the stack, and its place in the loop that sets the tags
+  - in `entrypoints/aws_check/stack.py`, its stack in `OUTPUTS`, and the output with the URL of its
+    dead-letter queue in `DEAD_LETTER_OUTPUTS` too, or the AWS check does not look at that queue
   - a `max_concurrency` within the 10 for all functions. The present three use all of them, so one
     has to give some up.
   - in `.github/workflows/ci.yml`, its handler in the import of the built wheel
-  - in `tests/infra/test_system_stack.py`, its line in `SUB_STACKS`, its rights, settings and
+  - in `tests/infra/test_system_stack.py`, its line in `STACKS`, its rights, settings and
     environment, its output, and the numbers of functions and queues
   - in `tests/integration/test_lambda_wiring.py`, `NEEDED`, and `QUEUES` if it adds a queue
-  - in `tests/integration/test_aws_check.py`, `DEAD_LETTERS`, and the seconds that a look at all
-    dead-letter queues takes in one test
+  - in `tests/integration/test_aws_check.py`, `STACKS`, `DEAD_LETTERS`, and the seconds that a look
+    at all dead-letter queues takes in one test
   - in `tests/infra/test_permissions.py`, its calls to the table, if it makes any
   - in `tests/unit/test_runtime_imports.py`, the list of functions
 

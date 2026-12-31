@@ -16,7 +16,7 @@ from entrypoints.lambdas.record_events.handler import handle_events
 from synthetic.generator import generate
 from tests.assembly import deliver_event, deliver_part
 from tests.fakes import RecordingSender, facts_of
-from tests.infra.synthesized import SynthesizedStack
+from tests.infra.synthesized import SynthesizedStacks
 from tests.simulated_aws import sqs_record
 
 # A transaction needs the permission of every action in it, and none of its own.
@@ -48,14 +48,14 @@ def batch(bodies: Sequence[str]) -> SqsEvent:
     return {"Records": [sqs_record(f"m{n}", body) for n, body in enumerate(bodies)]}
 
 
-def dynamodb_actions(system: SynthesizedStack, function: str) -> set[str]:
+def dynamodb_actions(system: SynthesizedStacks, function: str) -> set[str]:
     actions = set().union(*system.allowed(system.role(function)).values())
     return {action for action in actions if action.startswith("dynamodb:")}
 
 
 @pytest.mark.db
 def test_the_roles_allow_exactly_the_calls_that_the_handlers_make(
-    client: DynamoDBClient, table_name: str, system: SynthesizedStack
+    client: DynamoDBClient, table_name: str, system: SynthesizedStacks
 ) -> None:
     events_client, used_by_events = recording(client)
     parts_client, used_by_parts = recording(client)

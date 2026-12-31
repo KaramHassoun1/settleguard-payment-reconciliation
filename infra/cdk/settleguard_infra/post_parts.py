@@ -12,7 +12,7 @@ from settleguard_infra.worker import Worker, add_function, add_queues, allow
 _WORKER = Worker("PostParts", post_parts, timeout_minutes=5, batch_size=1, max_concurrency=3)
 
 
-class PostPartsStack(cdk.NestedStack):
+class PostPartsStack(cdk.Stack):
     def __init__(
         self, scope: Construct, id: str, *, alerts: sns.Topic, table: dynamodb.Table
     ) -> None:

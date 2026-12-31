@@ -1,11 +1,10 @@
-"""A stack as the CDK wrote it for CloudFormation, read back for the tests."""
+"""Stacks as the CDK wrote them for CloudFormation, read back for the tests."""
 
 from __future__ import annotations
 
 import json
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping
-from functools import partial
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,51 +13,27 @@ if TYPE_CHECKING:
 
 ALERT_EMAIL = "alerts@example.com"
 
-# The type of a sub-stack in the template of its parent.
-SUB_STACK = "AWS::CloudFormation::Stack"
-# What the parent may say about a sub-stack as a whole. Anything else, such as a condition, would be
-# lost when the templates become one. `DependsOn` is lost as well, but the test for sub-stacks that
-# wait for each other reads it in `parent`.
-_SUB_STACK_KEYS = {
-    "Type",
-    "Properties",
-    "DeletionPolicy",
-    "UpdateReplacePolicy",
-    "DependsOn",
-    "Metadata",
-}
+# What the CDK adds to every template, to refuse an account that is not prepared for it.
+_ADDED_BY_THE_CDK = {"Parameters": {"BootstrapVersion"}, "Rules": {"CheckBootstrapVersion"}}
 
 
-class SynthesizedStack:
-    """The template of a stack, and what its resources have to do with each other.
+class SynthesizedStacks:
+    """The templates of some stacks, and what their resources have to do with each other.
 
-    `template` holds the resources of the stack and of its sub-stacks, as if they were in one stack.
-    `parent` is the template of the stack itself, as written. `sub_stacks` gives the logical IDs in
-    each sub-stack, by the logical ID of the sub-stack.
+    `template` holds the resources and the outputs of all of them, as if they were one stack.
+    `artifacts` gives each stack, and `stacks` the logical IDs in it, by the name of the stack.
 
     `split_files`, `record_events` and `post_parts` are found by the name of their handler. Queues
     are found through the function they feed, so that swapped queues do not go unnoticed.
     """
 
-    def __init__(self, artifact: CloudFormationStackArtifact) -> None:
-        self.artifact = artifact
-        self.directory = Path(artifact.assembly.directory)
-        self.parent: Any = artifact.template
-        templates = self._sub_stack_templates()
-        self.template = _flattened(self.parent, templates)
-        self.sub_stacks = {id: set(template["Resources"]) for id, template in templates.items()}
-
-    def _sub_stack_templates(self) -> dict[str, Any]:
-        """The template of every sub-stack, by its logical ID. Fails if one is not there."""
-        assets = json.loads((self.directory / f"{self.artifact.id}.assets.json").read_text())
-        templates = {}
-        for id, resource in sub_stacks_in(self.parent).items():
-            # The CDK uploads the asset `<hash>` as the object `<hash>.json`.
-            [*_, name] = resource["Properties"]["TemplateURL"]["Fn::Join"][1]
-            asset = assets["files"][name.removeprefix("/").removesuffix(".json")]
-            path = self.directory / asset["source"]["path"]
-            templates[id] = json.loads(path.read_text())
-        return templates
+    def __init__(self, artifacts: Iterable[CloudFormationStackArtifact]) -> None:
+        self.artifacts = {artifact.stack_name: artifact for artifact in artifacts}
+        [directory] = {artifact.assembly.directory for artifact in self.artifacts.values()}
+        self.directory = Path(directory)
+        templates = {name: artifact.template for name, artifact in self.artifacts.items()}
+        self.template = _joined(templates)
+        self.stacks = {name: set(template["Resources"]) for name, template in templates.items()}
 
     def resources(self, type: str) -> dict[str, Any]:
         """The properties of every resource of a type, by logical ID. There has to be one."""
@@ -129,22 +104,8 @@ class SynthesizedStack:
 
     def dependencies(self) -> dict[str, set[str]]:
         """The resources that each resource needs. CloudFormation deletes them after it."""
-        return dependencies_in(self.template)
-
-
-def dependencies_in(template: Any) -> dict[str, set[str]]:
-    """The resources in a template that each of them needs."""
-    resources = template["Resources"]
-    return {id: _needed_by(resource) & set(resources) for id, resource in resources.items()}
-
-
-def sub_stacks_in(template: Any) -> dict[str, Any]:
-    """The sub-stacks as resources of a template, by logical ID."""
-    return {
-        id: resource
-        for id, resource in template["Resources"].items()
-        if resource["Type"] == SUB_STACK
-    }
+        resources = self.template["Resources"]
+        return {id: _needed_by(resource) & set(resources) for id, resource in resources.items()}
 
 
 def ref(id: str) -> dict[str, str]:
@@ -176,54 +137,44 @@ def names_in(value: object) -> Iterator[str]:
             yield from names_in(inner)
 
 
-def _flattened(parent: Any, sub_stacks: Mapping[str, Any]) -> Any:
-    """One template with the resources of a stack and of its sub-stacks, given by logical ID.
+def _joined(templates: Mapping[str, Any]) -> Any:
+    """One template with the resources and outputs of several stacks, given by name.
 
-    A sub-stack gets what it needs as parameters, and gives what others need as outputs. Where one
-    of these is used, the result has what it stands for. Fails if anything would be left out.
+    A stack exports what others need, and they import it by name. Where something is imported, the
+    result has what it stands for. Fails if anything would be left out.
     """
+    outputs = [output for t in templates.values() for output in t.get("Outputs", {}).items()]
+    exports = {o["Export"]["Name"]: o["Value"] for _, o in outputs if "Export" in o}
 
-    def in_parent(reference: Any) -> Any:
+    def imported(reference: Any) -> Any:
         match reference:
-            case {"Fn::GetAtt": [str(id), str(attribute)]} if id in sub_stacks:
-                output = sub_stacks[id]["Outputs"][attribute.removeprefix("Outputs.")]
-                return _with_references(output["Value"], partial(in_sub_stack, id))
+            case {"Fn::ImportValue": str(name)}:
+                assert name in exports, f"no stack exports {name}"
+                return _with_references(exports[name], imported)
         return reference
 
-    def in_sub_stack(id: str, reference: Any) -> Any:
-        match reference:
-            case {"Ref": str(name)} if name in sub_stacks[id].get("Parameters", {}):
-                value = parent["Resources"][id]["Properties"]["Parameters"][name]
-                return _with_references(value, in_parent)
-        return reference
+    resources: dict[str, Any] = {}
+    for name, template in templates.items():
+        for section in set(template) - {"Resources", "Outputs"}:
+            ignored = set(template[section]) - _ADDED_BY_THE_CDK.get(section, set())
+            assert not ignored, f"{name} has {section} {sorted(ignored)}, which would be left out"
+        twice = template["Resources"].keys() & resources.keys()
+        assert not twice, f"{sorted(twice)} of {name} are in another stack as well"
+        resources |= _with_references(template["Resources"], imported)
 
-    template = _with_references(parent, in_parent)
-    resources = template["Resources"]
-    for id in sub_stacks:
-        lost = set(resources.pop(id)) - _SUB_STACK_KEYS
-        assert not lost, f"the parent gives {id} {sorted(lost)}, which would be left out"
-    for id, sub_stack in sub_stacks.items():
-        ignored = set(sub_stack) - {"Resources", "Parameters", "Outputs"}
-        assert not ignored, f"{id} has {sorted(ignored)}, which would be left out"
-        inner = _with_references(sub_stack["Resources"], partial(in_sub_stack, id))
-        twice = inner.keys() & resources.keys()
-        assert not twice, f"{sorted(twice)} of {id} are in another stack as well"
-        resources |= inner
-
-    deeper = list(sub_stacks_in(template))
-    assert not deeper, f"what is in {deeper} would be left out"
-    used = set(_referred_to(template.get("Outputs", {}))).union(
-        *map(_needed_by, resources.values())
-    )
+    own = [(id, output) for id, output in outputs if "Export" not in output]
+    assert len(dict(own)) == len(own), "two stacks have an output of the same name"
+    joined = {"Resources": resources, "Outputs": _with_references(dict(own), imported)}
+    used = set(_referred_to(joined["Outputs"])).union(*map(_needed_by, resources.values()))
     unknown = {id for id in used - set(resources) if not id.startswith("AWS::")}
     assert not unknown, f"{sorted(unknown)} are used and are no resources"
-    return template
+    return joined
 
 
 def _with_references(value: Any, replace: Callable[[Any], Any]) -> Any:
     """A copy of a part of a template, with `replace` applied to every reference in it."""
     match value:
-        case {"Ref": _} | {"Fn::GetAtt": _}:
+        case {"Ref": _} | {"Fn::GetAtt": _} | {"Fn::ImportValue": _}:
             return replace(value)
         case Mapping():
             return {name: _with_references(inner, replace) for name, inner in value.items()}

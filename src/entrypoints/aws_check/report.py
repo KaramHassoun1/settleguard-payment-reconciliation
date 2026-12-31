@@ -143,10 +143,10 @@ def _or_not_reported(count: int | None) -> str:
     return "not reported" if count is None else f"{count:,}"
 
 
-def render_leftovers(stack: str, found: Leftovers) -> str:
+def render_leftovers(environment: str, found: Leftovers) -> str:
     if not found:
-        return f"Nothing is left of {stack} in {found.region}."
-    lines = [f"stack           {stack} ({found.stack_status})"] if found.stack_status else []
+        return f"Nothing is left of the environment {environment} in {found.region}."
+    lines = [f"stack           {name} ({status})" for name, status in found.stacks.items()]
     lines += [f"tagged          {arn}" for arn in found.tagged]
     lines += [f"log group       {name}" for name in found.log_groups]
     if found.tagged:

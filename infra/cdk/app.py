@@ -5,19 +5,28 @@ import sys
 import aws_cdk as cdk
 
 from settleguard_infra.budget import BudgetStack
-from settleguard_infra.system import SystemStack
+from settleguard_infra.system import ENVIRONMENTS, add_system
 
 
 def describe(app: cdk.App) -> None:
-    """Add both stacks. Exits with a message if an option is missing or makes no sense."""
+    """Add the budget and the stacks of one environment.
+
+    Exits with a message if an option is missing or makes no sense.
+    """
     alert_email = app.node.try_get_context("alert_email")
     if not alert_email:
         sys.exit("The address for alerts is missing. Add -c alert_email=<address>")
+    environment = app.node.try_get_context("env")
+    if environment is None:
+        environment = ENVIRONMENTS[0]
+    if environment not in ENVIRONMENTS:
+        sys.exit(f"env must be one of {', '.join(ENVIRONMENTS)}, not {environment!r}")
     monthly_usd = app.node.try_get_context("monthly_usd")
     # Left out, the budget has the amount that BudgetStack sets.
     amount = {} if monthly_usd is None else {"monthly_usd": _whole_dollars(monthly_usd)}
 
-    SystemStack(app, "SettleGuard", alert_email=alert_email)
+    add_system(app, environment, alert_email=alert_email)
+    # One for the whole account, whatever environments it holds.
     BudgetStack(app, "SettleGuardBudget", alert_email=alert_email, **amount)
 
 

@@ -1,6 +1,6 @@
 # SettleGuard Milestone 2: AWS ingestion and posting
 
-Status: approved 2026-12-28. Items marked **(call)** were settled while writing this up.
+Status: approved 2026-12-28. Items marked **(call)** were settled while writing this up. The system was one stack here. Since 2026-12-31 it is five for each environment, see [Stacks on AWS](../architecture.md#stacks-on-aws).
 
 ## Intent
 

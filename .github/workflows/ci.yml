@@ -89,7 +89,7 @@ jobs:
       - name: Install the CDK command from its lock file
         working-directory: infra/cdk
         run: npm ci
-      - name: Synthesize both stacks
+      - name: Synthesize all stacks
         working-directory: infra/cdk
         run: npx cdk synth -q -c alert_email=alerts@example.com
 
