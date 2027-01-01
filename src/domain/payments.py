@@ -17,7 +17,7 @@ from domain.money import amount_text
 _CAPTURED = STATUS_CHANGES["capture"][1]
 _SETTLED = STATUS_CHANGES["settlement"][1]
 
-# The reasons for which an approval posts. For any other it is only stored.
+# The only reasons for which an approval can post. For any other it is only stored.
 _SETTLED_BY_CASE = frozenset({ReasonCode.FEE_MISMATCH, ReasonCode.GARBLED_REFERENCE})
 
 
