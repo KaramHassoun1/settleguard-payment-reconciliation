@@ -1,4 +1,7 @@
-"""Conditional transactions that are retried while they compete with others or are throttled."""
+"""Conditional transactions that are retried while they compete with others or are throttled.
+
+`batches.py` shares MAX_ATTEMPTS and `delay_after`, for the keys that DynamoDB leaves unread.
+"""
 
 from __future__ import annotations
 
