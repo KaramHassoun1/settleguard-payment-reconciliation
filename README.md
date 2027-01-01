@@ -255,6 +255,7 @@ posted 0 entries twice.
 Details and method: [docs/benchmarks/milestone-2.md](docs/benchmarks/milestone-2.md). The results of
 the first version, which posted a window in one go, are in
 [docs/benchmarks/milestone-1.md](docs/benchmarks/milestone-1.md).
+Late payments are measured in [their own benchmark](docs/benchmarks/milestone-3-late-payments.md).
 
 ### What the local tests cannot show
 
