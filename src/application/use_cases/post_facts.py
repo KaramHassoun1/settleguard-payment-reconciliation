@@ -1,6 +1,6 @@
 """Posts the facts of a window, or of a part of it. Shared by the use cases that close one."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date
 
 from application.ports import Calendar
@@ -65,14 +65,19 @@ class PostFacts:
         for_each(flag, without_row, self._workers)
 
 
-def _tasks(payments: Mapping[str, PaymentFacts]) -> Iterator[PaymentFacts]:
+def _tasks(payments: Mapping[str, PaymentFacts]) -> list[PaymentFacts]:
     """The facts of each payment together, and each row with a garbled reference by itself.
 
     Garbled rows belong to no payment, so they need no order. A file can hold thousands with the
     same text, such as an empty one, which one thread would take too long for.
+
+    Those with the fewest facts come first. A batch of tasks ends before the next one starts, so a
+    payment with very many rows would hold up others, which would stay unposted if the time ran out.
     """
+    tasks: list[PaymentFacts] = []
     for payment_ref, facts in payments.items():
         if is_valid_ref(payment_ref):
-            yield facts
+            tasks.append(facts)
         else:
-            yield from (PaymentFacts([], [row]) for row in facts.rows)
+            tasks.extend(PaymentFacts([], [row]) for row in facts.rows)
+    return sorted(tasks, key=lambda facts: len(facts.captures) + len(facts.rows))

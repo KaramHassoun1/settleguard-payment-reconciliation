@@ -1,6 +1,7 @@
 """The window rules, on in-memory ports."""
 
 import threading
+from collections import Counter
 from dataclasses import replace
 from datetime import date
 
@@ -11,11 +12,11 @@ from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, LateFact, WindowOverflow
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import capture_entry, trial_balance
-from domain.matching import ReasonCode, ReconException, match
-from domain.payments import Change
+from domain.matching import ReasonCode, ReconException, match, missing_in_ledger
+from domain.payments import Card, Change
 from domain.refs import make_ref
 from synthetic.generator import generate
-from tests.assembly import close_window
+from tests.assembly import close_window, post_facts
 from tests.fakes import (
     WINDOW_DATE,
     AddsBeforeClosing,
@@ -310,11 +311,73 @@ def test_one_worker_posts_in_order_on_the_calling_thread() -> None:
     ledger = RecordsThreads()
     close_window(stored(facts_of(DATA)), ledger, workers=1)(DATA.close)
     settled = {m.capture for m in match(DATA.captures, DATA.rows).matches}
-    # One payment after the other, each of them to its end.
+    facts = Counter(fact.payment_ref for fact in facts_of(DATA))
+    # One payment after the other, each of them to its end, those with the fewest facts first.
     assert [entry_id for entry_id, _ in ledger.posts] == [
         f"{kind}:{capture.payment_ref}"
-        for capture in DATA.captures
+        for capture in sorted(DATA.captures, key=lambda c: facts[c.payment_ref])
         for kind in ("capture", "settle")
         if kind == "capture" or capture in settled
     ]
     assert {thread for _, thread in ledger.posts} == {threading.current_thread()}
+
+
+# The payment with many rows, and then payouts for sales of an earlier window, one row each.
+HEAVY_ROWS = [
+    SettlementRow(f"heavy{n}", "w1", make_ref(9999), 1000, 30, 970, "USD") for n in range(5)
+]
+PAYOUTS = [SettlementRow(f"r{n}", "w1", make_ref(n), 1000, 30, 970, "USD") for n in range(3)]
+
+
+class RecordsPayments(InMemoryLedger):
+    """Notes the payment of each card that is read or changed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[str] = []
+
+    def card(self, payment_ref: str) -> Card:
+        self.seen.append(payment_ref)
+        return super().card(payment_ref)
+
+    def apply(self, change: Change) -> bool:
+        self.seen.append(change.before.payment_ref)
+        return super().apply(change)
+
+
+def test_the_payment_with_the_most_facts_is_posted_last() -> None:
+    ledger = RecordsPayments()
+    garbled = replace(PAYOUTS[0], event_id="garbled", payment_ref="n/a")
+
+    post_facts(ledger, workers=1)([], [*HEAVY_ROWS, *PAYOUTS, garbled], WINDOW_DATE)
+
+    heavy = HEAVY_ROWS[0].payment_ref
+    first = ledger.seen.index(heavy)
+    assert set(ledger.seen[:first]) == {row.payment_ref for row in PAYOUTS}
+    assert set(ledger.seen[first:]) == {heavy}
+
+
+class StopsAtRow(InMemoryLedger):
+    """Stops at the exception for one row, as when the time of a function runs out there."""
+
+    def __init__(self, row: SettlementRow) -> None:
+        super().__init__()
+        self._row = row
+
+    def open(self, e: ReconException) -> None:
+        if e == missing_in_ledger(self._row):
+            raise Interrupted
+        super().open(e)
+
+
+def test_a_payment_with_many_rows_does_not_hold_up_the_others() -> None:
+    sales = [PaymentCaptured(f"c{n}", "w0", make_ref(n), 1000, "USD", 30) for n in range(3)]
+    ledger = StopsAtRow(HEAVY_ROWS[2])
+    post_facts(ledger, workers=1)(sales, [], WINDOW_DATE)
+
+    with pytest.raises(Interrupted):
+        post_facts(ledger, workers=1)([], [*HEAVY_ROWS, *PAYOUTS], WINDOW_DATE)
+
+    assert {sale.payment_ref: "SETTLED" for sale in sales}.items() <= (
+        ledger.payment_statuses().items()
+    )
