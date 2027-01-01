@@ -15,3 +15,7 @@ class WindowOverflow(Exception):
 
 class PostingConflict(Exception):
     """An entry, or a step of a payment, contradicts what is already in the ledger."""
+
+
+class WrongState(Exception):
+    """A case is in a state that does not allow the step."""
