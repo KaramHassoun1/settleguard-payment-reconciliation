@@ -32,6 +32,7 @@ def measure_late(
     windows = late_windows(seed, payments, first_ref=1)
     posted, flagged = Tally(), Tally()
     stages: dict[str, StageResult] = {}
+    closes: list[float] = []
     parts: list[float] = []
     sections: list[float] = []
 
@@ -40,6 +41,7 @@ def measure_late(
         posted.value = 0
         with stage(name, posted, payments) as timer:
             times = close(stores, window.close, facts_per_part)
+        closes.append(times.close)
         parts.extend(times.parts)
         stages[name] = StageResult(payments, posted.value, "entries", timer.seconds)
 
@@ -62,15 +64,18 @@ def measure_late(
     return stages, LateResult(
         payments=payments,
         parts=len(parts),
+        slowest_close_seconds=max(closes),
         slowest_part_seconds=max(parts, default=0.0),
         sections=len(sections),
         slowest_section_seconds=max(sections, default=0.0),
         settlements=paid.settlements,
         open_after_payouts=paid.open_exceptions,
         waiting_after_payouts=paid.waiting,
+        paid_entries_ok=paid.entries_ok,
         paid_ok=paid.ok,
         flagged=overdue.flagged,
         waiting_after_flags=overdue.waiting,
+        flagged_entries_ok=overdue.entries_ok,
         flagged_ok=overdue.ok,
     )
 

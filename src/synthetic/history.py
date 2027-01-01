@@ -6,7 +6,7 @@ number of payments each.
 """
 
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import Enum, auto
@@ -20,7 +20,8 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.matching import ReasonCode, ReconException, missing_in_settlement
+from domain.journal import Entry, capture_entry, settlement_entry
+from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
 from domain.refs import make_ref
 from synthetic.generator import MIN_ROWS, Scenario, exceptions_for, make_capture, make_rows
 
@@ -206,12 +207,28 @@ class LateWindows:
     payouts: LateWindow  # pays every sale
     unpaid: LateWindow  # sales that no window pays
     day: DayStarted  # the first on which the unpaid ones are overdue
-    paid: frozenset[str]  # references that should be settled
     flagged: frozenset[ReconException]  # what the day should open, and nothing else
 
     def each(self) -> tuple[LateWindow, ...]:
         """In the order to post them."""
         return self.sales, self.payouts, self.unpaid
+
+    # The entries are built when they are asked for, so that a run does not hold them while it is
+    # timed.
+
+    def paid_entries(self) -> list[Entry]:
+        """What the sales and the window that pays them should leave in the ledger."""
+        captures = {capture.payment_ref: capture for capture in _captures(self.sales)}
+        matches = (
+            Match(captures[row.payment_ref], row)
+            for row in self.payouts.facts
+            if isinstance(row, SettlementRow)
+        )
+        return [*map(capture_entry, captures.values()), *map(settlement_entry, matches)]
+
+    def unpaid_entries(self) -> list[Entry]:
+        """What the sales that no window pays should leave in the ledger."""
+        return [*map(capture_entry, _captures(self.unpaid))]
 
 
 def late_windows(seed: int, payments: int, first_ref: int) -> LateWindows:
@@ -238,9 +255,12 @@ def late_windows(seed: int, payments: int, first_ref: int) -> LateWindows:
         payouts=_late_window(rng, "late-payouts", start + timedelta(days=1), rows),
         unpaid=_late_window(rng, "late-unpaid", start, unpaid),
         day=DayStarted(start + timedelta(days=_WAITING_DAYS)),
-        paid=frozenset(capture.payment_ref for capture in sold),
         flagged=frozenset(map(missing_in_settlement, unpaid)),
     )
+
+
+def _captures(window: LateWindow) -> Iterator[PaymentCaptured]:
+    return (fact for fact in window.facts if isinstance(fact, PaymentCaptured))
 
 
 def _late_window(

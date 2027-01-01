@@ -34,20 +34,25 @@ class LateResult:
 
     # Of each kind: paid in the next window, and never paid.
     payments: int
-    # Of the three windows together, 0 if each was closed in one go. The next three are 0 then too.
+    # Of the three windows together, 0 if each was closed in one go. The next four are 0 then too.
     parts: int
+    # Of `CloseInParts` for one of the three windows, with nothing sent to SQS.
+    slowest_close_seconds: float
     slowest_part_seconds: float
     # Of the waiting list, for the day message.
     sections: int
     slowest_section_seconds: float
-    # After the window that pays: one settlement for each payment, and nothing open or waiting.
+    # After the window that pays: the expected entries, and nothing open or waiting.
     settlements: int
     open_after_payouts: int
     waiting_after_payouts: int
+    paid_entries_ok: bool
     paid_ok: bool
-    # After the day message: one exception for each payment that is never paid, and nothing waits.
+    # After the day message: the entries of the sales alone, one exception for each payment that
+    # is never paid, and nothing waits.
     flagged: int
     waiting_after_flags: int
+    flagged_entries_ok: bool
     flagged_ok: bool
 
 
@@ -139,11 +144,12 @@ def _render_late(late: LateResult | None) -> list[str]:
         return []
     paid = (
         f"{late.settlements:,} settlements of {late.payments:,} expected, "
-        f"{late.open_after_payouts:,} open exceptions, {late.waiting_after_payouts:,} waiting"
+        f"{late.open_after_payouts:,} open exceptions, {late.waiting_after_payouts:,} waiting, "
+        f"{_entries(late.paid_entries_ok)}"
     )
     flagged = (
         f"{late.flagged:,} exceptions of {late.payments:,} expected, "
-        f"{late.waiting_after_flags:,} waiting"
+        f"{late.waiting_after_flags:,} waiting, {_entries(late.flagged_entries_ok)}"
     )
     lines = [
         f"paid later      {verdict(late.paid_ok)} ({paid})",
@@ -152,9 +158,16 @@ def _render_late(late: LateResult | None) -> list[str]:
     if late.parts:
         limit = f"of the {POST_PARTS_TIMEOUT_SECONDS} s a function has"
         lines += [
+            f"late close      the slowest took {late.slowest_close_seconds:.1f} s "
+            f"of the {RECORD_EVENTS_TIMEOUT_SECONDS} s a function has, "
+            "without sending the parts to SQS",
             f"late parts      {late.parts}, the slowest took {late.slowest_part_seconds:.1f} s "
             f"{limit}",
             f"sections        {late.sections}, the slowest section took "
             f"{late.slowest_section_seconds:.1f} s {limit}",
         ]
     return lines
+
+
+def _entries(ok: bool) -> str:
+    return "entries as expected" if ok else "entries differ from the expected"

@@ -11,7 +11,8 @@ from typing import NamedTuple
 import pytest
 
 from domain.events import DayStarted, Evidence, PaymentCaptured, SettlementRow, WindowClosed
-from domain.matching import ReasonCode, missing_in_settlement
+from domain.journal import capture_entry, settlement_entry
+from domain.matching import Match, ReasonCode, missing_in_settlement
 from domain.refs import is_valid_ref, make_ref
 from synthetic.history import History, generate_history, late_windows
 from tests.comparing import answer_key_of
@@ -221,7 +222,16 @@ def test_late_windows_pay_the_first_sales_and_never_the_last() -> None:
     assert (len(captures), len(rows), len(unpaid)) == (40, 40, 40)
     assert (len(windows.sales.facts), len(windows.payouts.facts)) == (40, 40)
     refs = {capture.payment_ref for capture in captures}
-    assert refs == windows.paid == {row.payment_ref for row in rows}
+    assert refs == {row.payment_ref for row in rows}
+    # What each story should leave in the ledger, built from the sales and the rows that pay them.
+    by_ref = {row.payment_ref: row for row in rows}
+    matches = [Match(capture, by_ref[capture.payment_ref]) for capture in captures]
+    assert sorted(windows.paid_entries(), key=lambda e: e.entry_id) == sorted(
+        [*map(capture_entry, captures), *map(settlement_entry, matches)], key=lambda e: e.entry_id
+    )
+    assert sorted(windows.unpaid_entries(), key=lambda e: e.entry_id) == sorted(
+        map(capture_entry, unpaid), key=lambda e: e.entry_id
+    )
     assert refs == {make_ref(number) for number in range(100, 140)}
     assert {c.payment_ref for c in unpaid} == {make_ref(number) for number in range(140, 180)}
     assert [(w.close.expected_captures, w.close.expected_rows) for w in windows.each()] == [

@@ -21,7 +21,8 @@ from application.use_cases.flag_section import FlagSection
 from application.use_cases.post_part import PostPart
 from application.waiting import SECTIONS, Section
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from domain.matching import MatchResult, match
+from domain.journal import Entry
+from domain.matching import MatchResult, ReconException, match
 from domain.payments import Card, Change
 from entrypoints.bench import command as command_line
 from entrypoints.bench import late, measure, stages, wiring
@@ -323,15 +324,18 @@ PASSING = BenchReport(
 LATE = LateResult(
     payments=40,
     parts=0,
+    slowest_close_seconds=0.0,
     slowest_part_seconds=0.0,
     sections=0,
     slowest_section_seconds=0.0,
     settlements=40,
     open_after_payouts=0,
     waiting_after_payouts=0,
+    paid_entries_ok=True,
     paid_ok=True,
     flagged=40,
     waiting_after_flags=0,
+    flagged_entries_ok=True,
     flagged_ok=True,
 )
 
@@ -458,34 +462,50 @@ def test_late_payments_are_timed_and_checked(
     assert (result["paid_ok"], result["flagged_ok"]) == (True, True)
     assert (result["open_after_payouts"], result["waiting_after_payouts"]) == (0, 0)
     assert result["waiting_after_flags"] == 0
+    assert (result["paid_entries_ok"], result["flagged_entries_ok"]) == (True, True)
     printed = capsys.readouterr().out
     lines = printed.splitlines()
     assert [
         line.split()[0] for line in lines if line.split()[:1] and line.split()[0] in LATE_STAGES
     ] == (LATE_STAGES)
-    paid = "40 settlements of 40 expected, 0 open exceptions, 0 waiting"
+    paid = "40 settlements of 40 expected, 0 open exceptions, 0 waiting, entries as expected"
     assert f"paid later      ok ({paid})" in lines
-    assert "flagged         ok (40 exceptions of 40 expected, 0 waiting)" in lines
+    flagged = "40 exceptions of 40 expected, 0 waiting, entries as expected"
+    assert f"flagged         ok ({flagged})" in lines
     # Each of the three windows has 40 facts.
     if facts_per_part is None:
         assert (result["parts"], result["slowest_part_seconds"]) == (0, 0.0)
         assert (result["sections"], result["slowest_section_seconds"]) == (0, 0.0)
         assert sections == list(range(SECTIONS))
+        assert result["slowest_close_seconds"] == 0.0
         assert "slowest section" not in printed
+        assert "late close" not in printed
     else:
         assert (result["parts"], result["sections"]) == (6, SECTIONS)
         assert sections == list(range(SECTIONS))
         assert result["slowest_part_seconds"] > 0
         assert result["slowest_section_seconds"] > 0
+        assert result["slowest_close_seconds"] > 0
+        assert "late close      the slowest took " in printed
         assert "late parts      6, the slowest took " in printed
         assert "sections        16, the slowest section took " in printed
 
 
 @pytest.mark.db
-def test_the_slowest_late_part_and_section_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_slowest_late_close_part_and_section_are_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """On a clock that jumps by known times, far longer than the work itself takes."""
     jumped = 0.0
     for_windows = {"late-sales": 200.0, "late-payouts": 700.0, "late-unpaid": 400.0}
+
+    closes = {"late-sales": 10.0, "late-payouts": 40.0, "late-unpaid": 20.0}
+
+    class SlowClose(CloseInParts):
+        def __call__(self, event: WindowClosed) -> bool:
+            nonlocal jumped
+            jumped += closes.get(event.window_id, 5000)
+            return super().__call__(event)
 
     class SlowPost(PostPart):
         def __call__(self, part: Part) -> None:
@@ -502,12 +522,14 @@ def test_the_slowest_late_part_and_section_are_reported(monkeypatch: pytest.Monk
     clock = SimpleNamespace(perf_counter=lambda: time.perf_counter() + jumped)
     monkeypatch.setattr(stages, "time", clock)
     monkeypatch.setattr(late, "time", clock)
+    monkeypatch.setattr(stages, "CloseInParts", SlowClose)
     monkeypatch.setattr(stages, "PostPart", SlowPost)
     monkeypatch.setattr(late, "FlagSection", SlowFlag)
 
     report = measure.run(rows=100, post_rows=40, seed=1, facts_per_part=100, late_payments=40)
 
     assert report.late is not None
+    assert 40 <= report.late.slowest_close_seconds < 50
     assert 700 <= report.late.slowest_part_seconds < 710
     assert 900 <= report.late.slowest_section_seconds < 910
 
@@ -554,6 +576,96 @@ def test_a_late_payment_that_goes_missing_fails_the_run(
     # The sample is untouched, so nothing else notices.
     assert (written["answer_key_ok"], written["all_entries_posted"]) == (True, True)
     assert "FAILED (" in capsys.readouterr().out
+
+
+class ChangesOneEntry(DynamoLedger):
+    """Writes one entry of a late window otherwise than it was asked to, and still balanced."""
+
+    window_id: str
+    changed = False
+
+    def wrong(self, entry: Entry) -> Entry:
+        raise NotImplementedError
+
+    def apply(self, change: Change) -> bool:
+        entry = change.entry
+        if entry and entry.evidence[-1].window_id == self.window_id and not self.changed:
+            self.changed = True
+            change = replace(change, entry=self.wrong(entry))
+        return super().apply(change)
+
+
+class SwapsNetAndFee(ChangesOneEntry):
+    window_id = "late-payouts"
+
+    def wrong(self, entry: Entry) -> Entry:
+        cash, fees, receivable = entry.lines
+        swapped = (
+            replace(cash, amount_minor=fees.amount_minor),
+            replace(fees, amount_minor=cash.amount_minor),
+            receivable,
+        )
+        return replace(entry, lines=swapped)
+
+
+class NamesAnotherRow(ChangesOneEntry):
+    window_id = "late-payouts"
+
+    def wrong(self, entry: Entry) -> Entry:
+        capture, row = entry.evidence
+        return replace(entry, evidence=(capture, replace(row, event_id="another")))
+
+
+class PostsAnotherAmountForAnUnpaidSale(ChangesOneEntry):
+    window_id = "late-unpaid"
+
+    def wrong(self, entry: Entry) -> Entry:
+        lines = tuple(replace(line, amount_minor=line.amount_minor + 1) for line in entry.lines)
+        return replace(entry, lines=lines)
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(
+    ("ledger", "paid_ok"),
+    [(SwapsNetAndFee, False), (NamesAnotherRow, False), (PostsAnotherAmountForAnUnpaidSale, True)],
+)
+def test_a_late_entry_that_is_not_as_expected_fails_the_run(
+    ledger: type[DynamoLedger],
+    paid_ok: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(wiring, "DynamoLedger", ledger)
+    path = tmp_path / "report.json"
+    options = ["--rows", "100", "--post-rows", "40", "--late-payments", "40", "--json", str(path)]
+
+    assert command_line.main(options) == 1
+
+    result = json.loads(path.read_text())["late"]
+    assert (result["paid_ok"], result["paid_entries_ok"]) == (paid_ok, paid_ok)
+    assert (result["flagged_ok"], result["flagged_entries_ok"]) == (paid_ok is False,) * 2
+    # The counts are all right, so only the entries tell.
+    assert (result["settlements"], result["flagged"]) == (40, 40)
+    assert "entries differ from the expected" in capsys.readouterr().out
+
+
+class ListsAnExceptionTwice(DynamoLedger):
+    def exceptions(self) -> list[ReconException]:
+        found = super().exceptions()
+        return found + found[:1]
+
+
+@pytest.mark.db
+def test_an_exception_that_is_listed_twice_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wiring, "DynamoLedger", ListsAnExceptionTwice)
+
+    report = measure.run(rows=100, post_rows=40, seed=1, late_payments=40)
+
+    assert report.late is not None
+    assert (report.late.paid_ok, report.late.flagged_ok) == (True, False)
+    assert (report.late.flagged, report.late.flagged_entries_ok) == (41, True)
+    assert report.passed is False
 
 
 def test_too_few_late_payments_are_refused(capsys: pytest.CaptureFixture[str]) -> None:

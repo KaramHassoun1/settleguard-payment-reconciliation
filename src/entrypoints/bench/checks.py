@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Set
 from datetime import date
 from typing import NamedTuple
 
 from application.ports import LedgerReader
+from domain.journal import Entry
 from domain.matching import MatchResult, ReconException, match
 from entrypoints.reports import balances_to_zero
 from synthetic.generator import Dataset
@@ -71,15 +73,19 @@ class PaidChecks(NamedTuple):
     settlements: int
     open_exceptions: int
     waiting: int
-    # A settlement for each payment of the answer key, and nothing open or waiting.
+    # The entries are those of the answer key, each of them once.
+    entries_ok: bool
+    # That, and nothing open or waiting.
     ok: bool
 
 
 def check_paid(ledger: LedgerReader, windows: LateWindows) -> PaidChecks:
-    settled = sorted(e.payment_ref for e in ledger.entries() if e.kind == "settlement")
+    entries = ledger.entries()
+    settlements = sum(entry.kind == "settlement" for entry in entries)
+    entries_ok = _same_entries(entries, windows.paid_entries())
     open_exceptions, waiting = len(ledger.exceptions()), len(ledger.waiting())
-    ok = settled == sorted(windows.paid) and not open_exceptions and not waiting
-    return PaidChecks(len(settled), open_exceptions, waiting, ok)
+    ok = entries_ok and not open_exceptions and not waiting
+    return PaidChecks(settlements, open_exceptions, waiting, entries_ok, ok)
 
 
 class FlagChecks(NamedTuple):
@@ -87,11 +93,24 @@ class FlagChecks(NamedTuple):
 
     flagged: int
     waiting: int
-    # The open exceptions are those of the answer key, and nothing waits.
+    # The entries are those of the sales, which the day message leaves as they are.
+    entries_ok: bool
+    # That, the open exceptions are those of the answer key, and nothing waits.
     ok: bool
 
 
 def check_flagged(ledger: LedgerReader, windows: LateWindows) -> FlagChecks:
+    entries_ok = _same_entries(ledger.entries(), windows.unpaid_entries())
     exceptions, waiting = ledger.exceptions(), len(ledger.waiting())
-    ok = set(exceptions) == windows.flagged and not waiting
-    return FlagChecks(len(exceptions), waiting, ok)
+    # Counted, so that an exception that is listed twice is noticed.
+    ok = entries_ok and Counter(exceptions) == Counter(windows.flagged) and not waiting
+    return FlagChecks(len(exceptions), waiting, entries_ok, ok)
+
+
+def _same_entries(found: list[Entry], expected: list[Entry]) -> bool:
+    """Every part of every entry, and as often. The order does not count."""
+
+    def by_id(entry: Entry) -> str:
+        return entry.entry_id
+
+    return sorted(found, key=by_id) == sorted(expected, key=by_id)
