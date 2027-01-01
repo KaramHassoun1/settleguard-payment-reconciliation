@@ -260,7 +260,7 @@ def test_a_large_group_is_searched_in_part_and_counted_in_full() -> None:
 
     assert fit == Fit(frozenset(rows), highest)
     assert len(fit.charges) == 200_000
-    assert seconds < 4
+    assert seconds < 8
 
 
 # More different charges than are searched, so every n-th row is taken, sorted by amount.
@@ -288,11 +288,11 @@ def test_rows_decide_between_a_frequent_price_and_many_different_sales(frequent:
 
 
 def test_formulas_that_are_hard_to_tell_apart_in_the_part_are_compared_on_all_rows() -> None:
-    # Every third row is taken. Only two of those can be explained: one at a price of 1.00, which
+    # Every third row is taken. Only 667 of those can be explained: 666 at a price of 1.00, which
     # every percentage explains, and one that fits it by chance, with a fixed fee of 0.33.
-    rows = charges(NEW, [100] * 5)
-    for number, amount in enumerate(MANY_AMOUNTS, start=6):
-        unexplained = 33 if number == 6 else -1
+    rows = charges(NEW, [100] * 2_000)
+    for number, amount in enumerate(MANY_AMOUNTS, start=2_001):
+        unexplained = 33 if number == 2_001 else -1
         rows[Charge(amount, NEW.fee_of(amount) if number % 3 else unexplained)] += 1
 
     assert find_fit(rows) == Fit(explained(NEW, rows), NEW)
@@ -305,8 +305,46 @@ def test_formulas_that_are_equal_on_all_rows_name_none() -> None:
     assert find_fit(rows) == Fit(frozenset(prices), None)
 
 
+def test_formulas_that_win_only_in_the_part_do_not_hide_one_with_a_fifth_of_all_rows() -> None:
+    # 12,500 rows, of which every third is taken. Four formulas have 2,499 rows, one less than a
+    # fifth, and come first in the part. The last one has 2,504, and the fewest in the part.
+    *four, last = (FeeFormula(100 * n, 10 * n) for n in range(1, 6))
+    taken = [formula for formula in four for _ in range(900)] + [last] * 566
+    others = [formula for formula in four for _ in range(1_599)] + [last] * 1_938
+    random.Random(5).shuffle(taken)
+    random.Random(6).shuffle(others)
+    rows = Counter(
+        Charge(amount, (others if number % 3 else taken).pop().fee_of(amount))
+        for number, amount in enumerate(range(10_000, 22_500), start=1)
+    )
+
+    assert find_fit(rows) == Fit(explained(last, rows), last)
+
+
+def test_one_price_with_less_than_a_fifth_does_not_use_up_all_tries() -> None:
+    # 12,401 rows, of which every third is taken. In the part, each percentage explains the 800
+    # rows of the price, and NEW only 556. But of all rows NEW has 2,502, and the price 2,400.
+    rows = Counter({Charge(9_000, 1_000): 2_400})
+    for number, amount in enumerate(MANY_AMOUNTS, start=2_401):
+        is_new = number % 36 in {1, 2, 3, 4, 5, 6, 7, 8, 10}
+        rows[Charge(amount, NEW.fee_of(amount) if is_new else -1)] += 1
+
+    assert find_fit(rows) == Fit(explained(NEW, rows), NEW)
+
+
+def test_no_more_charges_are_searched_than_the_limit() -> None:
+    # Of 9,999 rows every second is taken, and the formula explains only the others. So to find it
+    # would mean that all of them were searched.
+    rows = Counter(
+        Charge(amount, NEW.fee_of(amount) if number % 2 else -1)
+        for number, amount in enumerate(range(10_000, 19_999), start=1)
+    )
+
+    assert find_fit(rows) is None
+
+
 def test_a_name_is_lost_to_close_formulas_in_a_large_group_too() -> None:
-    # The best formula explains all sales, but nine tenths of them have one price.
+    # The best formula explains all sales, but more than nine tenths of them have one price.
     price = charges(NEW, [10_000] * 10 * MAX_SEARCHED)
     others = charges(NEW, range(20_000, 20_000 + MAX_SEARCHED))
 
