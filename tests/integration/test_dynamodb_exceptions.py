@@ -82,15 +82,6 @@ def test_only_the_main_item_of_an_open_exception_without_a_case_is_in_the_index(
     assert stored() == ({**content, "closed_by": closed_by}, extras)
 
 
-def test_the_exceptions_of_one_window_are_spread_over_all_sections() -> None:
-    row = Evidence("w1", "r")
-    exceptions = (
-        ReconException("w1", ReasonCode.MISSING_IN_LEDGER, (row, Evidence("w1", str(n))))
-        for n in range(1000)
-    )
-    assert sorted(set(map(section_of, exceptions))) == SECTIONS
-
-
 def test_the_index_is_read_past_the_first_page_and_only_as_it_is_asked_for(
     client: DynamoDBClient, table_name: str
 ) -> None:

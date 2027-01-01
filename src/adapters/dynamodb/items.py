@@ -172,13 +172,13 @@ def from_exception(e: ReconException) -> list[Item]:
 
 def _without_state(e: ReconException) -> list[Item]:
     """The same items, but they do not say whether the exception is open or closed."""
-    main_key = exception_key(e.exception_id)
+    pk = f"EXC#{e.exception_id}"
     first, *rest = [
         e.evidence[start : start + EVIDENCE_PER_ITEM]
         for start in range(0, len(e.evidence), EVIDENCE_PER_ITEM)
     ] or [()]
     main = {
-        **main_key,
+        **key(pk, "EXC"),
         "window_id": {"S": e.window_id},
         "reason": {"S": e.reason},
         "evidence": _from_evidence_list(first),
@@ -186,7 +186,7 @@ def _without_state(e: ReconException) -> list[Item]:
     if rest:
         main["extra_items"] = {"N": str(len(rest))}
     extras = [
-        {**main_key, "sk": {"S": f"EVIDENCE#{number:05}"}, "evidence": _from_evidence_list(chunk)}
+        {**key(pk, f"EVIDENCE#{number:05}"), "evidence": _from_evidence_list(chunk)}
         for number, chunk in enumerate(rest, start=1)
     ]
     return [*extras, main]

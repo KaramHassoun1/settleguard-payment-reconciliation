@@ -151,8 +151,9 @@ it into a case removes the entry. Estimated for `eu-north-1`:
 
 This takes one write unit for each entry added or removed, as
 [AWS describes it](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.html), at
-$0.669 for a million. AWS does not say there whether a write in a transaction counts twice for an
-index too, as it does for the table. If so, it is double. CloudWatch
+$0.67 for a million, from the AWS price list of December 2026. AWS does not say on that page whether
+a write in a transaction counts twice for an index too, as it does for the table. If so, it is
+double. CloudWatch
 [counts an index apart from its table](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/metrics-dimensions.html),
 so the write units that the [AWS check](#4-check-it-with-1000-rows) reports leave these out.
 
