@@ -1,4 +1,7 @@
-"""Conditional transactions that are retried while they compete with others or are throttled."""
+"""Conditional transactions that are retried while they compete with others or are throttled.
+
+`batches.py` shares MAX_ATTEMPTS and `delay_after`, for the keys that DynamoDB leaves unread.
+"""
 
 from __future__ import annotations
 
@@ -64,10 +67,15 @@ def transact(
                 raise
             if attempt == MAX_ATTEMPTS:
                 raise
-        # The jitter keeps competing writers from meeting again.
-        jitter = random.uniform(1, 2)  # noqa: S311 - not a secret
-        sleep(min(MAX_DELAY_SECONDS, FIRST_DELAY_SECONDS * 2 ** (attempt - 1)) * jitter)
+        sleep(delay_after(attempt))
         attempt += 1
+
+
+def delay_after(attempt: int) -> float:
+    """The seconds to wait after an attempt, which grow with its number. The first has number 1."""
+    # The jitter keeps competing writers from meeting again.
+    jitter = random.uniform(1, 2)  # noqa: S311 - not a secret
+    return min(MAX_DELAY_SECONDS, FIRST_DELAY_SECONDS * 2 ** (attempt - 1)) * jitter
 
 
 def _is_temporary(error: ClientError, codes: list[str]) -> bool:

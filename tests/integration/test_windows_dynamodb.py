@@ -265,8 +265,11 @@ def client_that_reads_one_item_per_page() -> tuple[DynamoDBClient, list[tuple[st
     def one_item_per_page(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
         if model.name in ("TransactWriteItems", "PutItem"):
             return
-        # DynamoDB Local always returns the latest data, so the requests are checked instead.
-        reads.append((model.name, params.get("ConsistentRead", False)))
+        # DynamoDB Local always returns the latest data, so the requests are checked instead. A
+        # batch says it for each table.
+        requests = params.get("RequestItems", {"": params}).values()
+        consistent = all(request.get("ConsistentRead", False) for request in requests)
+        reads.append((model.name, consistent))
         if model.name == "Query":
             params["Limit"] = 1
 
@@ -299,6 +302,18 @@ def test_fact_reads_are_consistent_and_cover_every_page(table_name: str) -> None
     assert (len(rows), set(rows)) == (len(data.rows), set(data.rows))
     assert total <= len(reads) <= total + 16
     assert set(reads) == {("Query", True)}
+
+
+def test_facts_are_looked_up_consistently(table_name: str) -> None:
+    client, reads = client_that_reads_one_item_per_page()
+    facts = DynamoFactStore(client, table_name)
+    expected = {fact.evidence: fact for fact in facts_of(generate(1, 30))}
+    for fact in expected.values():
+        facts.add(fact)
+
+    reads.clear()
+    assert facts.facts_of(expected.keys()) == expected
+    assert reads == [("BatchGetItem", True)]
 
 
 def test_counting_receives_no_facts(table_name: str) -> None:

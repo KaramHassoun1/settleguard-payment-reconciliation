@@ -1,7 +1,7 @@
 """In-memory ports with the same rules as the real adapters, and helpers for any port."""
 
 from collections import defaultdict, deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import replace
 from datetime import date
 from threading import Lock
@@ -11,8 +11,10 @@ from application.parts import Part
 from application.ports import (
     AddResult,
     Calendar,
+    CardFinder,
     ExceptionWriter,
     Fact,
+    FactFinder,
     FactReader,
     FactRecorder,
     LedgerReader,
@@ -32,7 +34,14 @@ from application.use_cases.record_fact import RecordFact
 from application.waiting import section_of
 from domain.digest import ledger_digest
 from domain.errors import FactConflict
-from domain.events import Event, Notice, PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import (
+    Event,
+    Evidence,
+    Notice,
+    PaymentCaptured,
+    SettlementRow,
+    WindowClosed,
+)
 from domain.journal import Entry
 from domain.matching import ReconException
 from domain.payments import Card, Change, Closing
@@ -42,7 +51,9 @@ from synthetic.generator import Dataset
 WINDOW_DATE = date(2027, 1, 1)
 
 
-class InMemoryLedger(PaymentCards, RowKeeper, WaitingList, ExceptionWriter, LedgerReader):
+class InMemoryLedger(
+    PaymentCards, CardFinder, RowKeeper, WaitingList, ExceptionWriter, LedgerReader
+):
     def __init__(self) -> None:
         self._lock = Lock()
         self._entries: dict[str, Entry] = {}
@@ -55,6 +66,10 @@ class InMemoryLedger(PaymentCards, RowKeeper, WaitingList, ExceptionWriter, Ledg
     def card(self, payment_ref: str) -> Card:
         with self._lock:
             return self._cards.get(payment_ref, Card(payment_ref))
+
+    def cards_of(self, payment_refs: Collection[str]) -> dict[str, Card]:
+        with self._lock:
+            return {ref: self._cards.get(ref, Card(ref)) for ref in payment_refs}
 
     def apply(self, change: Change) -> bool:
         with self._lock:
@@ -146,7 +161,7 @@ class InMemoryLedger(PaymentCards, RowKeeper, WaitingList, ExceptionWriter, Ledg
             return list(self._closed.values())
 
 
-class InMemoryFactStore(FactRecorder, WindowState, FactReader, PartProgress):
+class InMemoryFactStore(FactRecorder, WindowState, FactReader, FactFinder, PartProgress):
     def __init__(self) -> None:
         self._lock = Lock()
         self._facts: defaultdict[str, dict[str, Fact]] = defaultdict(dict)
@@ -182,6 +197,11 @@ class InMemoryFactStore(FactRecorder, WindowState, FactReader, PartProgress):
             [capture for capture in captures if part.holds(capture.payment_ref)],
             [row for row in rows if part.holds(row.payment_ref)],
         )
+
+    def facts_of(self, evidence: Collection[Evidence]) -> dict[Evidence, Fact]:
+        with self._lock:
+            found = {e: self._facts[e.window_id].get(e.event_id) for e in evidence}
+        return {e: fact for e, fact in found.items() if fact is not None}
 
     def closed_window(self, window_id: str) -> WindowClosed | None:
         with self._lock:

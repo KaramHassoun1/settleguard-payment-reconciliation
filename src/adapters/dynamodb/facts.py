@@ -10,23 +10,25 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
+from adapters.dynamodb.batches import get_items
 from adapters.dynamodb.items import from_fields, to_capture, to_row
 from adapters.dynamodb.transactions import Item, transact
 from application.parts import Part, bucket_of
 from application.ports import (
     AddResult,
     Fact,
+    FactFinder,
     FactReader,
     FactRecorder,
     PartProgress,
     WindowState,
 )
 from domain.errors import FactConflict
-from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import Evidence, PaymentCaptured, SettlementRow, WindowClosed
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient
@@ -39,7 +41,7 @@ SHARDS = 16
 GATES = 99
 
 
-class DynamoFactStore(FactRecorder, WindowState, FactReader, PartProgress):
+class DynamoFactStore(FactRecorder, WindowState, FactReader, FactFinder, PartProgress):
     def __init__(
         self,
         client: DynamoDBClient,
@@ -54,7 +56,7 @@ class DynamoFactStore(FactRecorder, WindowState, FactReader, PartProgress):
     def add(self, fact: Fact) -> AddResult:
         # Looked up first, because closing a window needs all of its gates at once, and repeated
         # facts that kept checking them would hold it up.
-        stored = self._get(_fact_key(fact))
+        stored = self._get(_fact_key(fact.evidence))
         if stored is not None:
             return _check_repeat(stored, fact)
         gate_is_absent: TransactWriteItemTypeDef = {
@@ -99,6 +101,11 @@ class DynamoFactStore(FactRecorder, WindowState, FactReader, PartProgress):
             FilterExpression="ref_bucket BETWEEN :first AND :last",
         )
         return _by_kind(_items(pages))
+
+    def facts_of(self, evidence: Collection[Evidence]) -> dict[Evidence, Fact]:
+        keys = [_fact_key(e) for e in evidence]
+        items = get_items(self._client, self._table, keys, self._sleep)
+        return {fact.evidence: fact for fact in map(_to_fact, items)}
 
     def closed_window(self, window_id: str) -> WindowClosed | None:
         item = self._get(_window_key(window_id))
@@ -201,17 +208,17 @@ def _window_key(window_id: str) -> dict[str, Any]:
     return {"pk": {"S": _window_partition(window_id)}, "sk": {"S": "WINDOW"}}
 
 
-def _fact_key(fact: Fact) -> dict[str, Any]:
+def _fact_key(evidence: Evidence) -> dict[str, Any]:
     return {
-        "pk": {"S": _partition(fact.window_id, _shard(fact.event_id))},
+        "pk": {"S": _partition(evidence.window_id, _shard(evidence.event_id))},
         # The same key for both kinds, so that a capture and a row cannot share an event ID.
-        "sk": {"S": f"FACT#{fact.event_id}"},
+        "sk": {"S": f"FACT#{evidence.event_id}"},
     }
 
 
 def _from_fact(fact: Fact) -> Item:
     return {
-        **_fact_key(fact),
+        **_fact_key(fact.evidence),
         "kind": {"S": "capture" if isinstance(fact, PaymentCaptured) else "row"},
         # What a part of a window is selected by. The name `bucket` is reserved in DynamoDB.
         "ref_bucket": {"N": str(bucket_of(fact.payment_ref))},

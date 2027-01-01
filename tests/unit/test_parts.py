@@ -6,7 +6,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from application.parts import BUCKETS, Part, bucket_of, split
+from application.parts import BUCKETS, Part, all_posted, bucket_of, split
 from domain.events import (
     MAX_ID_BYTES,
     Event,
@@ -97,6 +97,46 @@ def test_a_part_needs_a_window_id_that_an_event_can_have(
 
 def test_the_longest_window_id_is_accepted() -> None:
     assert Part("é" * (MAX_ID_BYTES // 2), 0, 1).window_id == "é" * (MAX_ID_BYTES // 2)
+
+
+@pytest.mark.parametrize(
+    ("posted", "whole"),
+    [
+        pytest.param([], False, id="nothing"),
+        pytest.param([(0, 1)], True, id="in one go"),
+        pytest.param([(0, 2)], False, id="half"),
+        pytest.param([(0, 2), (0, 2)], False, id="the same half twice"),
+        pytest.param([(0, 2), (1, 3)], False, id="parts of two splits"),
+        # Every number from 0 to 2 is there, but no split has all of its own.
+        pytest.param([(0, 2), (1, 3), (2, 3)], False, id="most of two splits"),
+        pytest.param([(0, 2), (1, 2), (0, 3)], True, id="one of two splits"),
+    ],
+)
+def test_a_window_is_posted_whole_once_one_split_is_complete(
+    posted: list[tuple[int, int]], whole: bool
+) -> None:
+    assert all_posted([Part("w1", index, count) for index, count in posted]) is whole
+
+
+def test_every_part_of_a_split_is_needed() -> None:
+    parts = split(WindowClosed("close", "w1", 40, 0, WINDOW_DATE), facts_per_part=1)
+    assert all_posted(parts)
+    for missing in parts:
+        assert not all_posted([part for part in parts if part != missing])
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        # Two whole ones, two halves that only look like a whole, and two parts that do not.
+        [Part("w1", 0, 1), Part("w2", 0, 1)],
+        [Part("w1", 0, 2), Part("w2", 1, 2)],
+        [Part("w1", 0, 3), Part("w2", 1, 3)],
+    ],
+)
+def test_parts_of_two_windows_are_refused(parts: list[Part]) -> None:
+    with pytest.raises(ValueError, match="more than one window: w1, w2"):
+        all_posted(parts)
 
 
 @given(deliveries(), st.integers(1, 50))

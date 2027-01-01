@@ -1,13 +1,13 @@
 """What the use cases need from the outside world."""
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum, auto
 from typing import Protocol
 
 from application.parts import Part
-from domain.events import Notice, PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import Evidence, Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
 from domain.payments import Card, Change, Closing
@@ -70,6 +70,12 @@ class FactReader(Protocol):
         ...
 
 
+class FactFinder(Protocol):
+    def facts_of(self, evidence: Collection[Evidence]) -> dict[Evidence, Fact]:
+        """The facts that the evidence names, from any window. What is not stored is left out."""
+        ...
+
+
 class PartProgress(Protocol):
     def mark_posted(self, part: Part) -> None:
         """Record that everything in the part is in the ledger. Again changes nothing."""
@@ -96,6 +102,12 @@ class PaymentCards(Protocol):
         what refuses it can be its own first write, which looks like that of another. So the caller
         reads the card again after False, and goes by what it says.
         """
+        ...
+
+
+class CardFinder(Protocol):
+    def cards_of(self, payment_refs: Collection[str]) -> dict[str, Card]:
+        """The latest card of each payment, or one with revision 0 if none is stored."""
         ...
 
 

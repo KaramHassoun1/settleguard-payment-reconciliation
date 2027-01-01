@@ -57,7 +57,7 @@ def start_day(
 def close_window(
     facts: AnyFactStore, ledger: AnyLedger, workers: int = 8, calendar: Calendar | None = None
 ) -> CloseWindow:
-    return CloseWindow(facts, facts, post_facts(ledger, workers, calendar))
+    return CloseWindow(facts, facts, facts, post_facts(ledger, workers, calendar))
 
 
 def close_in_parts(

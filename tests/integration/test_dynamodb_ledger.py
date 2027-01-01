@@ -13,6 +13,7 @@ from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from adapters.dynamodb.client import make_client
+from adapters.dynamodb.items import from_card
 from adapters.dynamodb.ledger import DynamoLedger
 from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import capture_entry
@@ -30,7 +31,7 @@ from domain.refs import make_ref
 from tests.assembly import post_facts
 from tests.contention import ContendedClient
 from tests.fakes import contents, digest_of
-from tests.faults import FaultyClient, cancelled, client_error
+from tests.faults import AnswersInPieces, FaultyClient, cancelled, client_error
 
 pytestmark = pytest.mark.db
 
@@ -45,8 +46,19 @@ LOST_RESPONSE = ReadTimeoutError(endpoint_url="http://127.0.0.1:18000")
 WRITES = {"PutItem", "TransactWriteItems"}
 
 
-def ledger_on(faulty: FaultyClient, table: str, sleeps: list[float]) -> DynamoLedger:
+def ledger_on(
+    faulty: FaultyClient | AnswersInPieces, table: str, sleeps: list[float]
+) -> DynamoLedger:
     return DynamoLedger(cast(DynamoDBClient, faulty), table, sleep=sleeps.append)
+
+
+def assert_grow_to_the_longest(sleeps: list[float]) -> None:
+    """The delays double up to 1.28 s, and each is then made up to twice as long."""
+    shortest = [0.02, 0.04, 0.08, 0.16, 0.32, 0.64, *[1.28] * 5]
+    for delay, least in zip(sleeps, shortest, strict=True):
+        assert least <= delay <= 2 * least
+    # Also the longest ones differ, so that competing writers do not meet again.
+    assert len(set(sleeps)) == len(sleeps)
 
 
 @pytest.mark.parametrize(
@@ -81,12 +93,7 @@ def test_contention_that_never_ends_is_raised_after_twelve_attempts(
     assert raised.value is fault
     assert (faulty.calls, len(sleeps)) == (12, 11)
     assert ledger.entries() == []
-    # The delays double up to 1.28 s, and each is then made up to twice as long.
-    shortest = [0.02, 0.04, 0.08, 0.16, 0.32, 0.64, *[1.28] * 5]
-    for delay, least in zip(sleeps, shortest, strict=True):
-        assert least <= delay <= 2 * least
-    # Also the longest ones differ, so that competing writers do not meet again.
-    assert len(set(sleeps)) == len(sleeps)
+    assert_grow_to_the_longest(sleeps)
 
 
 @pytest.mark.parametrize(
@@ -117,7 +124,10 @@ def client_that_records(reads: list[Read]) -> DynamoDBClient:
 
     def record(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
         if model.name not in WRITES:
-            reads.append((model.name, params.get("ConsistentRead", False), params.get("Limit")))
+            # A batch says it for each table.
+            requests = params.get("RequestItems", {"": params}).values()
+            consistent = all(request.get("ConsistentRead", False) for request in requests)
+            reads.append((model.name, consistent, params.get("Limit")))
 
     client = make_client()
     client.meta.events.register("before-parameter-build.dynamodb", record)
@@ -138,13 +148,14 @@ def test_every_read_is_strongly_consistent_and_limits_its_pages(table_name: str)
     ("read", "expected"),
     [
         (lambda ledger: ledger.card(REF), [("GetItem", True, None)]),
+        (lambda ledger: ledger.cards_of([REF]), [("BatchGetItem", True, None)]),
         (lambda ledger: ledger.kept_rows(REF, "w1"), [("Query", True, None)]),
         (lambda ledger: list(ledger.waiting_since(0, JAN_1)), [("Query", True, None)]),
         (lambda ledger: ledger.waiting(), [("Query", True, None)] * 16),
         (lambda ledger: ledger.cards(), [("Scan", True, 5000)]),
         (lambda ledger: ledger.closed_exceptions(), [("Scan", True, 5000)]),
     ],
-    ids=["card", "kept-rows", "section", "waiting-list", "cards", "closed-exceptions"],
+    ids=["card", "cards-of", "kept-rows", "section", "waiting-list", "cards", "closed-exceptions"],
 )
 def test_every_read_of_cards_and_lists_is_strongly_consistent(
     table_name: str, read: Callable[[DynamoLedger], object], expected: list[Read]
@@ -169,6 +180,74 @@ def test_reads_go_past_the_first_page(client: DynamoDBClient, table_name: str) -
     assert "LastEvaluatedKey" in client.scan(TableName=table_name)
     assert sorted(ledger.entries(), key=lambda e: e.entry_id) == big
     assert ledger.payment_statuses() == {capture.payment_ref: "CAPTURED" for capture in captures}
+
+
+def store_cards(client: DynamoDBClient, table: str, count: int, windows: int) -> dict[str, Card]:
+    """Cards that have noted `windows` windows each, by their references."""
+    noted = frozenset(f"{n:04}".ljust(128, "x") for n in range(windows))
+    cards = [Card(make_ref(number), revision=1, noted_windows=noted) for number in range(count)]
+    for card in cards:
+        client.put_item(TableName=table, Item=from_card(card))
+    return {card.payment_ref: card for card in cards}
+
+
+def test_keys_that_a_batch_leaves_unread_are_asked_for_again(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    cards = store_cards(client, table_name, count=250, windows=1)
+    reads: list[Read] = []
+    pieces, sleeps = AnswersInPieces(client_that_records(reads), size=40), list[float]()
+
+    assert ledger_on(pieces, table_name, sleeps).cards_of(list(cards)) == cards
+
+    # Three batches, and only what is left of each is asked for again.
+    assert sorted(pieces.requests) == sorted([100, 60, 20, 100, 60, 20, 50, 10])
+    assert set(reads) == {("BatchGetItem", True, None)}
+    # Each batch waits by itself: all three once, and two of them a second time, for longer.
+    assert len(sleeps) == 5
+    assert min(sleeps) >= 0.02
+    assert sum(delay > 0.04 for delay in sleeps) == 2
+    assert max(sleeps) <= 0.08
+
+
+def test_keys_that_stay_unread_are_an_error_after_twelve_attempts(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    pieces, sleeps = AnswersInPieces(client, size=0), list[float]()
+    with pytest.raises(RuntimeError, match="1 of 1 keys"):
+        ledger_on(pieces, table_name, sleeps).cards_of([REF])
+    assert pieces.requests == [1] * 12
+    assert_grow_to_the_longest(sleeps)
+
+
+def test_cards_that_are_too_large_for_one_response_are_all_read(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    # About 23 MB. Like AWS, DynamoDB Local answers with 16 MB at most.
+    cards = store_cards(client, table_name, count=60, windows=2900)
+    sleeps: list[float] = []
+    ledger = DynamoLedger(client, table_name, sleep=sleeps.append)
+    assert ledger.cards_of(list(cards)) == cards
+    assert len(sleeps) == 1
+
+
+class MeetingClient:
+    """The real client, except that no batch is read before there are as many as `batches`."""
+
+    def __init__(self, client: DynamoDBClient, batches: int) -> None:
+        self._client = client
+        self._met = Barrier(batches)
+
+    def batch_get_item(self, **request: Any) -> Any:
+        self._met.wait(timeout=5)
+        return self._client.batch_get_item(**request)
+
+
+def test_eight_batches_are_read_at_once(client: DynamoDBClient, table_name: str) -> None:
+    meeting = MeetingClient(client, batches=8)
+    ledger = DynamoLedger(cast(DynamoDBClient, meeting), table_name)
+    refs = [make_ref(number) for number in range(800)]
+    assert ledger.cards_of(refs) == {ref: Card(ref) for ref in refs}
 
 
 def exception_with(ids: int) -> ReconException:

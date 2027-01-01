@@ -46,7 +46,7 @@ def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:
     calendar, flag = DynamoCalendar(client, table), FlagPayment(ledger)
     # One thread, so that the nth call is the same write on every run.
     post_facts = PostFacts(ReconcilePayment(ledger, ledger, ledger), flag, calendar, workers=1)
-    close_window = CloseWindow(facts, facts, post_facts)
+    close_window = CloseWindow(facts, facts, facts, post_facts)
     start_day = StartDay(calendar, FlagSection(ledger, flag, workers=1))
     record_notice = RecordNotice(DynamoNotices(client, table))
     handle_event = HandleEvent(RecordFact(facts), record_notice, close_window, start_day)

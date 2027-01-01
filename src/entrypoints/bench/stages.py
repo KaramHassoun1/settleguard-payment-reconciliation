@@ -117,7 +117,10 @@ def close(stores: Stores, event: WindowClosed, facts_per_part: int | None) -> Ti
     outbox = Outbox()
     close_seconds = 0.0
     if facts_per_part is None:
-        closed = CloseWindow(windows=facts, facts=facts, post_facts=post_facts)(event)
+        close_window = CloseWindow(
+            windows=facts, facts=facts, progress=facts, post_facts=post_facts
+        )
+        closed = close_window(event)
     else:
         close_in_parts = CloseInParts(
             windows=facts, progress=facts, parts=outbox, facts_per_part=facts_per_part

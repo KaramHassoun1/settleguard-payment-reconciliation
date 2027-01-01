@@ -81,6 +81,27 @@ def test_a_payment_that_nothing_is_known_of_has_an_empty_card(ledger: AnyLedger)
     assert ledger.cards() == []
 
 
+def test_hundreds_of_cards_are_read_by_their_references(ledger: AnyLedger) -> None:
+    refs = [make_ref(number) for number in range(250)]
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda ref: wait_since(ledger, ref, JAN_1), refs))
+    unasked, *asked = refs
+    unknown = make_ref(250)
+
+    cards = ledger.cards_of([*asked, unknown])
+
+    stored = {card.payment_ref: card for card in ledger.cards()}
+    assert stored.pop(unasked).revision == 1
+    assert cards == {**stored, unknown: Card(unknown)}
+
+
+def test_references_can_be_repeated_unknown_or_empty(ledger: AnyLedger) -> None:
+    card = apply(ledger, capture)
+    assert ledger.cards_of([REF] * 3) == {REF: card}
+    assert ledger.cards_of({make_ref(2)}) == {make_ref(2): Card(make_ref(2))}
+    assert ledger.cards_of([]) == {}
+
+
 @pytest.mark.parametrize(
     "steps",
     [
