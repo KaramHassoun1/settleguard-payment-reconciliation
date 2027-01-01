@@ -13,7 +13,7 @@ from application.waiting import section_of
 from domain.events import Evidence, Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry, Line
 from domain.matching import ReasonCode, ReconException
-from domain.payments import Awaiting, Card, Closing
+from domain.payments import Awaiting, Card, CaseRef, Closing
 
 # An exception lists every event behind it, which can be more than one item holds (400 KB).
 EVIDENCE_PER_ITEM = 1000
@@ -83,6 +83,8 @@ def from_card(card: Card) -> Item:
         item["awaiting"] = {"S": card.awaiting}
     if card.settled_by is not None:
         item["settled_by"] = _from_evidence(card.settled_by)
+    if card.case is not None:
+        item["case"] = {"N": str(card.case)}
     if card.noted_windows:
         item["noted_windows"] = {"SS": sorted(card.noted_windows)}
     return item
@@ -97,6 +99,7 @@ def to_card(item: Item) -> Card:
         status=item["status"]["S"] if "status" in item else None,
         awaiting=Awaiting(item["awaiting"]["S"]) if "awaiting" in item else None,
         settled_by=_to_evidence(item["settled_by"]) if "settled_by" in item else None,
+        case=int(item["case"]["N"]) if "case" in item else None,
         noted_windows=frozenset(item["noted_windows"]["SS"] if "noted_windows" in item else ()),
     )
 
@@ -166,7 +169,7 @@ def to_exception(item: Item, evidence: tuple[Evidence, ...]) -> ReconException:
 def from_closing(closing: Closing) -> list[Item]:
     """The items of the exception, in the same order. The main item says what closed it."""
     *extras, main = from_exception(closing.exception)
-    return [*extras, {**main, "closed_by": _from_evidence(closing.closed_by)}]
+    return [*extras, {**main, "closed_by": _from_closer(closing.closed_by)}]
 
 
 def is_closed(main: Item) -> bool:
@@ -174,7 +177,19 @@ def is_closed(main: Item) -> bool:
 
 
 def to_closing(item: Item, evidence: tuple[Evidence, ...]) -> Closing:
-    return Closing(to_exception(item, evidence), closed_by=_to_evidence(item["closed_by"]))
+    return Closing(to_exception(item, evidence), closed_by=_to_closer(item["closed_by"]))
+
+
+def _from_closer(closer: Evidence | CaseRef) -> Item:
+    if isinstance(closer, CaseRef):
+        return {"M": {"case": {"N": str(closer.number)}}}
+    return _from_evidence(closer)
+
+
+def _to_closer(attribute: Item) -> Evidence | CaseRef:
+    if "case" in attribute["M"]:
+        return CaseRef(int(attribute["M"]["case"]["N"]))
+    return _to_evidence(attribute)
 
 
 def _from_evidence(e: Evidence) -> Item:

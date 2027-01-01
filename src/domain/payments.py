@@ -11,7 +11,8 @@ from enum import StrEnum
 from domain.errors import PostingConflict
 from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import STATUS_CHANGES, Entry, capture_entry, settlement_entry
-from domain.matching import Match, ReconException, missing_in_settlement
+from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.money import amount_text
 
 _CAPTURED = STATUS_CHANGES["capture"][1]
 _SETTLED = STATUS_CHANGES["settlement"][1]
@@ -37,6 +38,7 @@ class Card:
     # None before the capture, and once a row has come, right or wrong.
     awaiting: Awaiting | None = None
     settled_by: Evidence | None = None
+    case: int | None = None  # the case whose approval settled the payment, if one did
     noted_windows: frozenset[str] = frozenset()  # brought rows before the capture
 
     @property
@@ -46,11 +48,18 @@ class Card:
 
 
 @dataclass(frozen=True, slots=True)
+class CaseRef:
+    """Names a case that a person approved."""
+
+    number: int
+
+
+@dataclass(frozen=True, slots=True)
 class Closing:
-    """The end of an exception, and the event that brought it."""
+    """The end of an exception, and the event or the case that brought it."""
 
     exception: ReconException
-    closed_by: Evidence
+    closed_by: Evidence | CaseRef
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +70,7 @@ class Change:
     after: Card
     entry: Entry | None = None
     opens: ReconException | None = None
-    closes: Closing | None = None
+    closes: tuple[Closing, ...] = ()
 
 
 def capture_payment(
@@ -95,16 +104,47 @@ def note_window(card: Card, window_id: str) -> Change:
 
 def settle(card: Card, match: Match) -> Change:
     """Post the settlement, whether or not the payment was still waiting for it."""
-    if card.status != _CAPTURED:
-        raise _conflict(card, "only a captured payment can be settled")
-    if card.capture != match.capture:
-        raise _conflict(card, f"its capture is not {match.capture.evidence}")
+    _require_unsettled(card, match.capture)
     row = match.row.evidence
-    after = replace(
-        card, revision=card.revision + 1, status=_SETTLED, awaiting=None, settled_by=row
-    )
     return Change(
-        card, after, entry=settlement_entry(match), closes=_end_overdue(card, match.capture, row)
+        card,
+        _settled(card, row),
+        entry=settlement_entry(match),
+        closes=_end_overdue(card, match.capture, row),
+    )
+
+
+def settle_in_case(
+    card: Card,
+    capture: PaymentCaptured,
+    row: SettlementRow,
+    exception: ReconException,
+    case: CaseRef,
+) -> Change:
+    """Post the settlement with the fee on the row, because a person approved the case.
+
+    `exception` is the open one of the row, a `fee_mismatch` or a `garbled_reference`. Only a
+    garbled row may name another reference than the card. Whether it stands for this sale is for
+    the caller to check. The case closes the exception, and that of an overdue payment too.
+
+    Raises PostingConflict also if the row does not add up, and ValueError also if the exception
+    does not name the row.
+    """
+    _require_same_payment(card, capture)
+    if exception.reason is not ReasonCode.GARBLED_REFERENCE:
+        _require_same_payment(card, row)
+    if row.evidence not in exception.evidence:
+        raise ValueError(
+            f"{exception.exception_id} does not name the row {row.event_id!r} "
+            f"of window {row.window_id!r}"
+        )
+    _require_unsettled(card, capture)
+    _require_sums(card, capture, row)
+    return Change(
+        card,
+        replace(_settled(card, row.evidence), case=case.number),
+        entry=settlement_entry(Match(capture, replace(row, payment_ref=card.payment_ref))),
+        closes=(Closing(exception, case), *_end_overdue(card, capture, case)),
     )
 
 
@@ -132,11 +172,44 @@ def _require_same_payment(card: Card, event: PaymentCaptured | SettlementRow) ->
         )
 
 
-def _end_overdue(card: Card, capture: PaymentCaptured, row: Evidence) -> Closing | None:
+def _require_unsettled(card: Card, capture: PaymentCaptured) -> None:
+    if card.status != _CAPTURED:
+        raise _conflict(card, "only a captured payment can be settled")
+    if card.capture != capture:
+        raise _conflict(
+            card, f"its capture is not {capture.event_id!r} of window {capture.window_id!r}"
+        )
+
+
+def _require_sums(card: Card, capture: PaymentCaptured, row: SettlementRow) -> None:
+    """The fee may be another one than expected, but the row has to add up to the sale."""
+    if row.currency != capture.currency:
+        raise _conflict(card, f"the row is in {row.currency}, and the sale in {capture.currency}")
+    sale, gross, fee, net = (
+        amount_text(minor, capture.currency)
+        for minor in (capture.amount_minor, row.gross_minor, row.fee_minor, row.net_minor)
+    )
+    if row.gross_minor != capture.amount_minor:
+        raise _conflict(card, f"the row is for {gross}, and the sale for {sale}")
+    if not 0 <= row.fee_minor <= row.gross_minor:
+        raise _conflict(card, f"the fee of the row is {fee}, and not between 0 and {gross}")
+    if row.net_minor != row.gross_minor - row.fee_minor:
+        raise _conflict(
+            card, f"the net amount of the row is {net}, and not {gross} minus the fee of {fee}"
+        )
+
+
+def _settled(card: Card, row: Evidence) -> Card:
+    return replace(card, revision=card.revision + 1, status=_SETTLED, awaiting=None, settled_by=row)
+
+
+def _end_overdue(
+    card: Card, capture: PaymentCaptured, closed_by: Evidence | CaseRef
+) -> tuple[Closing, ...]:
     """Closes what `flag_overdue` opened. Built from the same capture, so it has the same ID."""
     if card.awaiting is not Awaiting.OVERDUE:
-        return None
-    return Closing(missing_in_settlement(capture), closed_by=row)
+        return ()
+    return (Closing(missing_in_settlement(capture), closed_by),)
 
 
 def _conflict(card: Card, problem: str) -> PostingConflict:

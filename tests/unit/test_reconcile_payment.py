@@ -14,10 +14,11 @@ from application.ports import Fact
 from domain.errors import PostingConflict
 from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import capture_entry, settlement_entry
-from domain.matching import Match, ReasonCode, ReconException
-from domain.payments import Closing, flag_overdue
+from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.payments import CaseRef, Closing, flag_overdue, settle_in_case
 from domain.refs import make_ref
 from tests.assembly import post_facts
+from tests.comparing import check_accounts
 from tests.fakes import (
     ForgetfulLedger,
     InMemoryLedger,
@@ -330,6 +331,67 @@ def test_a_refund_line_after_the_settlement_is_an_exception() -> None:
         {REF: "SETTLED"},
         [ReconException("w3", ReasonCode.AMOUNT_MISMATCH, (C1.evidence, refund.evidence))],
     )
+
+
+# After an approval has settled the payment with a row that could not do so by itself
+
+WRONG_FEE = replace(R1, event_id="fee", fee_minor=40, net_minor=960)
+GARBLED_ROW = replace(R1, event_id="garbled", payment_ref="PAY-0000000001-96")
+CASES = pytest.mark.parametrize(
+    ("windows", "overdue"),
+    [
+        pytest.param([SALE, [WRONG_FEE]], False, id="fee"),
+        pytest.param([[WRONG_FEE], SALE], False, id="fee-before-the-sale"),
+        pytest.param([[C1, replace(WRONG_FEE, window_id="w1")]], False, id="fee-in-one-window"),
+        pytest.param([SALE, [GARBLED_ROW]], False, id="garbled"),
+        pytest.param([[GARBLED_ROW], SALE], False, id="garbled-before-the-sale"),
+        pytest.param([SALE, [GARBLED_ROW]], True, id="garbled-and-overdue"),
+    ],
+)
+
+
+def settled_by_case(windows: Sequence[Window], overdue: bool) -> tuple[InMemoryLedger, Evidence]:
+    """The ledger after case 7 has settled the sale, and the row that it did so with."""
+    ledger = InMemoryLedger()
+    post(ledger, *windows)
+    if overdue:
+        assert ledger.apply(flag_overdue(ledger.card(REF)))
+    [row] = [fact for facts in windows for fact in facts if isinstance(fact, SettlementRow)]
+    [exception] = [e for e in ledger.exceptions() if row.evidence in e.evidence]
+    change = settle_in_case(ledger.card(REF), C1, row, exception, CaseRef(7))
+    assert ledger.apply(change)
+
+    settlement = settlement_entry(Match(C1, replace(row, payment_ref=REF)))
+    check(ledger, [capture_entry(C1), settlement], {REF: "SETTLED"})
+    closed = [c.exception for c in ledger.closed_exceptions() if c.closed_by == CaseRef(7)]
+    assert closed == [exception, *([missing_in_settlement(C1)] if overdue else [])]
+    check_accounts(ledger)
+    return ledger, row.evidence
+
+
+@CASES
+def test_posting_every_window_again_after_a_case_changes_nothing(
+    windows: Sequence[Window], overdue: bool
+) -> None:
+    ledger, _ = settled_by_case(windows, overdue)
+    before = contents(ledger)
+    for order in permutations(windows):
+        post(ledger, *order)
+        assert contents(ledger) == before
+
+
+@CASES
+def test_a_correct_payout_after_a_case_is_a_duplicate_of_its_row(
+    windows: Sequence[Window], overdue: bool
+) -> None:
+    ledger, settled_by = settled_by_case(windows, overdue)
+    entries, card = ledger.entries(), ledger.card(REF)
+    for _ in range(2):
+        post(ledger, RIGHT)
+        evidence = (settled_by, RIGHT_ROW.evidence)
+        assert ledger.exceptions() == [ReconException("w3", ReasonCode.DUPLICATE_ROW, evidence)]
+        assert (ledger.entries(), ledger.card(REF)) == (entries, card)
+        check_accounts(ledger)
 
 
 # Repeats, stops and races. Every history below gives one result in any order, so that a window can

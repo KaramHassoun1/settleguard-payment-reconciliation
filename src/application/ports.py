@@ -95,8 +95,8 @@ class PaymentCards(Protocol):
         """Write the change, all of it or nothing. Keeps the waiting list in step with the card.
 
         False if the stored card is no longer `change.before`, or if the entry exists. Also if the
-        exception it opens is there already, or the one it closes is closed. That cannot happen as
-        long as only changes of the card write that exception.
+        exception it opens is there already, or one that it closes is closed. That cannot happen as
+        long as only changes of this card open the first and close the others.
 
         This call writes nothing then, except after a lost response: the change is sent again, and
         what refuses it can be its own first write, which looks like that of another. So the caller

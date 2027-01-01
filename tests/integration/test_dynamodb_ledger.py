@@ -13,19 +13,27 @@ from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from adapters.dynamodb.client import make_client
-from adapters.dynamodb.items import from_card
+from adapters.dynamodb.items import from_card, from_closing
 from adapters.dynamodb.ledger import DynamoLedger
 from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import capture_entry
-from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.matching import (
+    Match,
+    ReasonCode,
+    ReconException,
+    garbled_reference,
+    missing_in_settlement,
+)
 from domain.payments import (
     Card,
+    CaseRef,
     Change,
     Closing,
     capture_payment,
     flag_overdue,
     note_window,
     settle,
+    settle_in_case,
 )
 from domain.refs import make_ref
 from tests.assembly import post_facts
@@ -302,6 +310,74 @@ def test_an_exception_that_lost_an_extra_item_is_an_error(
         ledger.exceptions()
 
 
+def stored_item(client: DynamoDBClient, table: str, pk: str, sk: str) -> dict[str, Any]:
+    key = {"pk": {"S": pk}, "sk": {"S": sk}}
+    return client.get_item(TableName=table, Key=key, ConsistentRead=True)["Item"]
+
+
+def test_a_case_is_stored_by_its_number_on_the_card_and_on_what_it_closed(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    ledger = DynamoLedger(client, table_name)
+    row = replace(LATE, payment_ref="PAY-0000000001-96")
+    garbled = garbled_reference(row)
+    overdue = flag_overdue(CAPTURED.after)
+    for change in (
+        CAPTURED,
+        overdue,
+        settle_in_case(overdue.after, C1, row, garbled, CaseRef(7)),
+    ):
+        assert ledger.apply(change) is True
+
+    assert stored_item(client, table_name, f"PAYMENT#{REF}", "PAYMENT")["case"] == {"N": "7"}
+    for exception in (garbled, missing_in_settlement(C1)):
+        item = stored_item(client, table_name, f"EXC#{exception.exception_id}", "EXC")
+        assert item["closed_by"] == {"M": {"case": {"N": "7"}}}
+
+
+def test_what_was_stored_before_there_were_cases_is_read_and_written_as_before(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    paid = settle(flag_overdue(CAPTURED.after).after, Match(C1, LATE))
+    [closing] = paid.closes
+    row = {"M": {"window_id": {"S": "w9"}, "event_id": {"S": "r1"}}}
+    sale = {"M": {"window_id": {"S": "w1"}, "event_id": {"S": "c1"}}}
+    card: dict[str, Any] = {
+        "pk": {"S": f"PAYMENT#{REF}"},
+        "sk": {"S": "PAYMENT"},
+        "payment_ref": {"S": REF},
+        "revision": {"N": "3"},
+        "capture": {
+            "M": {
+                **sale["M"],
+                "payment_ref": {"S": REF},
+                "amount_minor": {"N": "1000"},
+                "currency": {"S": "USD"},
+                "expected_fee_minor": {"N": "30"},
+            }
+        },
+        "window_date": {"S": "2027-01-01"},
+        "status": {"S": "SETTLED"},
+        "settled_by": row,
+    }
+    exception: dict[str, Any] = {
+        "pk": {"S": f"EXC#{closing.exception.exception_id}"},
+        "sk": {"S": "EXC"},
+        "window_id": {"S": "w1"},
+        "reason": {"S": "missing_in_settlement"},
+        "evidence": {"L": [sale]},
+        "closed_by": row,
+    }
+    for item in (card, exception):
+        client.put_item(TableName=table_name, Item=item)
+
+    ledger = DynamoLedger(client, table_name)
+    assert ledger.card(REF) == paid.after
+    assert ledger.closed_exceptions() == [closing]
+    assert from_card(paid.after) == card
+    assert from_closing(closing) == [exception]
+
+
 CONFLICT, REFUSED = "TransactionConflict", "ConditionalCheckFailed"
 
 
@@ -520,4 +596,4 @@ def test_exceptions_are_written_while_a_change_holds_them(
 
     assert contended.conflicts > 0
     assert ledger.exceptions() == []
-    assert ledger.closed_exceptions() == [paid.closes]
+    assert ledger.closed_exceptions() == list(paid.closes)
