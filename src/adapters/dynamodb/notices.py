@@ -39,6 +39,7 @@ class DynamoNotices(NoticeRecorder, NoticeReader):
     def add(self, notice: Notice) -> bool:
         fields = from_fields(notice)
         actions: list[TransactWriteItemTypeDef] = [
+            # First, because a repeat is recognised by it.
             {
                 "Put": {
                     "TableName": self._table,

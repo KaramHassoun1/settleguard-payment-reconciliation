@@ -149,7 +149,7 @@ class NoticeReader(Protocol):
     def newest(self, first: date | None, last: date | None, limit: int) -> list[Notice]:
         """Up to `limit` notices from `first` to `last`, both included. None leaves that end open.
 
-        The newest day comes first, and within a day the lowest ID.
+        The limit is at least 1. The newest day comes first, and within a day the lowest ID.
         """
         ...
 
