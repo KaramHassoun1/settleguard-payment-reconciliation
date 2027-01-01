@@ -29,7 +29,7 @@ resources that is created and deleted as one. The code is in `infra/cdk`:
 | Stack | Holds |
 |---|---|
 | `settleguard-dev-alerts` | An SNS topic that emails the alarms |
-| `settleguard-dev-storage` | One DynamoDB table |
+| `settleguard-dev-storage` | One DynamoDB table with an index |
 | `settleguard-dev-post-parts`, `settleguard-dev-record-events`, `settleguard-dev-split-files` | One Lambda function each, with its SQS queue, a dead-letter queue, an alarm and a log. The last one also has the S3 bucket for files, and a function of the CDK that empties it when the stack is deleted |
 | `settleguard-budget` | A monthly budget that sends an email when the account spends more than expected. In `eu-north-1` a command makes the budget instead, see [step 2](#2-set-up-the-budget) |
 
@@ -140,6 +140,22 @@ Late payments add the following, estimated in the
 Opening or closing an exception is now a transaction, which costs twice a plain write. For the
 16,026 exceptions of the run above that would be about 1 cent more. The day message and its 16
 sections add next to nothing.
+
+Opening an exception also adds an entry to the index of open exceptions, and closing it or putting
+it into a case removes the entry. Estimated for `eu-north-1`:
+
+| Extra cost of the index | Added | Added and removed |
+|---|---|---|
+| The 16,026 exceptions of the run above | About $0.01 | About $0.02 |
+| 200,000 overdue payments | About $0.13 | About $0.27 |
+
+This takes one write unit for each entry added or removed, as
+[AWS describes it](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.html), at
+$0.67 for a million, from the AWS price list of December 2026. AWS does not say on that page whether
+a write in a transaction counts twice for an index too, as it does for the table. If so, it is
+double. CloudWatch
+[counts an index apart from its table](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/metrics-dimensions.html),
+so the write units that the [AWS check](#4-check-it-with-1000-rows) reports leave these out.
 
 A stack that is deployed but idle costs under $2 a month: checking the queues for messages, three
 alarms and storage. It has no servers, and nothing in it has an hourly price.

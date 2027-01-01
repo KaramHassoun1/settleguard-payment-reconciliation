@@ -3,12 +3,14 @@
 The formats of a capture and a row are here too. The facts of a window use them as well.
 """
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import date
 from typing import Any
 
 from adapters.dynamodb.transactions import Item
+from application.ports import StoredException
 from application.waiting import section_of
 from domain.events import Evidence, Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry, Line
@@ -16,7 +18,16 @@ from domain.matching import ReasonCode, ReconException
 from domain.payments import Awaiting, Card, CaseRef, Closing
 
 # An exception lists every event behind it, which can be more than one item holds (400 KB).
+# `StoredException` shows those in the main item, and its port names this number.
 EVIDENCE_PER_ITEM = 1000
+
+# The index of the exceptions that are open and in no case. Its key is the attribute `open_section`,
+# which only the main items of these have. `infra/cdk` names both as well.
+OPEN_INDEX = "open-exceptions"
+# The values of that attribute. They spread the exceptions, so that no single partition of the index
+# takes all writes of a large window. The sections of the waiting list are others, and have a number
+# of their own.
+OPEN_SECTIONS = tuple(f"OPEN#{number:02}" for number in range(16))
 
 
 def key(pk: str, sk: str) -> dict[str, Any]:
@@ -136,8 +147,31 @@ def from_kept_row(row: SettlementRow) -> Item:
     return {**key(rows_partition(row.payment_ref, row.window_id), row.event_id), **from_fields(row)}
 
 
+def exception_key(exception_id: str) -> dict[str, Any]:
+    """Of the main item."""
+    return key(f"EXC#{exception_id}", "EXC")
+
+
+def exception_id_of(item: Item) -> str:
+    """From the key, which an entry of the index has too."""
+    pk: str = item["pk"]["S"]
+    return pk.removeprefix("EXC#")
+
+
+def open_section_of(exception_id: str) -> str:
+    return OPEN_SECTIONS[hashlib.sha256(exception_id.encode()).digest()[0] % len(OPEN_SECTIONS)]
+
+
 def from_exception(e: ReconException) -> list[Item]:
-    """The items in the order to write them: any extra items, then the main item."""
+    """An open exception in no case, as items in the order to write them: any extra items, then the
+    main item.
+    """
+    *extras, main = _without_state(e)
+    return [*extras, {**main, "open_section": {"S": open_section_of(exception_id_of(main))}}]
+
+
+def _without_state(e: ReconException) -> list[Item]:
+    """The same items, but they do not say whether the exception is open or closed."""
     pk = f"EXC#{e.exception_id}"
     first, *rest = [
         e.evidence[start : start + EVIDENCE_PER_ITEM]
@@ -168,7 +202,7 @@ def to_exception(item: Item, evidence: tuple[Evidence, ...]) -> ReconException:
 
 def from_closing(closing: Closing) -> list[Item]:
     """The items of the exception, in the same order. The main item says what closed it."""
-    *extras, main = from_exception(closing.exception)
+    *extras, main = _without_state(closing.exception)
     return [*extras, {**main, "closed_by": _from_closer(closing.closed_by)}]
 
 
@@ -178,6 +212,15 @@ def is_closed(main: Item) -> bool:
 
 def to_closing(item: Item, evidence: tuple[Evidence, ...]) -> Closing:
     return Closing(to_exception(item, evidence), closed_by=_to_closer(item["closed_by"]))
+
+
+def to_stored_exception(main: Item) -> StoredException:
+    """Without the evidence in the extra items."""
+    return StoredException(
+        exception=to_exception(main, to_evidence_list(main["evidence"])),
+        case=int(main["case"]["N"]) if "case" in main else None,
+        closed_by=_to_closer(main["closed_by"]) if is_closed(main) else None,
+    )
 
 
 def _from_closer(closer: Evidence | CaseRef) -> Item:

@@ -10,10 +10,11 @@ from datetime import date
 from fnmatch import fnmatchcase
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from adapters.dynamodb.client import create_table
 from application.codec import from_json
 from application.waiting import WAITING_DAYS
 from domain.events import DayStarted
@@ -37,6 +38,7 @@ from tests.infra.synthesized import (
 
 if TYPE_CHECKING:
     from aws_cdk.cx_api import CloudAssembly
+    from mypy_boto3_dynamodb import DynamoDBClient
 
 ROOT = Path(__file__).parents[2]
 SRC = ROOT / "src"
@@ -230,16 +232,35 @@ def test_no_vpc_nat_gateway_or_provisioned_capacity(system: SynthesizedStacks) -
     assert table["BillingMode"] == "PAY_PER_REQUEST"
 
 
+class AskedForATable:
+    """Stands in for DynamoDB, and keeps the request for a table."""
+
+    def __init__(self) -> None:
+        self.request: dict[str, Any] = {}
+
+    def create_table(self, **request: Any) -> None:
+        self.request = request
+
+    def get_waiter(self, _: str) -> Any:
+        return self
+
+    def wait(self, **_: Any) -> None: ...
+
+
 def test_the_table_has_the_keys_of_the_adapters(system: SynthesizedStacks) -> None:
+    """And the same index. The CDK may not import the adapters, so both name them."""
     _, table = system.only("AWS::DynamoDB::Table")
-    assert table["KeySchema"] == [
-        {"AttributeName": "pk", "KeyType": "HASH"},
-        {"AttributeName": "sk", "KeyType": "RANGE"},
-    ]
-    assert table["AttributeDefinitions"] == [
-        {"AttributeName": "pk", "AttributeType": "S"},
-        {"AttributeName": "sk", "AttributeType": "S"},
-    ]
+    asked = AskedForATable()
+    create_table(cast("DynamoDBClient", asked), "any")
+    for property in ("KeySchema", "AttributeDefinitions", "GlobalSecondaryIndexes"):
+        assert table[property] == asked.request[property]
+
+
+def test_the_index_holds_only_keys(system: SynthesizedStacks) -> None:
+    # Each write of an entry is paid for by its size, and an exception can have 300 KB.
+    _, table = system.only("AWS::DynamoDB::Table")
+    [index] = table["GlobalSecondaryIndexes"]
+    assert index["Projection"] == {"ProjectionType": "KEYS_ONLY"}
 
 
 def test_every_queue_has_a_dead_letter_queue_that_keeps_messages_for_14_days(

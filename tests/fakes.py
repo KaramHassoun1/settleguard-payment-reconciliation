@@ -6,12 +6,15 @@ from dataclasses import replace
 from datetime import date
 from threading import Lock
 
+from adapters.dynamodb.items import EVIDENCE_PER_ITEM
 from adapters.sqlite.queue import SqliteQueue
 from application.parts import Part
 from application.ports import (
     AddResult,
     Calendar,
     CardFinder,
+    CaseMarks,
+    ExceptionFinder,
     ExceptionWriter,
     Fact,
     FactFinder,
@@ -23,10 +26,12 @@ from application.ports import (
     MessageSender,
     NoticeReader,
     NoticeRecorder,
+    OpenExceptions,
     OutgoingMessage,
     PartProgress,
     PaymentCards,
     RowKeeper,
+    StoredException,
     WaitingList,
     WindowState,
 )
@@ -51,17 +56,92 @@ from synthetic.generator import Dataset
 WINDOW_DATE = date(2027, 1, 1)
 
 
+class InMemoryExceptions(OpenExceptions, ExceptionFinder, CaseMarks):
+    """The exceptions of one ledger in memory, which opens and closes them here."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        # All by their ID, which takes a hash to compute.
+        self._open: dict[str, ReconException] = {}
+        self._cases: dict[str, int] = {}  # of open ones
+        self._closed: dict[str, Closing] = {}
+
+    def open(self, e: ReconException) -> None:
+        id = e.exception_id
+        with self._lock:
+            if id not in self._closed:
+                self._open.setdefault(id, e)
+
+    def close(self, closing: Closing) -> None:
+        id = closing.exception.exception_id
+        with self._lock:
+            self._closed.setdefault(id, closing)
+            self._open.pop(id, None)
+            self._cases.pop(id, None)
+
+    def has(self, e: ReconException) -> bool:
+        id = e.exception_id
+        with self._lock:
+            return id in self._open or id in self._closed
+
+    def has_closed(self, e: ReconException) -> bool:
+        id = e.exception_id
+        with self._lock:
+            return id in self._closed
+
+    def all_open(self) -> list[ReconException]:
+        with self._lock:
+            return list(self._open.values())
+
+    def all_closed(self) -> list[Closing]:
+        with self._lock:
+            return list(self._closed.values())
+
+    def unassigned(self) -> Iterator[str]:
+        with self._lock:
+            return iter([id for id in self._open if id not in self._cases])
+
+    def exceptions_of(self, ids: Collection[str]) -> dict[str, StoredException]:
+        with self._lock:
+            found = {id: self._stored(id) for id in ids}
+        return {id: stored for id, stored in found.items() if stored is not None}
+
+    def _stored(self, id: str) -> StoredException | None:
+        if id in self._closed:
+            closing = self._closed[id]
+            return StoredException(_shortened(closing.exception), None, closing.closed_by)
+        if id in self._open:
+            return StoredException(_shortened(self._open[id]), self._cases.get(id), None)
+        return None
+
+    def assign(self, exception_id: str, case: int) -> bool:
+        with self._lock:
+            if exception_id not in self._open:
+                return False
+            return self._cases.setdefault(exception_id, case) == case
+
+    def release(self, exception_id: str, case: int) -> None:
+        with self._lock:
+            if self._cases.get(exception_id) == case:
+                del self._cases[exception_id]
+
+
+def _shortened(e: ReconException) -> ReconException:
+    return replace(e, evidence=e.evidence[:EVIDENCE_PER_ITEM])
+
+
 class InMemoryLedger(
     PaymentCards, CardFinder, RowKeeper, WaitingList, ExceptionWriter, LedgerReader
 ):
+    """`exception_store` is where others find and mark the exceptions of this ledger."""
+
     def __init__(self) -> None:
+        self.exception_store = InMemoryExceptions()
         self._lock = Lock()
         self._entries: dict[str, Entry] = {}
         self._cards: dict[str, Card] = {}
         self._waiting: set[tuple[date, str]] = set()
         self._rows: defaultdict[tuple[str, str], dict[str, SettlementRow]] = defaultdict(dict)
-        self._exceptions: dict[str, ReconException] = {}  # the open ones
-        self._closed: dict[str, Closing] = {}
 
     def card(self, payment_ref: str) -> Card:
         with self._lock:
@@ -84,9 +164,9 @@ class InMemoryLedger(
             if after.waiting_date is not None:
                 self._waiting.add((after.waiting_date, after.payment_ref))
             if change.opens is not None:
-                self._open(change.opens)
+                self.exception_store.open(change.opens)
             for closing in change.closes:
-                self._close(closing)
+                self.exception_store.close(closing)
             return True
 
     def _refuses(self, change: Change) -> bool:
@@ -95,8 +175,8 @@ class InMemoryLedger(
         return (
             stored.revision != before.revision
             or (entry is not None and entry.entry_id in self._entries)
-            or (opens is not None and self._knows(opens))
-            or any(closing.exception.exception_id in self._closed for closing in change.closes)
+            or (opens is not None and self.exception_store.has(opens))
+            or any(self.exception_store.has_closed(c.exception) for c in change.closes)
         )
 
     def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
@@ -115,22 +195,11 @@ class InMemoryLedger(
 
     def open(self, e: ReconException) -> None:
         with self._lock:
-            self._open(e)
+            self.exception_store.open(e)
 
     def close(self, closing: Closing) -> None:
         with self._lock:
-            self._close(closing)
-
-    def _knows(self, e: ReconException) -> bool:
-        return e.exception_id in self._exceptions or e.exception_id in self._closed
-
-    def _open(self, e: ReconException) -> None:
-        if not self._knows(e):
-            self._exceptions[e.exception_id] = e
-
-    def _close(self, closing: Closing) -> None:
-        self._closed.setdefault(closing.exception.exception_id, closing)
-        self._exceptions.pop(closing.exception.exception_id, None)
+            self.exception_store.close(closing)
 
     def entries(self) -> list[Entry]:
         with self._lock:
@@ -153,12 +222,10 @@ class InMemoryLedger(
             return set(self._waiting)
 
     def exceptions(self) -> list[ReconException]:
-        with self._lock:
-            return list(self._exceptions.values())
+        return self.exception_store.all_open()
 
     def closed_exceptions(self) -> list[Closing]:
-        with self._lock:
-            return list(self._closed.values())
+        return self.exception_store.all_closed()
 
 
 class InMemoryFactStore(FactRecorder, WindowState, FactReader, FactFinder, PartProgress):

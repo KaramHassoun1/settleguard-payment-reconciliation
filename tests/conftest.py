@@ -11,11 +11,12 @@ from mypy_boto3_dynamodb import DynamoDBClient
 
 from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import create_table, make_client
+from adapters.dynamodb.exceptions import DynamoExceptions
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.dynamodb.notices import DynamoNotices
 from application.ports import Calendar
-from tests.assembly import AnyFactStore, AnyLedger, AnyNotices
+from tests.assembly import AnyExceptions, AnyFactStore, AnyLedger, AnyNotices
 from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger, InMemoryNotices
 
 
@@ -52,6 +53,16 @@ def ledger(request: pytest.FixtureRequest) -> AnyLedger:
         return InMemoryLedger()
     # Looked up here so that the in-memory runs do not need Docker.
     return DynamoLedger(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
+
+
+@pytest.fixture
+def exceptions(request: pytest.FixtureRequest, ledger: AnyLedger) -> AnyExceptions:
+    """Those that `ledger` opens and closes."""
+    if isinstance(ledger, InMemoryLedger):
+        return ledger.exception_store
+    return DynamoExceptions(
+        request.getfixturevalue("client"), request.getfixturevalue("table_name")
+    )
 
 
 @pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
