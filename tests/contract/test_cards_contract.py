@@ -11,9 +11,16 @@ import pytest
 from application.waiting import SECTIONS, section_of
 from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import capture_entry, settlement_entry
-from domain.matching import Match, missing_in_settlement
+from domain.matching import (
+    Match,
+    ReasonCode,
+    ReconException,
+    garbled_reference,
+    missing_in_settlement,
+)
 from domain.payments import (
     Card,
+    CaseRef,
     Change,
     Closing,
     capture_payment,
@@ -21,6 +28,7 @@ from domain.payments import (
     flag_overdue,
     note_window,
     settle,
+    settle_in_case,
 )
 from domain.refs import make_ref
 from tests.assembly import AnyLedger
@@ -33,6 +41,10 @@ C1 = PaymentCaptured("c1", "w1", REF, 1000, "USD", 30)
 LATE = SettlementRow("r1", "w9", REF, 1000, 30, 970, "USD")
 WRONG = replace(LATE, gross_minor=1100, net_minor=1070)
 FLAGGED = missing_in_settlement(C1)
+WRONG_FEE = replace(LATE, fee_minor=40, net_minor=960)
+FEE_MISMATCH = ReconException("w9", ReasonCode.FEE_MISMATCH, (C1.evidence, WRONG_FEE.evidence))
+GARBLED_ROW = replace(LATE, payment_ref="PAY-0000000001-96")
+GARBLED = garbled_reference(GARBLED_ROW)
 
 type Step = Callable[[Card], Change]
 
@@ -55,6 +67,14 @@ def pay(card: Card) -> Change:
 
 def pay_wrongly(card: Card) -> Change:
     return find_wrong_row(card, WRONG)
+
+
+def approve_fee(card: Card) -> Change:
+    return settle_in_case(card, C1, WRONG_FEE, FEE_MISMATCH, CaseRef(7))
+
+
+def approve_garbled(card: Card) -> Change:
+    return settle_in_case(card, C1, GARBLED_ROW, GARBLED, CaseRef(7))
 
 
 def apply(ledger: AnyLedger, *steps: Step) -> Card:
@@ -110,6 +130,7 @@ def test_references_can_be_repeated_unknown_or_empty(ledger: AnyLedger) -> None:
         pytest.param(
             [note, lambda card: note_window(card, "w9#x"), capture, pay], id="paid-before-the-sale"
         ),
+        pytest.param([note, capture, approve_fee], id="settled-by-a-case"),
     ],
 )
 def test_a_card_is_read_back_as_written_after_every_step(
@@ -146,6 +167,7 @@ def test_only_a_captured_payment_has_a_status(ledger: AnyLedger) -> None:
         pytest.param([capture, pay_wrongly], set(), id="wrong-row"),
         pytest.param([capture, flag_overdue], set(), id="flagged"),
         pytest.param([capture, flag_overdue, pay], set(), id="settled-after-the-flag"),
+        pytest.param([capture, approve_garbled], set(), id="settled-by-a-case"),
     ],
 )
 def test_the_waiting_list_follows_the_card(
@@ -167,6 +189,58 @@ def test_flagging_opens_an_exception_and_a_row_closes_it(ledger: AnyLedger, row:
     assert ledger.closed_exceptions() == [Closing(FLAGGED, closed_by=LATE.evidence)]
 
 
+def test_a_case_settles_a_payment_and_closes_the_exception_of_its_row(ledger: AnyLedger) -> None:
+    card = apply(ledger, capture_with_rows)
+    ledger.open(FEE_MISMATCH)
+
+    change = approve_fee(card)
+    assert ledger.apply(change) is True
+    assert ledger.apply(change) is False
+
+    assert ledger.card(REF) == change.after
+    assert ledger.payment_statuses() == {REF: "SETTLED"}
+    assert sorted(ledger.entries(), key=lambda e: e.entry_id) == [
+        capture_entry(C1),
+        settlement_entry(Match(C1, WRONG_FEE)),
+    ]
+    assert ledger.exceptions() == []
+    assert ledger.closed_exceptions() == [Closing(FEE_MISMATCH, CaseRef(7))]
+
+
+def by_reason(closings: Sequence[Closing]) -> list[Closing]:
+    return sorted(closings, key=lambda closing: closing.exception.reason)
+
+
+def test_a_case_closes_the_exception_of_an_overdue_payment_too(ledger: AnyLedger) -> None:
+    card = apply(ledger, capture, flag_overdue)
+    ledger.open(GARBLED)
+
+    assert ledger.apply(approve_garbled(card)) is True
+
+    closed = [Closing(GARBLED, CaseRef(7)), Closing(FLAGGED, CaseRef(7))]
+    assert ledger.exceptions() == []
+    assert by_reason(ledger.closed_exceptions()) == closed
+    # As when the window of the row is posted again.
+    ledger.open(GARBLED)
+    assert ledger.exceptions() == []
+    assert by_reason(ledger.closed_exceptions()) == closed
+
+
+@pytest.mark.parametrize("closed", [GARBLED, FLAGGED], ids=["garbled", "overdue"])
+@pytest.mark.parametrize("step", [1, -1], ids=["in-order", "reversed"])
+def test_a_change_writes_nothing_if_one_of_its_exceptions_is_closed(
+    ledger: AnyLedger, closed: ReconException, step: int
+) -> None:
+    card = apply(ledger, capture, flag_overdue)
+    ledger.open(GARBLED)
+    ledger.close(Closing(closed, closed_by=Evidence("w5", "r5")))
+    before = contents(ledger)
+    change = approve_garbled(card)
+    assert len(change.closes) == 2
+    assert ledger.apply(replace(change, closes=change.closes[::step])) is False
+    assert contents(ledger) == before
+
+
 @pytest.mark.parametrize(
     ("known", "late", "moved"),
     [
@@ -179,6 +253,9 @@ def test_flagging_opens_an_exception_and_a_row_closes_it(ledger: AnyLedger, row:
         pytest.param([capture], pay_wrongly, flag_overdue, id="wrong-row-after-the-flag"),
         pytest.param([capture, flag_overdue], pay, pay_wrongly, id="settlement-after-a-wrong-row"),
         pytest.param([capture, flag_overdue], pay_wrongly, pay, id="wrong-row-after-settlement"),
+        pytest.param([capture_with_rows], approve_fee, pay, id="case-after-the-correct-row"),
+        pytest.param([capture_with_rows], pay, approve_fee, id="correct-row-after-the-case"),
+        pytest.param([capture], approve_garbled, flag_overdue, id="case-after-the-flag"),
     ],
 )
 def test_a_change_made_from_an_old_card_writes_nothing(

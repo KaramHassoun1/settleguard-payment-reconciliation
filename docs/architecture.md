@@ -111,7 +111,7 @@ than 2 of the first or 4 of the second.
 **One adapter, several roles.** `DynamoFactStore` and `DynamoLedger` are one class each, and wiring
 passes the same object for each role. Adding a fact checks a gate item that closing the window
 writes, so both have to know these items. A change of a card writes an entry, the waiting list and
-an exception in one transaction, and the reader of the ledger has to understand what the writers
+exceptions in one transaction, and the reader of the ledger has to understand what the writers
 store. Rejected: one class per port, which would spread the format of the items over several
 classes. `DynamoCalendar` is a class of its own, because its item is in no transaction. So is
 `DynamoNotices`, because no other store touches its items. It keeps each notice in two, one to find
@@ -125,7 +125,7 @@ each other and the transactions would be hidden among them.
 **One card for each payment, and one `apply`.** What later windows need to know of a payment is on
 one item, its card. Rows that came before their sale are items of their own, and the card notes
 their windows. Every step on it, such as posting, settling or flagging, is a `Change`: the card as
-it was, the card as it will be, and perhaps an entry, an exception to open or one to close.
+it was, the card as it will be, and perhaps an entry, an exception to open and some to close.
 `PaymentCards.apply` writes a change in one conditional transaction, or nothing. The card is the
 first action of that transaction. After a refusal the caller reads the card again, and AWS documents
 that while a transaction finishes, some of its items can be read as new and others as old. If the
@@ -136,9 +136,10 @@ into every adapter. Also rejected: a second step for leftovers, where two places
 one payment. The design compares [more ways](design/milestone-3-late-payments.md#approaches).
 
 **Changes are made in `domain` and written by the adapter.** The functions in `domain/payments.py`
-take a card and an event and return the `Change`. They refuse a step that the card does not allow.
-The adapter turns the change into writes with their conditions, and decides nothing. So the rules
-are tested without a database, and the adapter in memory does not repeat them. Rejected:
+take a card and an event, and for an approval its case and exception too, and return the `Change`.
+They refuse a step that the card does not allow, and an approval whose row does not add up to the
+sale. The adapter turns the change into writes with their conditions, and decides nothing. So the
+rules are tested without a database, and the adapter in memory does not repeat them. Rejected:
 writes that express the rules as conditions of DynamoDB, which only a database could test.
 
 **Adapters inherit their ports.** The first line of the class says which roles it plays. Strict mypy

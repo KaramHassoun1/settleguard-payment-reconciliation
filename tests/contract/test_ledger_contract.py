@@ -10,7 +10,7 @@ import pytest
 from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import Entry, Line, capture_entry, settlement_entry
 from domain.matching import Match, ReasonCode, ReconException
-from domain.payments import Card, Change, Closing, capture_payment, settle
+from domain.payments import Card, CaseRef, Change, Closing, capture_payment, settle
 from domain.refs import make_ref
 from tests.assembly import AnyLedger
 from tests.fakes import contents
@@ -176,6 +176,14 @@ def test_the_first_close_is_final(ledger: AnyLedger) -> None:
     ledger.close(CAPTURE_CAME)
     ledger.close(replace(CAPTURE_CAME, closed_by=Evidence("w3", "c3")))
     assert ledger.closed_exceptions() == [CAPTURE_CAME]
+
+
+def test_a_closing_names_the_event_or_the_case_that_brought_it(ledger: AnyLedger) -> None:
+    by_case = Closing(FEE, closed_by=CaseRef(7))
+    for closing in (by_case, CAPTURE_CAME, replace(by_case, closed_by=CaseRef(8))):
+        ledger.close(closing)
+    closed = sorted(ledger.closed_exceptions(), key=lambda c: c.exception.reason)
+    assert closed == [by_case, CAPTURE_CAME]
 
 
 def test_opening_and_closing_at_once_ends_closed(ledger: AnyLedger) -> None:

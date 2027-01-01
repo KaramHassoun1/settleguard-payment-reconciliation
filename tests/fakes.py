@@ -85,18 +85,18 @@ class InMemoryLedger(
                 self._waiting.add((after.waiting_date, after.payment_ref))
             if change.opens is not None:
                 self._open(change.opens)
-            if change.closes is not None:
-                self._close(change.closes)
+            for closing in change.closes:
+                self._close(closing)
             return True
 
     def _refuses(self, change: Change) -> bool:
-        before, entry, opens, closes = change.before, change.entry, change.opens, change.closes
+        before, entry, opens = change.before, change.entry, change.opens
         stored = self._cards.get(before.payment_ref, Card(before.payment_ref))
         return (
             stored.revision != before.revision
             or (entry is not None and entry.entry_id in self._entries)
             or (opens is not None and self._knows(opens))
-            or (closes is not None and closes.exception.exception_id in self._closed)
+            or any(closing.exception.exception_id in self._closed for closing in change.closes)
         )
 
     def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
