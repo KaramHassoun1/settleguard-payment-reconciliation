@@ -19,3 +19,23 @@ def is_valid_ref(ref: str) -> bool:
         return False
     # Comparing with make_ref also rejects 00, 01 and 99, which pass a plain mod-97 test.
     return ref == make_ref(int(parts[1]))
+
+
+def similar_refs(text: str) -> tuple[str, ...]:
+    """The valid references that the text can stand for if one thing in it went wrong, sorted.
+
+    Either one digit is another one, or two neighbours are swapped. Digits on both sides of a hyphen
+    are not neighbours. The text itself is never among them. Empty if the text has not the form of a
+    reference.
+    """
+    if _PATTERN.fullmatch(text) is None:
+        return ()
+    similar: set[str] = set()
+    for i, char in enumerate(text):
+        if not char.isdigit():
+            continue
+        before, after = text[:i], text[i + 1 :]
+        similar.update(f"{before}{digit}{after}" for digit in range(10))
+        if after[:1].isdigit():
+            similar.add(f"{before}{after[0]}{char}{after[1:]}")
+    return tuple(sorted(filter(is_valid_ref, similar - {text})))
