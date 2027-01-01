@@ -3,6 +3,7 @@
 import json
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date
 
 import pytest
@@ -15,8 +16,9 @@ from application.ports import OutgoingMessage
 from application.use_cases.deliver_event import MAX_WAITS, WAITS, DeliverEvent, wait_seconds
 from application.use_cases.handle_event import HandleEvent
 from application.use_cases.record_fact import RecordFact
+from application.use_cases.record_notice import RecordNotice
 from application.waiting import Section, section_of
-from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.matching import missing_in_settlement
 from domain.payments import Change
 from domain.refs import make_ref
@@ -25,6 +27,7 @@ from tests.fakes import (
     WINDOW_DATE,
     InMemoryFactStore,
     InMemoryLedger,
+    InMemoryNotices,
     RecordingSender,
     RefusingLedger,
     is_empty,
@@ -34,19 +37,22 @@ from tests.fakes import (
 CAPTURE = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
 ROW = SettlementRow("r1", "w1", make_ref(1), 1000, 30, 970, "USD")
 CLOSE = WindowClosed("close", "w1", 1, 1, WINDOW_DATE)
+NOTICE = Notice("N-12", date(2027, 1, 1), "New fee", "The fee for EUR is 3.1% + 0.30.")
 
 
 class Delivery:
-    """A fact store, a ledger and the two queues that messages are sent to."""
+    """The stores and the two queues that messages are sent to."""
 
     def __init__(self) -> None:
         self.facts = InMemoryFactStore()
         self.ledger = InMemoryLedger()
+        self.notices = InMemoryNotices()
         self.events = RecordingSender()
         self.dead_letters = RecordingSender()
 
     def closing_with(self, close: Callable[[WindowClosed], bool]) -> DeliverEvent:
-        handle_event = HandleEvent(RecordFact(self.facts), close, start_day(self.ledger))
+        record_fact, record_notice = RecordFact(self.facts), RecordNotice(self.notices)
+        handle_event = HandleEvent(record_fact, record_notice, close, start_day(self.ledger))
         return DeliverEvent(handle_event, self.events, self.dead_letters)
 
     def event(self, body: str, waits: int = 0) -> Outcome:
@@ -90,6 +96,28 @@ def test_a_fact_is_done_and_nothing_is_sent() -> None:
 
     assert delivery.facts.counts("w1") == (1, 0)
     assert delivery.events.messages == delivery.dead_letters.messages == []
+
+
+def test_a_notice_is_done_and_done_again() -> None:
+    delivery = Delivery()
+
+    assert delivery.event(to_json(NOTICE)) is Outcome.DONE
+    assert delivery.event(to_json(NOTICE)) is Outcome.DONE
+
+    assert delivery.notices.newest(None, None, 10) == [NOTICE]
+    assert delivery.events.messages == delivery.dead_letters.messages == []
+
+
+def test_a_notice_with_the_id_of_another_one_is_a_dead_letter() -> None:
+    delivery = Delivery()
+    delivery.event(to_json(NOTICE))
+    body = to_json(replace(NOTICE, text="The fee for EUR is 9.9%."))
+
+    assert delivery.event(body) is Outcome.DEAD_LETTERED
+
+    assert delivery.dead_letters.messages[0].body == body
+    assert delivery.reason() == "FactConflict: notice N-12 is already recorded with other content"
+    assert delivery.notices.newest(None, None, 10) == [NOTICE]
 
 
 def test_a_close_without_its_facts_is_sent_again_with_a_delay() -> None:

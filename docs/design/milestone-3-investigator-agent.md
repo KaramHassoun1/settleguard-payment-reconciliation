@@ -96,6 +96,8 @@ Remarks on single payouts are notices too, whose text names the payout. A field 
 | `garbled_reference` whose sale is found | At the next run |
 | `garbled_reference` without a sale, `missing_in_ledger` | Once its window is as old as a payment may wait (7 days), because the sale may still come **(call)** |
 
+How old a window is goes by the latest day message, as for late payments, and not by a clock.
+
 A window is looked at only when all of it is posted, so that its groups are complete. Its parts are recorded already. `CloseWindow`, which posts a window in one go, will record it as a single part. **(call)**
 
 An exception is in at most one case at a time. Exceptions that are open and in no case are found through an index on the table that holds only those, so no function scans the table. The index can lag by a moment. What it misses is found the next day.
@@ -110,9 +112,9 @@ Grouping is code, and the same exceptions always give the same groups. A group c
 | `garbled_reference` | With a sale that was found, and without one |
 | Any other | Reason |
 
-**The fee formula.** Code looks for the percentage (in steps of 0.01%, from 0% to 10%) and the fixed part that explain the most rows of a group. At least 10 rows and a fifth of those searched have to fit, or chance would give a formula. The search is repeated on the rows that are left, and a fifth then means a fifth of those. An exception that comes later, for a window that has a formula already, is compared with that one first and needs no others beside it. The same search on the expected fees gives the formula to compare with, "2.9% + 0.30 expected, 3.1% + 0.30 charged". All of it is integer arithmetic, rounding down. **(call)**
+**The fee formula.** Code looks for the percentage (in steps of 0.01%, from 0% to 10%) and the fixed part that explain the most rows of a group. The search reads at most 5,000 different pairs of amount and fee, evenly spread and always the same ones, and what it finds is then counted on all rows. Searching 200,000 pairs would take about 16 seconds on a laptop, estimated from 0.16 seconds for 2,000, and longer on Lambda. At least 10 rows and a fifth of the group have to fit, or chance would give a formula. The search is repeated on the rows that are left, and a fifth then means a fifth of those. An exception that comes later, for a window that has a formula already, is compared with that one first and needs no others beside it. The same search on the expected fees gives the formula to compare with, "2.9% + 0.30 expected, 3.1% + 0.30 charged". All of it is integer arithmetic, rounding down. **(call)**
 
-If all sales have the same price, hundreds of formulas fit equally well. Then the case names none of them and shows the amounts instead: "400 sales of 100.00: 3.40 charged, 3.20 expected". It still counts as a case with a formula, so `fee_change` can be proposed. **(call)**
+Several formulas can explain the same sales. If all have one price, hundreds fit equally well, and prices of 1.00 and 2.00 together still fit 100. Then the case names none of them and shows its ten most frequent prices instead: "400 sales of 100.00: 3.40 charged, 3.20 expected". It still counts as a case with a formula, so `fee_change` can be proposed. **(call)**
 
 **The sale of a garbled reference.** Code tries every reference that differs in one digit or in two swapped neighbours and has valid check digits. That leaves only a few, whose cards are read. A sale is found if exactly one of them is captured, has had no row yet, and the row fits it in amount, currency and expected fee. If two garbled rows of one run fit the same sale, neither has one.
 
@@ -129,6 +131,7 @@ unsolved, rejected, explained -> retried
 ```
 
 - **Numbers.** Cases count up from 1. A proposal never changes, so what a person read under a number is what they approve.
+- **Totals.** A case has totals for each currency, and stores those of the 100 currencies with the most payments. A row may name any three capital letters, so one bad file could otherwise make a case too large to store. The cases that post something have at most three currencies.
 - **Retry.** `retry` releases the exceptions of a case that are still open. The next run groups them again, under a new number. That is for a notice that came too late.
 - **Skipped payments.** When a case is settled, the exceptions of the payments that were skipped are released too, if they are still open. If their sale is settled by now, they come into a case without a formula or a sale, which can only be explained, so they do not go round in circles.
 - **A crash while grouping.** All cases of a window are stored with their members first, and only then is the plan of the window declared complete. Until then no exception is marked, and a repeat plans again from the start. After that, a repeat goes on marking where it stopped, and never groups again. So a crash does not change the groups.
@@ -137,7 +140,7 @@ unsolved, rejected, explained -> retried
 
 ### The agent
 
-The first message holds what code knows about the case: reason, window and its date, currency, number of payments, totals, both fee formulas, and ten examples. Then the model can use:
+The first message holds what code knows about the case: reason, window and its date, currency, number of payments, totals, both fee formulas or the most frequent prices, and ten examples. Then the model can use:
 
 | Tool | Gives |
 |---|---|
@@ -157,6 +160,8 @@ The search compares plain words in up to 1,000 notices. It needs no index of its
 | `amount_withheld`: the provider kept a part | `amount_mismatch` | Yes | Stored, nothing posted |
 | `unexplained` | Any | No | The case is `unsolved` |
 
+A case whose answer is `unexplained` is `unsolved` and keeps that answer. One that ends at a limit or after two failed tries is `unsolved` too, but has none.
+
 **The check of a proposal** is a pure function. The cause must be allowed for the case. Each notice must exist and must have been read by the agent in this case. Each quote must be in its notice word for word, apart from spaces and line breaks, and have 10 to 300 characters. If anything fails, the model is told what, and may try once more. After that the case is `unsolved`. An answer without a tool, or one cut off for its length, counts as a failed try too.
 
 **Limits**
@@ -169,7 +174,9 @@ The search compares plain words in up to 1,000 notices. It needs no index of its
 | Output of one call, thinking included | 4,000 tokens | A failed try |
 | Cost of a day | $2, a setting | Stays `waiting` for the next run |
 
-Before each call, its highest possible price is reserved in the table, for the case and for the day, in one transaction that refuses to pass a limit. A token holds at least one byte, so the bytes of new text are an upper bound for its tokens. After the call the reservation becomes the real price. If the process dies or the answer never comes, the reservation stays, so the count is never too low. Costs are integers, in billionths of a dollar. With a daily limit of 0 the agent makes no calls.
+The limits of time and of a day need a clock, which is a port like the others. The daily limit counts UTC days.
+
+Before each call, its highest possible price is reserved in the table, for the case and for the day, in one transaction that refuses to pass a limit. A token holds at least one byte, so the bytes of new text are an upper bound for its tokens. Bedrock adds tokens of its own for the tools, so 2,000 are added to that bound. After the call the reservation becomes the real price. If the process dies or the answer never comes, the reservation stays, so the count is never too low. Costs are integers, in billionths of a dollar. Prices are kept per 1,000 tokens, because the cache write of Haiku 5.5 costs 137.5 billionths a token, and the price of each call is rounded up. With a daily limit of 0 the agent makes no calls.
 
 **Every step is stored** with the case: what the model asked for, what it got, its tokens and the price. The model's reasoning is not stored. It is sent back to Bedrock unchanged within one attempt, as Bedrock requires. An attempt that was interrupted starts from the beginning. **(call)**
 
@@ -217,11 +224,12 @@ An approval stores who approved and when: the identity that AWS reports for the 
 
 ### On AWS
 
-- **A new stack,** `settleguard-dev-investigate-cases`: the function, a queue with its dead-letter queue and alarm, the log, and a schedule at 07:00 UTC, an hour after the day message.
-- **One case at a time.** The queue is a FIFO queue with a single message group, and Lambda runs at most one function for each group. The setting used so far, `max_concurrency`, cannot be lower than 2.
+- **A new stack,** `settleguard-dev-investigate-cases`: the function, a queue with its dead-letter queue and alarm, the log, and a schedule at 07:00 UTC, an hour after the day message. The schedule has a dead-letter queue of its own with an alarm, `settleguard-dev-cases-schedule-dead-letters`: the dead-letter queue of a FIFO queue has to be a FIFO queue too, and EventBridge Scheduler accepts only a standard one.
+- **One case at a time.** The queue is a FIFO queue with a single message group, and Lambda runs at most one function for each group. The setting used so far, `max_concurrency`, cannot be lower than 2. SQS requires the name of a FIFO queue to end in `.fifo`, so the two are called `settleguard-dev-cases-queue.fifo` and `settleguard-dev-cases-dead-letters.fifo`.
 - **Ten functions in total.** `record-events` goes from 5 to 4 and the new one gets 1, so that the sum stays 10. Recording is expected to take up to a quarter longer. **(call)**
 - **Time.** The function has 10 minutes, and the queue hides a message for 60. So a case whose function was killed is tried again after an hour, and blocks the others until then. After 3 times the message goes to the dead-letter queue. The other queues allow 5. **(call)**
 - **Model.** Claude Sonnet 5.5 through the profile `eu.anthropic.claude-sonnet-5-5`, which keeps the data in the EU, with the Converse API, effort `medium` and prompt caching. Claude Haiku 5.5 is the other choice, with `-c model=`. The price of each is in the adapter, and a model without a price is refused. Opus 5.6 and Sonnet 5.6 are not offered, because from Stockholm they run only worldwide.
+- **Regions.** Profiles that start with `eu.` work only from European Regions, while the other stacks fit any Region. This one names the six Regions that Stockholm routes to, and `docs/aws.md` says so.
 - **Rights of the function.** It may call only the chosen model. It may read the table, and write only items whose keys begin with those of cases, spending and exceptions. So it cannot write an entry or a payment card, even if its code were wrong. It may not delete.
 - **First call.** AWS activates a Claude model for the account at its first call, which needs rights that the function does not get. The real runs, made with the owner's sign-in, do that. Since Claude Opus 4.7, no form is needed.
 
@@ -230,8 +238,9 @@ An approval stores who approved and when: the identity that AWS reports for the 
 | Path | Adds |
 |---|---|
 | `domain` | The notice, cases and their states, grouping, the fee formula, references that a garbled one can stand for, causes, the check of a proposal, the steps of a card that an approval takes |
-| `application` | Ports for the model, notices, cases, spending, open exceptions and for looking up facts by their evidence. Use cases to record a notice, start a run, investigate a case, and to approve, reject and retry one. The tools |
+| `application` | Ports for the model, the clock, notices, cases, spending, open exceptions and for looking up facts by their evidence. Use cases to record a notice, start a run, investigate a case, and to approve, reject and retry one. The tools |
 | `adapters/bedrock` | The model, with its prices and limits |
+| `adapters/clock.py` | The clock of the system |
 | `adapters/dynamodb`, `adapters/sqs` | Notices, cases, spending, the index. Sending to a FIFO queue |
 | `synthetic` | Cases with a real cause, notices and an answer key |
 | `entrypoints` | The function, the command `cases`, and the command `agent_check` for the runs with a real model |
@@ -239,7 +248,7 @@ An approval stores who approved and when: the identity that AWS reports for the 
 
 `Change` can close more than one exception, a closed exception can name a case instead of an event, and a card can name the case that settled it. Entries stay as they are. Nothing is stored anywhere, so no data has to be converted.
 
-`CLAUDE.md` gets the new wiring modules, and `docs/architecture.md`, `docs/aws.md` and the `README.md` are updated.
+`CLAUDE.md` gets the new wiring modules, and two of its sentences change. The LLM returns a cause, the IDs of notices and quotes from them, and never an amount. And besides the deploy commands and the AWS check, `cases --env` and `agent_check` use AWS. `docs/architecture.md`, `docs/aws.md` and the `README.md` are updated.
 
 ## Cost
 
@@ -251,6 +260,8 @@ Prices from the public AWS price list for `eu-north-1`, published on 2026-12-22,
 | Claude Haiku 5.5 | $0.11 | $0.55 | $0.011 | $0.1375 |
 
 A case that reads 30,000 tokens in all its calls and writes 3,000 costs about $0.10 with Sonnet 5.5, without caching. This is an estimate until the first real run. The limits allow at most $2 a day, which is about $60 a month if the system stayed deployed and every day reached the limit. The budget of $10 a month would warn long before that, but does not stop anything.
+
+The AWS check leaves random exceptions in the table, which the agent would investigate at 07:00, for up to $2 a day. So `docs/aws.md` says to deploy for the check with `-c daily_usd=0`.
 
 Not confirmed: whether the free credits of the account pay for Claude, which AWS bills through its Marketplace. The bill after the first real run shows it.
 
@@ -286,7 +297,7 @@ All but the real runs need no AWS account, and CI runs them, except for the size
 - **Path:** files with the test data go through the real handlers, with a scripted model that gives the answers of the key. After the approvals, the ledger and the open exceptions equal the key.
 - **Size:** on DynamoDB Local, the exceptions of a 200,000-row window, about 16,000, are grouped, then a window with 200,000 unpaid sales, also with a function that has to hand over to itself, and 2,000 payments are approved. Labelled as local.
 - **Stack:** the function can write neither entries nor cards and can call one model only, the queue has one message group, and the functions add up to 10.
-- **The real runs:** `agent_check` builds the test data on DynamoDB Local, lets a real model work on it, and compares the answers with the key. Trials of the prompt use Claude Haiku 5.5, which costs about a twentieth. Then Claude Sonnet 5.5 works on every case, once more if the prompt had to change. The command refuses to start without a limit in dollars, and a run that reaches its limit is reported as incomplete. The report counts the right and the wrong answers, and among these the ones that would settle what should not be settled, with steps, tokens and cost. The last complete run goes into `docs/benchmarks/milestone-3-investigator-agent.md`, with the number of runs before it. 20 cases show that it works, and not how often. An answer that would settle against the key is shown to the owner before the merge.
+- **The real runs:** `agent_check` builds the test data on DynamoDB Local, lets a real model work on it, and compares the answers with the key. Trials of the prompt use Claude Haiku 5.5, which costs about a twentieth. Then Claude Sonnet 5.5 works on every case, once more if the prompt had to change. The command refuses to start without a limit in dollars, and a run that reaches its limit is reported as incomplete. The report counts the right and the wrong answers, and among these the ones that would settle what should not be settled, with steps, tokens and cost. It also counts the calls that cost more than was reserved, which must be 0. The last complete run goes into `docs/benchmarks/milestone-3-investigator-agent.md`, with the number of runs before it. 20 cases show that it works, and not how often. An answer that would settle against the key is shown to the owner before the merge.
 
 ## Known limits
 

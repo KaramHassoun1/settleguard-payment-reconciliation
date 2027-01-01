@@ -13,9 +13,10 @@ from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import create_table, make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
+from adapters.dynamodb.notices import DynamoNotices
 from application.ports import Calendar
-from tests.assembly import AnyFactStore, AnyLedger
-from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger
+from tests.assembly import AnyFactStore, AnyLedger, AnyNotices
+from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger, InMemoryNotices
 
 
 @pytest.fixture(scope="session")
@@ -65,6 +66,13 @@ def calendar(request: pytest.FixtureRequest) -> Calendar:
     if request.param == "memory":
         return InMemoryCalendar()
     return DynamoCalendar(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
+
+
+@pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
+def notices(request: pytest.FixtureRequest) -> AnyNotices:
+    if request.param == "memory":
+        return InMemoryNotices()
+    return DynamoNotices(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
 
 
 @pytest.fixture

@@ -13,7 +13,7 @@ from application.codec import (
 )
 from application.parts import Part
 from application.waiting import Section
-from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import DayStarted, Event, Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.refs import make_ref
 from tests.fakes import WINDOW_DATE
 
@@ -22,6 +22,7 @@ EVENTS: list[Event] = [
     SettlementRow("r1", "w1", "PAY-garbled", -1000, 0, -1000, "GBP"),
     WindowClosed("x1", "w1", 1, 1, WINDOW_DATE),
     DayStarted(date(2027, 1, 8)),
+    Notice("N-12", date(2027, 1, 1), "New fee", "Für EUR gilt:\n3,1 % + 0,30"),
 ]
 
 
@@ -148,6 +149,57 @@ def test_a_window_date_is_a_date_without_a_time() -> None:
     data = json.loads(to_json(EVENTS[2]))
     with pytest.raises(ValueError, match="window_date"):
         from_json(json.dumps(data | {"window_date": "2027-01-01T06:00:00Z"}))
+
+
+# Notices
+
+
+def notice_json(**change: object) -> str:
+    fields = {
+        "notice_id": "N-12",
+        "notice_date": "2027-01-01",
+        "subject": "New fee",
+        "text": "3.1%",
+    }
+    return json.dumps({"type": "notice", **fields, **change})
+
+
+def test_the_json_of_a_notice_names_the_type_and_sorts_keys() -> None:
+    assert to_json(Notice("N-12", date(2027, 1, 1), "New fee", "3.1%")) == (
+        '{"notice_date": "2027-01-01", "notice_id": "N-12", "subject": "New fee", '
+        '"text": "3.1%", "type": "notice"}'
+    )
+    assert from_json(notice_json()) == Notice("N-12", date(2027, 1, 1), "New fee", "3.1%")
+
+
+@pytest.mark.parametrize("field", ["notice_id", "notice_date", "subject", "text"])
+def test_a_notice_with_a_missing_field_raises_type_error(field: str) -> None:
+    data = json.loads(notice_json())
+    del data[field]
+    with pytest.raises(TypeError, match=f"'{field}'"):
+        from_json(json.dumps(data))
+
+
+def test_a_notice_belongs_to_no_window() -> None:
+    with pytest.raises(TypeError, match="'window_id'"):
+        from_json(notice_json(window_id="w1"))
+
+
+@pytest.mark.parametrize(
+    "value", ["20270101", "2027-02-30", "2027-01-01T06:00:00Z", "", "1999-12-31"]
+)
+def test_a_notice_date_in_another_form_raises_value_error(value: str) -> None:
+    with pytest.raises(ValueError, match="notice_date"):
+        from_json(notice_json(notice_date=value))
+
+
+@pytest.mark.parametrize("value", [20270101, None])
+def test_a_notice_date_that_is_not_text_raises_type_error(value: object) -> None:
+    with pytest.raises(TypeError, match="notice_date"):
+        from_json(notice_json(notice_date=value))
+
+
+# Sections of the waiting list
 
 
 def test_the_json_of_a_section_names_the_type_and_sorts_keys() -> None:

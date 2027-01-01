@@ -1,0 +1,46 @@
+"""What only the notices in DynamoDB can get wrong."""
+
+from datetime import date
+from typing import Any
+
+import pytest
+from botocore.model import OperationModel
+from mypy_boto3_dynamodb import DynamoDBClient
+
+from adapters.dynamodb.client import make_client
+from adapters.dynamodb.ledger import DynamoLedger
+from adapters.dynamodb.notices import DynamoNotices
+from domain.events import Notice
+from tests.fakes import contents
+
+pytestmark = pytest.mark.db
+
+NOTICES = [Notice(f"N-{n}", date(2027, 1, 1), "New fee", "3.1% + 0.30") for n in range(3)]
+
+
+def test_notices_are_read_consistently_and_no_more_than_asked_for(table_name: str) -> None:
+    # DynamoDB Local always returns the latest data, so the requests are checked instead.
+    reads: list[tuple[str, bool, int | None]] = []
+
+    def record(params: dict[str, Any], model: OperationModel, **_: Any) -> None:
+        if model.name != "TransactWriteItems":
+            reads.append((model.name, params.get("ConsistentRead", False), params.get("Limit")))
+
+    client = make_client()
+    client.meta.events.register("before-parameter-build.dynamodb", record)
+    store = DynamoNotices(client, table_name)
+    for notice in NOTICES:
+        store.add(notice)
+
+    assert store.notice("N-1") == NOTICES[1]
+    assert store.newest(None, None, 2) == NOTICES[:2]
+
+    # Backwards, and then the day that the limit cut.
+    assert reads == [("GetItem", True, None), ("Query", True, 2), ("Query", True, 2)]
+
+
+def test_a_notice_is_not_taken_for_a_part_of_the_ledger(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    DynamoNotices(client, table_name).add(NOTICES[0])
+    assert not any(contents(DynamoLedger(client, table_name)))

@@ -33,6 +33,7 @@ from domain.events import (
     DayStarted,
     Event,
     Evidence,
+    Notice,
     PaymentCaptured,
     SettlementRow,
     WindowClosed,
@@ -79,7 +80,7 @@ type WindowEvent = PaymentCaptured | SettlementRow | WindowClosed
 
 def window_event(line: str) -> WindowEvent:
     event = from_json(line)
-    assert not isinstance(event, DayStarted)  # which the check never uploads
+    assert not isinstance(event, DayStarted | Notice)  # which the check never uploads
     return event
 
 
