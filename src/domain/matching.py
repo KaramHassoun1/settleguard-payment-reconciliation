@@ -148,10 +148,21 @@ def decide(capture: PaymentCaptured, rows: Sequence[SettlementRow]) -> Decision:
         return Decision(None, (report(ReasonCode.DUPLICATE_ROW, capture, kept, *extras),))
 
     repeats = tuple(duplicate_row(kept.evidence, extra) for extra in extras)
-    mismatch = _mismatch(capture, kept)
-    if mismatch is None:
+    reason = mismatch(capture, kept)
+    if reason is None:
         return Decision(Match(capture, kept), repeats)
-    return Decision(None, (*repeats, report(mismatch, capture, kept)))
+    return Decision(None, (*repeats, report(reason, capture, kept)))
+
+
+def mismatch(capture: PaymentCaptured, row: SettlementRow) -> ReasonCode | None:
+    """The first reason why the row cannot settle the capture, or None. Ignores the references."""
+    if row.currency != capture.currency:
+        return ReasonCode.CURRENCY_MISMATCH
+    if row.gross_minor != capture.amount_minor or row.net_minor != row.gross_minor - row.fee_minor:
+        return ReasonCode.AMOUNT_MISMATCH
+    if row.fee_minor != capture.expected_fee_minor:
+        return ReasonCode.FEE_MISMATCH
+    return None
 
 
 def garbled_reference(row: SettlementRow) -> ReconException:
@@ -180,13 +191,3 @@ def _require_one_window(events: Iterable[PaymentCaptured | SettlementRow]) -> No
     window_ids = {event.window_id for event in events}
     if len(window_ids) > 1:
         raise ValueError(f"inputs must come from one window, got: {sorted(window_ids)}")
-
-
-def _mismatch(capture: PaymentCaptured, row: SettlementRow) -> ReasonCode | None:
-    if row.currency != capture.currency:
-        return ReasonCode.CURRENCY_MISMATCH
-    if row.gross_minor != capture.amount_minor or row.net_minor != row.gross_minor - row.fee_minor:
-        return ReasonCode.AMOUNT_MISMATCH
-    if row.fee_minor != capture.expected_fee_minor:
-        return ReasonCode.FEE_MISMATCH
-    return None
