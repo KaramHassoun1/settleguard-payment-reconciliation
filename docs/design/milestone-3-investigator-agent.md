@@ -120,7 +120,7 @@ The sales that not all of these formulas explain then decide. If 9 sales at othe
 
 A case without a name holds the sales that at least a quarter of these formulas explain. It shows its ten most frequent prices instead: "400 sales of 100.00: 3.40 charged, 3.20 expected". It still counts as a case with a formula, so `fee_change` can be proposed. Shops that have only very low prices, such as 1.00 to 2.00, get no name either, because there a fee hardly changes if the percentage does by 0.01%. **(call)**
 
-**The sale of a garbled reference.** Code tries every reference that differs in one digit or in two swapped neighbours and has valid check digits. That leaves only a few, whose cards are read. A sale is found if exactly one of them is captured, has had no row yet, and the row fits it in amount, currency and expected fee. If two garbled rows of one run fit the same sale, neither has one.
+**The sale of a garbled reference.** Code tries every reference that differs in one digit or in two swapped neighbours and has valid check digits. That leaves only a few, whose cards are read. A sale with such a reference fits if it is captured and agrees with the row in amount, currency and expected fee, whether or not it has had its row. It is found if it is the only one that fits and still waits for its row. Sales that had their row count too, because a provider can send a row twice, the second time garbled, and then no other sale may be settled in place of the right one. If two garbled rows of one run fit the same sale, neither has one.
 
 A case goes through these states. Each change is written only if the case is still in the state before.
 
@@ -307,7 +307,7 @@ All but the real runs need no AWS account, and CI runs them, except for the size
 
 - **A wrong proposal can look right.** Code checks that a quote is real, not that it means what the agent takes it to mean. That is what the person is for.
 - **The fee our books expect stays as it is.** After a real change of the fee, every new window gives a new case, until the source of the captures expects the new fee.
-- **Garbled references with two possible sales** are explained at most, and not settled, even if a notice names the right one.
+- **Garbled references with two possible sales** are explained at most, and not settled, even if one of the two has had its row already, or a notice names the right one.
 - **Two garbled rows for one sale in different runs** do not see each other. The first one approved settles the sale. Both have the same amounts, so the money is right, but the entry may name the wrong one of the two rows. The other is then a row without a sale.
 - **A sale that is captured late.** Which sale a garbled reference stands for is judged when the cards are read, in the run and again at the approval. If the capture of the right sale comes only after that, another sale with the same terms and a similar reference can look like the only one that fits, and is settled in its place. The correct row of that other sale is then a `duplicate_row`.
 - **References that lost or gained a digit** are not recognised as garbled versions of a sale.
