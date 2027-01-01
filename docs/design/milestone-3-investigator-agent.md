@@ -162,7 +162,7 @@ The search compares plain words in up to 1,000 notices. It needs no index of its
 
 A case whose answer is `unexplained` is `unsolved` and keeps that answer. One that ends at a limit or after two failed tries is `unsolved` too, but has none.
 
-**The check of a proposal** is a pure function. The cause must be allowed for the case. Each notice must exist and must have been read by the agent in this case. Each quote must be in its notice word for word, apart from spaces and line breaks, and have 10 to 300 characters. If anything fails, the model is told what, and may try once more. After that the case is `unsolved`. An answer without a tool, or one cut off for its length, counts as a failed try too.
+**The check of a proposal** is a pure function. The cause must be allowed for the case. Each notice must exist and must have been read by the agent in this case. Each quote must be in its notice word for word, apart from spaces and line breaks, and have 10 to 300 characters. It may not begin or end inside a word or a number, because "3.1%" could be cut out of "13.1%". A proposal holds at most 20 quotes. If anything fails, the model is told what, and may try once more. After that the case is `unsolved`. An answer without a tool, or one cut off for its length, counts as a failed try too.
 
 **Limits**
 
