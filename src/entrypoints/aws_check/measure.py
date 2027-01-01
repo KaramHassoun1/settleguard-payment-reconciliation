@@ -6,7 +6,7 @@ import random
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import NamedTuple
 
@@ -105,7 +105,9 @@ def new_window(rows: int, seed: int, now: datetime) -> Window:
     """A window with an ID of its own, and payments that hardly any other run can have used."""
     # Out of ten billion references, of which a window uses fewer than 2 * rows.
     first_ref = secrets.randbelow(10**10 - 2 * rows)
-    data = generate(seed, rows, f"check-{now:%Y%m%dT%H%M%S.%fZ}", first_ref)
+    # Dated with the day of the run, so that no day message finds its payments overdue already.
+    today = now.astimezone(UTC).date()
+    data = generate(seed, rows, f"check-{now:%Y%m%dT%H%M%S.%fZ}", first_ref, today)
     return Window(data, seed, first_ref)
 
 
@@ -220,6 +222,7 @@ def _inspect(
     say(
         f"ledger {verdict(ledger.digest_ok)}, "
         f"trial balance {verdict(ledger.trial_balance_ok)}, "
+        f"waiting list {verdict(ledger.waiting_ok)}, "
         f"dead letters {verdict(not dead_letters)}"
     )
     metrics: Mapping[str, float] = {}

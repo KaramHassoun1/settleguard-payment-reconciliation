@@ -22,6 +22,11 @@ class LedgerResult:
     entries: int
     expected_exceptions: int
     exceptions: int
+    # The payments of the window that should wait for a payout, and that do.
+    expected_waiting: int
+    waiting: int
+    # Whether they are the same payments, which the two numbers alone do not tell.
+    waiting_ok: bool
     trial_balance_ok: bool
 
     @property
@@ -48,7 +53,7 @@ class Writes:
 
 @dataclass(frozen=True)
 class CheckReport:
-    # With the next three, all that it takes to generate the window again.
+    # With the next three, all that it takes to generate the window again. Its date is in the ID.
     window_id: str
     rows: int
     seed: int
@@ -75,11 +80,13 @@ class CheckReport:
     @property
     def passed(self) -> bool:
         balanced = self.ledger is not None and self.ledger.trial_balance_ok
+        waiting = self.ledger is not None and self.ledger.waiting_ok
         return (
             self.posted_parts == self.parts
             and not self.dead_letters
             and self.ledger_ok
             and balanced
+            and waiting
         )
 
 
@@ -115,6 +122,8 @@ def render(report: CheckReport, files: int) -> str:
             f"digest          {ledger.digest}",
             f"expected        {ledger.expected_digest}",
             f"trial balance   {verdict(ledger.trial_balance_ok)}",
+            f"waiting list    {verdict(ledger.waiting_ok)} "
+            f"({ledger.waiting:,} payments of {ledger.expected_waiting:,} expected)",
         ]
     if report.writes is not None:
         lines += ["", *_render_writes(report.writes)]

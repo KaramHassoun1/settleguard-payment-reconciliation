@@ -20,17 +20,25 @@ class _Contents(NamedTuple):
     entries: Sequence[Entry]
     statuses: Mapping[str, str]
     exceptions: Sequence[ReconException]
+    # The references on the waiting list.
+    waiting: set[str]
+
+    def digest(self) -> str:
+        return ledger_digest(self.entries, self.statuses, self.exceptions)
 
 
 def check_ledger(ledger: LedgerReader, data: Dataset) -> LedgerResult:
     expected, stored = _expected(data), _stored(ledger, data)
     return LedgerResult(
-        expected_digest=ledger_digest(*expected),
-        digest=ledger_digest(*stored),
+        expected_digest=expected.digest(),
+        digest=stored.digest(),
         expected_entries=len(expected.entries),
         entries=len(stored.entries),
         expected_exceptions=len(expected.exceptions),
         exceptions=len(stored.exceptions),
+        expected_waiting=len(expected.waiting),
+        waiting=len(stored.waiting),
+        waiting_ok=stored.waiting == expected.waiting,
         trial_balance_ok=balances_to_zero(stored.entries),
     )
 
@@ -44,7 +52,8 @@ def _expected(data: Dataset) -> _Contents:
     ]
     # Settlements come last, so a payment ends with the status that its last entry leaves.
     statuses = {entry.payment_ref: STATUS_CHANGES[entry.kind][1] for entry in entries}
-    return _Contents(entries, statuses, result.exceptions)
+    waiting = {capture.payment_ref for capture in data.waiting}
+    return _Contents(entries, statuses, result.exceptions, waiting)
 
 
 def _stored(ledger: LedgerReader, data: Dataset) -> _Contents:
@@ -64,4 +73,6 @@ def _stored(ledger: LedgerReader, data: Dataset) -> _Contents:
         ],
         {ref: status for ref, status in ledger.payment_statuses().items() if ref in refs},
         [e for e in ledger.exceptions() if e.window_id == data.close.window_id],
+        # The list holds the payments of other windows too.
+        {ref for _, ref in ledger.waiting() if ref in refs},
     )

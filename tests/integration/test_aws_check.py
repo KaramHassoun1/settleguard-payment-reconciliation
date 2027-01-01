@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from itertools import count, pairwise
 from pathlib import Path
 from typing import Any
@@ -360,6 +360,9 @@ def test_a_correct_pipeline_passes(
     assert report["ledger"]["digest"] == report["ledger"]["expected_digest"] == digest_of(ledger)
     assert report["ledger"]["entries"] == len(ledger.entries()) > 40
     assert report["ledger"]["exceptions"] == len(ledger.exceptions()) > 0
+    # The table holds nothing else, so every line of its list is of this window.
+    assert report["ledger"]["waiting"] == report["ledger"]["expected_waiting"]
+    assert report["ledger"]["waiting"] == len(ledger.waiting()) > 0
     printed = capsys.readouterr().out
     assert report["window_id"] in printed
     assert printed.splitlines()[-1] == "Result: passed"
@@ -444,7 +447,8 @@ def test_the_window_of_a_run_that_timed_out_can_be_made_again(
     assert stack.check("--seed", "5", "--timeout-minutes", "2", measured=None) == 1
 
     report = stack.report
-    again = generate(5, 40, report["window_id"], report["first_ref"])
+    # The ID of the window carries its date.
+    again = generate(5, 40, report["window_id"], report["first_ref"], START.date())
     assert set(again.events()) == set(stack.uploaded())
     inputs = f"40 rows, seed 5, first reference {report['first_ref']}"
     assert said_before_the_upload[0] == f"uploading window {report['window_id']}: {inputs}\n"
@@ -606,6 +610,89 @@ def test_a_wrong_ledger_fails_the_check(
     assert printed.splitlines()[-1] == "Result: FAILED"
 
 
+def unpaid(uploaded: Sequence[Event]) -> set[str]:
+    """The references of the captured payments that no row names, which wait for a payout."""
+    claimed = {event.payment_ref for event in uploaded if isinstance(event, SettlementRow)}
+    captured = {event.payment_ref for event in uploaded if isinstance(event, PaymentCaptured)}
+    return captured - claimed
+
+
+def test_the_report_counts_the_payments_that_wait(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert stack.check() == 0
+
+    expected = len(unpaid(stack.uploaded()))
+    ledger = stack.report["ledger"]
+    assert (ledger["expected_waiting"], ledger["waiting"]) == (expected, expected)
+    assert expected > 0
+    line = f"waiting list    ok ({expected} payments of {expected} expected)"
+    assert line in capsys.readouterr().out.splitlines()
+
+
+type Lines = set[tuple[date, str]]
+
+
+def without_a_line(lines: Lines, uploaded: Sequence[Event]) -> Lines:
+    gone = min(unpaid(uploaded))
+    return {(day, ref) for day, ref in lines if ref != gone}
+
+
+def with_a_settled_payment(lines: Lines, uploaded: Sequence[Event]) -> Lines:
+    claimed = {event.payment_ref for event in uploaded if isinstance(event, SettlementRow)}
+    paid = min(claimed - unpaid(uploaded) - {unknown_payment(uploaded)})
+    return lines | {(START.date(), paid)}
+
+
+def with_one_line_for_another(lines: Lines, uploaded: Sequence[Event]) -> Lines:
+    # As many lines as expected, so that only the references tell.
+    return with_a_settled_payment(without_a_line(lines, uploaded), uploaded)
+
+
+@pytest.mark.parametrize(
+    "change", [without_a_line, with_a_settled_payment, with_one_line_for_another]
+)
+def test_a_wrong_waiting_list_fails_the_check(
+    make_stack: MakeStack,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: Callable[[Lines, Sequence[Event]], Lines],
+) -> None:
+    ledger = InMemoryLedger()
+    stack = make_stack(ledger)
+    correct = ledger.waiting
+    monkeypatch.setattr(ledger, "waiting", lambda: change(correct(), stack.uploaded()))
+
+    assert stack.check() == 1
+
+    assert stack.report["passed"] is False
+    # Nothing else is wrong.
+    assert stack.report["ledger"]["digest"] == stack.report["ledger"]["expected_digest"]
+    assert "\nwaiting list    FAILED (" in capsys.readouterr().out
+
+
+def test_payments_of_others_on_the_waiting_list_do_not_count(
+    make_stack: MakeStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = InMemoryLedger()
+    stack = make_stack(ledger)
+    correct = ledger.waiting
+    monkeypatch.setattr(ledger, "waiting", lambda: correct() | {(START.date(), make_ref(0))})
+
+    assert stack.check() == 0
+
+    assert stack.report["ledger"]["waiting"] == stack.report["ledger"]["expected_waiting"]
+
+
+def test_the_window_has_the_date_of_the_run_in_utc() -> None:
+    # Early on the next day where the clock is two hours ahead of UTC.
+    ahead = datetime(2026, 12, 29, 1, 0, tzinfo=timezone(timedelta(hours=2)))
+
+    window = measure.new_window(40, 1, ahead)
+
+    assert window.data.close.window_date == date(2026, 12, 28)
+
+
 def test_a_trial_balance_that_is_not_zero_fails_the_check(
     stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -710,7 +797,7 @@ def test_a_dropout_during_the_wait_does_not_end_the_run(
 
 @pytest.mark.parametrize(
     "read",
-    ["GetQueueAttributes", "entries", "payment_statuses", "exceptions", "GetMetricData"],
+    ["GetQueueAttributes", "entries", "payment_statuses", "exceptions", "waiting", "GetMetricData"],
 )
 def test_a_dropout_after_the_wait_does_not_end_the_run(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str], read: str
@@ -845,10 +932,11 @@ def test_metrics_out_of_reach_until_the_timeout_leave_the_result_of_the_ledger(
 @pytest.mark.parametrize(
     ("wrong", "verdict"),
     [
-        ("nothing", "ledger ok, trial balance ok, dead letters ok"),
-        ("ledger", "ledger FAILED, trial balance ok, dead letters ok"),
-        ("trial balance", "ledger ok, trial balance FAILED, dead letters ok"),
-        ("dead letters", "ledger ok, trial balance ok, dead letters FAILED"),
+        ("nothing", "ledger ok, trial balance ok, waiting list ok, dead letters ok"),
+        ("ledger", "ledger FAILED, trial balance ok, waiting list ok, dead letters ok"),
+        ("trial balance", "ledger ok, trial balance FAILED, waiting list ok, dead letters ok"),
+        ("dead letters", "ledger ok, trial balance ok, waiting list ok, dead letters FAILED"),
+        ("waiting list", "ledger ok, trial balance ok, waiting list FAILED, dead letters ok"),
     ],
 )
 def test_the_verdict_is_said_before_the_metrics_are_asked_for(
@@ -864,6 +952,8 @@ def test_the_verdict_is_said_before_the_metrics_are_asked_for(
         monkeypatch.setattr(ledger, "exceptions", list)
     elif wrong == "trial balance":
         monkeypatch.setattr(checks, "balances_to_zero", lambda entries: False)
+    elif wrong == "waiting list":
+        monkeypatch.setattr(ledger, "waiting", set)
 
     def sleep(seconds: float) -> None:
         ImitatedStack.sleep(stack, seconds)
