@@ -5,6 +5,8 @@ them are in the same part, so matching the parts gives the same result as matchi
 """
 
 import hashlib
+from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from domain.events import MAX_ID_BYTES, WindowClosed
@@ -54,6 +56,16 @@ def split(event: WindowClosed, facts_per_part: int = FACTS_PER_PART) -> list[Par
     # Rounded up in integers, as the expected counts have no upper limit.
     count = min(BUCKETS, max(1, -(-facts // facts_per_part)))
     return [Part(event.window_id, index, count) for index in range(count)]
+
+
+def all_posted(parts: Collection[Part]) -> bool:
+    """Whether these parts of one window are all of it.
+
+    They can be of several splits, if the size of a part was changed in between. The parts of one
+    split do not complete another.
+    """
+    found = Counter(part.count for part in set(parts))
+    return any(number == count for count, number in found.items())
 
 
 def require_facts_per_part(facts_per_part: int) -> None:

@@ -27,7 +27,7 @@ from domain.matching import (
 )
 from domain.payments import Awaiting, Closing
 from domain.refs import make_ref
-from tests.assembly import post_facts, post_part, start_day
+from tests.assembly import close_window, post_facts, post_part, start_day
 from tests.fakes import (
     ForgetfulLedger,
     InMemoryCalendar,
@@ -311,6 +311,24 @@ def test_a_part_is_not_recorded_as_posted_before_its_late_payments_are_flagged()
         assert facts.posted_parts("w1") == {part}
         assert set(ledger.exceptions()) == set(map(missing_in_settlement, sales(count)))
         assert ledger.waiting() == set()
+
+
+def test_a_window_is_not_recorded_as_posted_before_its_late_payments_are_flagged() -> None:
+    count = 5
+    for stop_at in range(1, 2 * count + 1):
+        facts, ledger = stored(sales(count)), InterruptedLedger(stop_at)
+        calendar = InMemoryCalendar()
+        calendar.advance(DAY_FEB_1.day)
+        event = WindowClosed("close", "w1", count, 0, JAN_1)
+        close = close_window(facts, ledger, workers=1, calendar=calendar)
+        with pytest.raises(Interrupted):
+            close(event)
+        assert facts.posted_parts("w1") == set()
+
+        assert close(event) is True
+
+        assert facts.posted_parts("w1") == {Part("w1", 0, 1)}
+        assert set(ledger.exceptions()) == set(map(missing_in_settlement, sales(count)))
 
 
 def test_a_flag_whose_answer_is_lost_is_written_once() -> None:

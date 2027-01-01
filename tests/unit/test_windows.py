@@ -7,6 +7,7 @@ from datetime import date
 
 import pytest
 
+from application.parts import Part
 from application.ports import Fact
 from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, LateFact, WindowOverflow
@@ -32,6 +33,9 @@ from tests.fakes import (
     stored,
 )
 
+# What closing in one go records.
+WHOLE = Part("w1", 0, 1)
+
 DATA = generate(1, 100)
 SMALL = generate(2, 20)
 LATE = PaymentCaptured("late", "w1", make_ref(9999), 500, "USD", 10)
@@ -47,12 +51,15 @@ def test_a_window_waits_for_its_last_fact(missing: Fact) -> None:
     assert close_window(facts, ledger)(DATA.close) is False
     assert is_empty(ledger)
     assert facts.closed_window("w1") is None
+    assert facts.posted_parts("w1") == set()
 
     assert RecordFact(facts)(missing) is True
     assert close_window(facts, ledger)(DATA.close) is True
+    assert facts.posted_parts("w1") == {WHOLE}
     before = digest_of(ledger)
     assert close_window(facts, ledger)(DATA.close) is True
     assert digest_of(ledger) == before
+    assert facts.posted_parts("w1") == {WHOLE}
 
 
 @pytest.mark.parametrize("extra", [LATE, replace(DATA.rows[0], event_id="extra")])
@@ -71,12 +78,10 @@ def test_too_many_captures_are_an_error_even_while_rows_are_missing() -> None:
 
 
 def test_an_empty_window_closes() -> None:
-    ledger = InMemoryLedger()
-    assert (
-        close_window(InMemoryFactStore(), ledger)(WindowClosed("close", "w1", 0, 0, WINDOW_DATE))
-        is True
-    )
+    facts, ledger = InMemoryFactStore(), InMemoryLedger()
+    assert close_window(facts, ledger)(WindowClosed("close", "w1", 0, 0, WINDOW_DATE)) is True
     assert is_empty(ledger)
+    assert facts.posted_parts("w1") == {WHOLE}
 
 
 @pytest.mark.parametrize("workers", [1, 8])
@@ -181,8 +186,38 @@ def test_closing_can_be_rerun_after_stopping_at_any_write() -> None:
         facts, ledger = stored(facts_of(SMALL)), InterruptedLedger(stop_at)
         with pytest.raises(Interrupted):
             close_window(facts, ledger, workers=1)(SMALL.close)
+        assert facts.posted_parts("w1") == set()
         assert close_window(facts, ledger, workers=1)(SMALL.close) is True
         assert digest_of(ledger) == digest_of(whole)
+        assert facts.posted_parts("w1") == {WHOLE}
+
+
+class StopsBeforeRecording(InMemoryFactStore):
+    """Stops once, after everything is posted and before the window is recorded as posted."""
+
+    stops = True
+
+    def mark_posted(self, part: Part) -> None:
+        if self.stops:
+            self.stops = False
+            raise Interrupted
+        super().mark_posted(part)
+
+
+def test_a_window_that_was_not_recorded_as_posted_can_be_closed_again() -> None:
+    facts, ledger = StopsBeforeRecording(), InMemoryLedger()
+    RecordFact(facts)(LATE)
+    close = WindowClosed("close", "w1", 1, 0, WINDOW_DATE)
+    with pytest.raises(Interrupted):
+        close_window(facts, ledger)(close)
+    assert facts.posted_parts("w1") == set()
+    assert ledger.entries() == [capture_entry(LATE)]
+    before = contents(ledger)
+
+    assert close_window(facts, ledger)(close) is True
+
+    assert facts.posted_parts("w1") == {WHOLE}
+    assert contents(ledger) == before
 
 
 def test_a_late_fact_cannot_block_a_half_posted_window() -> None:

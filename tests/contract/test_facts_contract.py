@@ -10,7 +10,7 @@ import pytest
 from application.parts import BUCKETS, Part, bucket_of
 from application.ports import AddResult, Fact
 from domain.errors import FactConflict
-from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import Evidence, PaymentCaptured, SettlementRow, WindowClosed
 from domain.refs import make_ref
 from tests.assembly import AnyFactStore
 from tests.fakes import WINDOW_DATE
@@ -112,6 +112,28 @@ def test_facts_are_read_back_for_their_own_window_only(facts: AnyFactStore) -> N
     assert facts.load("w2") == ([elsewhere], [])
     assert facts.counts("w3") == (0, 0)
     assert facts.load("w3") == ([], [])
+
+
+def test_hundreds_of_facts_are_found_by_their_evidence(facts: AnyFactStore) -> None:
+    # Each ID is in both windows, for a capture in one and for a row in the other.
+    captures = [replace(CAPTURE, event_id=f"e{n}", payment_ref=make_ref(n)) for n in range(125)]
+    rows = [replace(ROW, event_id=f"e{n}", window_id="w2", net_minor=-n) for n in range(125)]
+    everything: list[Fact] = [*captures, *rows]
+    with ThreadPoolExecutor(8) as pool:
+        assert set(pool.map(facts.add, [*everything, CAPTURE])) == {AddResult.ADDED}
+
+    # An ID that only another window has, and a window that holds nothing.
+    unknown = [Evidence("w2", "c1"), Evidence("w3", "e1")]
+    asked = [*(fact.evidence for fact in everything), *unknown]
+
+    assert facts.facts_of(asked) == {fact.evidence: fact for fact in everything}
+
+
+def test_evidence_can_be_repeated_unknown_or_empty(facts: AnyFactStore) -> None:
+    facts.add(CAPTURE)
+    assert facts.facts_of([CAPTURE.evidence] * 3) == {CAPTURE.evidence: CAPTURE}
+    assert facts.facts_of({ROW.evidence}) == {}
+    assert facts.facts_of([]) == {}
 
 
 def test_a_window_is_closed_once(facts: AnyFactStore) -> None:

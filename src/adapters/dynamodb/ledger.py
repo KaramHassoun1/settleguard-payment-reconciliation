@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from datetime import date
 from typing import TYPE_CHECKING
 
+from adapters.dynamodb.batches import get_items
 from adapters.dynamodb.items import (
     card_key,
     from_card,
@@ -29,6 +30,7 @@ from adapters.dynamodb.items import (
 )
 from adapters.dynamodb.transactions import Item, transact
 from application.ports import (
+    CardFinder,
     ExceptionWriter,
     LedgerReader,
     PaymentCards,
@@ -57,7 +59,7 @@ def _no_hook(point: str) -> None:
     pass
 
 
-class DynamoLedger(PaymentCards, RowKeeper, WaitingList, ExceptionWriter, LedgerReader):
+class DynamoLedger(PaymentCards, CardFinder, RowKeeper, WaitingList, ExceptionWriter, LedgerReader):
     """`hook` is called with the name of the point that a write has reached, so that tests can stop
     the process there: "before_post" and "after_post" for an entry, "before_change" and
     "after_change" for a change of a card without one, and "before_exception" before an exception
@@ -90,6 +92,12 @@ class DynamoLedger(PaymentCards, RowKeeper, WaitingList, ExceptionWriter, Ledger
             return False
         self._hook(f"after_{kind}")
         return True
+
+    def cards_of(self, payment_refs: Collection[str]) -> dict[str, Card]:
+        keys = [card_key(payment_ref) for payment_ref in payment_refs]
+        items = get_items(self._client, self._table, keys, self._sleep)
+        stored = {card.payment_ref: card for card in map(to_card, items)}
+        return {ref: stored.get(ref, Card(ref)) for ref in payment_refs}
 
     def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
         # The key names the row, and a stored row never changes, so writing again replaces like

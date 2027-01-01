@@ -48,8 +48,10 @@ A port is an interface to the outside world that stands for one role. All are in
 | `FactRecorder` | Adding a fact to an open window | `RecordFact` | `DynamoFactStore` |
 | `WindowState` | Counting the facts of a window, closing it, and whether it is closed | `CloseWindow`, `CloseInParts`, `PostPart` | `DynamoFactStore` |
 | `FactReader` | Reading the facts of a window or a part | `CloseWindow`, `PostPart` | `DynamoFactStore` |
-| `PartProgress` | Which parts are posted | `CloseInParts`, `PostPart`, the AWS check | `DynamoFactStore` |
+| `FactFinder` | Looking up facts of any window by their evidence | Tests. No use case yet | `DynamoFactStore` |
+| `PartProgress` | Which parts are posted | `CloseWindow`, `CloseInParts`, `PostPart`, the AWS check | `DynamoFactStore` |
 | `PaymentCards` | Reading the card of a payment and writing a change of it | `ReconcilePayment`, `FlagPayment` | `DynamoLedger` |
+| `CardFinder` | Reading the cards of many payments at once | Tests. No use case yet | `DynamoLedger` |
 | `RowKeeper` | Keeping rows that came before their capture | `ReconcilePayment` | `DynamoLedger` |
 | `ExceptionWriter` | Opening and closing an exception | `ReconcilePayment` | `DynamoLedger` |
 | `WaitingList` | Which payments of a section have waited since a date | `FlagSection` | `DynamoLedger` |
@@ -73,7 +75,7 @@ Each is a class in a file of its own in `application/use_cases`.
 |---|---|---|
 | `RecordFact` | Stores a fact, and rejects a late one | |
 | `RecordNotice` | Stores a notice, which belongs to no window | |
-| `CloseWindow` | Freezes a window and posts all of it | `PostFacts` |
+| `CloseWindow` | Freezes a window, posts all of it and records it as one posted part | `PostFacts` |
 | `CloseInParts` | Freezes a window and sends a message for each part that is not posted yet | |
 | `PostPart` | Posts one part of a frozen window | `PostFacts` |
 | `PostFacts` | Reconciles every payment that some facts name, then flags those that are overdue already | `ReconcilePayment`, `FlagPayment` |
@@ -162,8 +164,10 @@ decides one window by itself. The AWS check and the benchmark use it to work out
 in one go, for a worker without a time limit. `CloseInParts` and `StartDayInSections` send messages
 for a function, which has one. `HandleEvent` calls whichever it was given and does not know which,
 so it needs the ports of neither. These are the two places where one use case can stand in for
-another, and the reason is that time limit. Rejected: only the way with messages, which would give
-the local worker a queue of parts that it has no other use for.
+another, and the reason is that time limit. Either way the posted parts of a window are recorded:
+`PostPart` records its own, and `CloseWindow` the whole window as a single one. So `all_posted` can
+tell from them whether a window is posted whole. Rejected: only the way with messages, which would
+give the local worker a queue of parts that it has no other use for.
 
 **The limits of a service live in its adapter.** SQS allows a delay of 900 seconds, and `SqsSender`
 shortens a longer one. `deliver_event.py` also holds 900 seconds, but as a rule of ours: the longest

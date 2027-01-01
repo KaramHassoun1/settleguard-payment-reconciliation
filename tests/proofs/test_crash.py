@@ -16,6 +16,7 @@ from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.sqlite.queue import SqliteQueue
 from application.codec import to_json
+from application.parts import all_posted
 from application.use_cases.drain_queue import DrainReport
 from synthetic.generator import generate
 from tests.assembly import drain_queue
@@ -84,12 +85,22 @@ def ledger(client: DynamoDBClient, table_name: str) -> DynamoLedger:
     return DynamoLedger(client, table_name)
 
 
+@pytest.fixture
+def facts(client: DynamoDBClient, table_name: str) -> DynamoFactStore:
+    """Says what the workers have recorded as posted."""
+    return DynamoFactStore(client, table_name)
+
+
 def worker_arguments(queue_path: Path, table: str, point: str, nth: int) -> list[object]:
     return [WORKER, queue_path, table, point, nth]
 
 
 def finish_and_check(
-    queue_path: Path, table: str, ledger: DynamoLedger, reference: Reference
+    queue_path: Path,
+    table: str,
+    facts: DynamoFactStore,
+    ledger: DynamoLedger,
+    reference: Reference,
 ) -> None:
     """Start a worker that is left alone, and check that nothing was lost or posted twice."""
     worker = run_worker(worker_arguments(queue_path, table, "none", 0))
@@ -100,6 +111,7 @@ def finish_and_check(
     assert len(entries) == reference.entry_count
     assert digest_of(ledger) == reference.digest
     assert set(ledger.exceptions()) == DATA.answer_key
+    assert all_posted(facts.posted_parts(DATA.close.window_id))
 
     with closing(SqliteQueue(queue_path)) as queue:
         assert queue.pending() == 0
@@ -115,6 +127,7 @@ def test_kill_then_restart_gives_the_same_ledger(
     nth: int | Literal["last"],
     queue_path: Path,
     table_name: str,
+    facts: DynamoFactStore,
     ledger: DynamoLedger,
     reference: Reference,
 ) -> None:
@@ -126,15 +139,21 @@ def test_kill_then_restart_gives_the_same_ledger(
     written = {"before_post": call - 1, "after_post": call}
     if point in written:
         assert len(ledger.entries()) == written[point]
+        # So nobody takes the window for complete.
+        assert not all_posted(facts.posted_parts(DATA.close.window_id))
     else:
         # The message that was just handled is still there, and every one before it is gone.
         waiting = len(DATA.events()) - call
         assert stored_messages(queue_path) == Counter({"in flight": 1, "waiting": waiting})
-    finish_and_check(queue_path, table_name, ledger, reference)
+    finish_and_check(queue_path, table_name, facts, ledger, reference)
 
 
 def test_repeated_kills_give_the_same_ledger(
-    queue_path: Path, table_name: str, ledger: DynamoLedger, reference: Reference
+    queue_path: Path,
+    table_name: str,
+    facts: DynamoFactStore,
+    ledger: DynamoLedger,
+    reference: Reference,
 ) -> None:
     written = 0
     for nth in (1, 2, 3):
@@ -143,4 +162,4 @@ def test_repeated_kills_give_the_same_ledger(
         written += nth
         assert len(ledger.entries()) == written
 
-    finish_and_check(queue_path, table_name, ledger, reference)
+    finish_and_check(queue_path, table_name, facts, ledger, reference)
