@@ -102,20 +102,35 @@ def test_sales_without_a_name_do_not_take_those_of_another_formula_along() -> No
     assert find_fit(others) == Fit(frozenset(others), OTHER)
 
 
-@pytest.mark.parametrize("dearest", [200, 500])
-def test_low_prices_have_no_name_and_stay_together(dearest: int) -> None:
-    # Few of these fees change if the percentage does by 0.01, and no formula close to the best one
-    # explains all of them.
+@pytest.mark.parametrize(("dearest", "formula"), [(200, None), (500, NEW)])
+def test_low_prices_stay_together_and_the_lowest_have_no_name(
+    dearest: int, formula: FeeFormula | None
+) -> None:
+    # Few of these fees change if the percentage does by 0.01. Up to 5.00 enough of them do to tell
+    # the formulas apart, and up to 2.00 too few.
     rows = charges(NEW, random.Random(4).choices(range(100, dearest + 1), k=400))
 
-    assert find_fit(rows) == Fit(frozenset(rows), None)
+    assert find_fit(rows) == Fit(frozenset(rows), formula)
 
 
-@pytest.mark.parametrize("errors", [0, 10])
-def test_a_few_sales_at_other_prices_name_the_fee_of_a_frequent_one(errors: int) -> None:
-    rows = charges(NEW, [10_000] * 400 + AMOUNTS[:9])
+def test_two_fees_that_are_nearly_the_same_at_low_prices_name_none() -> None:
+    # "3.05% + 0.30" explains most sales of both, but it is the fee of neither.
+    rng = random.Random(5)
+    rows = charges(NEW, rng.choices(range(100, 501), k=400))
+    rows += charges(FeeFormula(300, 30), rng.choices(range(100, 501), k=300))
 
-    assert find_fit(rows + random_errors(errors)) == Fit(frozenset(rows), NEW)
+    fit = find_fit(rows)
+
+    assert fit is not None
+    assert fit.formula is None
+
+
+@pytest.mark.parametrize("others", [9, 60])
+def test_a_few_sales_at_other_prices_name_the_fee_of_a_frequent_one(others: int) -> None:
+    amounts = random.Random(0).sample(range(500, 30_000), others)
+    rows = charges(NEW, [10_000] * 400 + amounts)
+
+    assert find_fit(rows) == Fit(frozenset(rows), NEW)
 
 
 @pytest.mark.parametrize(
@@ -123,11 +138,11 @@ def test_a_few_sales_at_other_prices_name_the_fee_of_a_frequent_one(errors: int)
     [
         pytest.param(4, 0, True, id="four"),
         pytest.param(3, 0, False, id="three"),
-        pytest.param(4, 16, True, id="a-fifth"),
-        pytest.param(4, 17, False, id="less-than-a-fifth"),
+        pytest.param(4, 4, True, id="half"),
+        pytest.param(4, 5, False, id="less-than-half"),
     ],
 )
-def test_four_other_sales_and_a_fifth_of_them_are_needed(
+def test_four_other_sales_and_half_of_them_are_needed(
     others: int, errors: int, is_named: bool
 ) -> None:
     price = charges(NEW, [10_000] * 400)
@@ -191,6 +206,16 @@ def test_a_sale_belongs_to_a_group_without_a_name_from_a_quarter_on(
     fit = find_fit({price: 400, dearer: 1})
 
     assert fit == Fit(frozenset([price, dearer] if is_kept else [price]), None)
+
+
+def test_a_group_without_a_name_can_hold_what_the_best_formula_does_not_explain() -> None:
+    # NEW is the best, as only it explains the five sales of 200.00. The 200 formulas below 2% give
+    # 3.40 for 100.50 too, and NEW gives 3.41.
+    price = Charge(10_000, 340)
+    near = Charge(10_050, 340)
+    rows = Counter({price: 400, Charge(20_000, NEW.fee_of(20_000)): 5, near: 1})
+
+    assert find_fit(rows) == Fit(frozenset([price, near]), None)
 
 
 def test_a_high_percentage_is_found_although_few_fees_reach_it() -> None:
@@ -305,11 +330,11 @@ def by_definition(rows: Counter[Charge]) -> Fit | None:
         explained_by = Counter(charge for formula in formulas for charge in fits[formula])
         return frozenset(c for c in rows if explained_by[c] * 4 >= len(formulas))
 
-    left_out = rows.keys() - group(close)
-    others = {formula: len(fits[formula] & left_out) for formula in close}
-    most = max(others.values())
-    if most >= 4 and most * 5 >= len(left_out):
-        close = [formula for formula in close if others[formula] * 10 >= most * 9]
+    differing = {c for c in rows if not all(c in fits[formula] for formula in close)}
+    explains = {formula: len(fits[formula] & differing) for formula in close}
+    most = max(explains.values())
+    if most >= 4 and most * 2 >= len(differing):
+        close = [formula for formula in close if explains[formula] * 10 >= most * 9]
     return Fit(group(close), close[0] if len(close) == 1 else None)
 
 
@@ -424,7 +449,7 @@ def test_other_prices_name_the_fee_of_a_frequent_one_in_a_large_group_too() -> N
     # More than nine tenths of the sales have one price, so hundreds of formulas are close.
     price = charges(NEW, [10_000] * 10 * MAX_SEARCHED)
     others = charges(NEW, range(20_000, 20_000 + MAX_SEARCHED))
-    unexplained = Counter(Charge(amount, -1) for amount in MANY_AMOUNTS)
+    unexplained = Counter(Charge(amount, -1) for amount in MANY_AMOUNTS[:MAX_SEARCHED])
 
     assert find_fit(price + others + unexplained) == Fit(frozenset(price + others), NEW)
     assert find_fit(price + unexplained) == Fit(frozenset(price), None)

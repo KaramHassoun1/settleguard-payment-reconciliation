@@ -22,9 +22,11 @@ MAX_MISSED = 10  # a tenth
 # their own.
 MIN_AGREED = 4  # a quarter
 
-# So many different charges beside those of the group tell which of the close formulas is the real
-# one. Chance made up to three of ten random errors fit the same formula.
-MIN_OTHERS = 4
+# The charges on which the close formulas differ tell which of them is the real one, if it explains
+# so many. Up to three of ten random errors fitted one formula by chance, and where the fees of two
+# formulas are mixed, a wrong one between them explains some of both.
+MIN_DECIDING = 4
+MIN_DECIDING_SHARE = 2  # a half
 
 # Each percentage is tried on each charge that is searched, so this limits the time of a search.
 MAX_SEARCHED = 5_000
@@ -68,15 +70,14 @@ def find_fit(rows: Mapping[Charge, int]) -> Fit | None:
     best formula explains fewer than 10 rows or less than a fifth of them.
 
     Another formula is close to the best one if it explains at least nine tenths of the same rows.
-    If none is close, the best one has a name, and the charges are those it explains. Otherwise
-    there is no name, and the charges are those that at least a quarter of the close formulas
-    explain. The best one counts as one of them.
+    If none is close, the best one has a name, and the charges are those it explains.
 
-    The charges that are left out then can still tell the close formulas apart, for example if most
-    sales have one price and a few have others. If one formula explains at least 4 of them and a
-    fifth, only the formulas that explain nine tenths as many stay close. A single one gets its name
-    and all charges it explains. Otherwise a quarter of those that stay decides about the charges.
-    Different charges count here, not rows, as many sales at one other price say no more than one.
+    Otherwise the charges decide on which the close formulas differ, which are those that not all of
+    them explain. If one formula explains at least 4 of them and half, only the formulas that
+    explain nine tenths as many stay close. Different charges count here, not rows, as many sales at
+    one other price say no more than one. If a single formula stays, it has a name, and the charges
+    are those it explains. If several do, there is no name, and the charges are those that at least
+    a quarter of them explain.
 
     All of this is exact for up to 5,000 different charges. Of a larger group, only a part is
     searched, and then two things can differ. Another formula than the best one can be chosen, one
@@ -92,11 +93,13 @@ def find_fit(rows: Mapping[Charge, int]) -> Fit | None:
     near, close = _find_close(best, own if len(own) <= MAX_SEARCHED else _take_part(own))
     if len(close) == 1:
         return Fit(frozenset(own), best)
-    charges = _agreed(close, near, rows)
-    left = _told_apart(close, near, rows.keys() - charges)
+    agreeing = _count_agreeing(close, near, rows)
+    differing = [charge for charge in rows if agreeing[charge] < len(close)]
+    left = _told_apart(close, near, differing)
     if len(left) < len(close):
-        charges = _agreed(left, near, rows)
-    return Fit(charges, left[0] if len(left) == 1 else None)
+        agreeing = _count_agreeing(left, near, rows)
+    charges = (charge for charge, count in agreeing.items() if count * MIN_AGREED >= len(left))
+    return Fit(frozenset(charges), left[0] if len(left) == 1 else None)
 
 
 def _find_best(rows: Mapping[Charge, int]) -> FeeFormula | None:
@@ -140,19 +143,20 @@ def _find_close(best: FeeFormula, own: Mapping[Charge, int]) -> tuple[int, list[
     return near, list(_search(own, total - may_miss, percentages))
 
 
-def _agreed(
+def _count_agreeing(
     close: Collection[FeeFormula], near: int, charges: Iterable[Charge]
-) -> frozenset[Charge]:
-    """The charges that at least a quarter of the formulas explain."""
-    counts = Counter(charge for charge, _ in _explanations(close, near, charges))
-    return frozenset(charge for charge, count in counts.items() if count * MIN_AGREED >= len(close))
+) -> Counter[Charge]:
+    """Count how many of the formulas explain each charge."""
+    return Counter(charge for charge, _ in _explanations(close, near, charges))
 
 
-def _told_apart(close: list[FeeFormula], near: int, others: Collection[Charge]) -> list[FeeFormula]:
-    """Keep the formulas that explain the most of the other charges, or all if these are too few."""
-    counts = Counter(formula for _, formula in _explanations(close, near, others))
+def _told_apart(
+    close: list[FeeFormula], near: int, differing: Collection[Charge]
+) -> list[FeeFormula]:
+    """Keep the formulas that explain the most of the charges, or all if even these are too few."""
+    counts = Counter(formula for _, formula in _explanations(close, near, differing))
     most = max(counts.values(), default=0)
-    if most < MIN_OTHERS or most * MIN_SHARE < len(others):
+    if most < MIN_DECIDING or most * MIN_DECIDING_SHARE < len(differing):
         return close
     return [formula for formula in close if (most - counts[formula]) * MAX_MISSED <= most]
 
