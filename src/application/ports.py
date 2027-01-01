@@ -10,7 +10,7 @@ from application.parts import Part
 from domain.events import Evidence, Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
-from domain.payments import Card, Change, Closing
+from domain.payments import Card, CaseRef, Change, Closing
 
 Fact = PaymentCaptured | SettlementRow
 
@@ -174,6 +174,59 @@ class ExceptionWriter(Protocol):
 
     def close(self, closing: Closing) -> None:
         """Store the exception as closed, whether or not it is there. Final."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class StoredException:
+    """What is stored of an exception now.
+
+    `exception` has the first 1,000 pieces of evidence at most. An ID is made from all of them, so
+    `exception.exception_id` can be another ID than the one it is stored under. Go by the ID that
+    it was found by.
+    """
+
+    exception: ReconException
+    # None if it is in no case, and for every closed one, even if it was in a case before.
+    case: int | None
+    closed_by: Evidence | CaseRef | None  # None while it is open
+
+
+class OpenExceptions(Protocol):
+    def unassigned(self) -> Iterator[str]:
+        """The IDs of the exceptions that are open and in no case, in no particular order.
+
+        They are read as they are asked for, and may be closed or put into a case meanwhile. May
+        lag behind: one that has just been opened can be missing, and one that has just been closed
+        or put into a case can still be there.
+        """
+        ...
+
+
+class ExceptionFinder(Protocol):
+    def exceptions_of(self, ids: Collection[str]) -> dict[str, StoredException]:
+        """The exceptions with these IDs, as they are now. What is not stored is left out.
+
+        An ID may be named more than once.
+        """
+        ...
+
+
+class CaseMarks(Protocol):
+    """Puts an open exception into one case at most, by the number of the case."""
+
+    def assign(self, exception_id: str, case: int) -> bool:
+        """True if the exception is in this case now, so again gives True.
+
+        False, and nothing is written, if it is in another case, closed or not stored.
+        """
+        ...
+
+    def release(self, exception_id: str, case: int) -> None:
+        """Take the exception out of this case.
+
+        Changes nothing if it is in another case or in none, closed or not stored.
+        """
         ...
 
 

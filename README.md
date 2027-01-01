@@ -220,9 +220,9 @@ Each use case is a class that is given the interfaces it needs and no others. Th
 `application/ports.py`, one for each role, such as `PaymentCards` or `FactReader`. Rules such as "a
 late fact is rejected" live in the use cases, not in the database code. The tests in
 `tests/contract` run against each implementation of the fact store, the ledger with its cards, the
-calendar, the notices and the queue, including the in-memory ones used by fast tests. A replacement
-adapter has to pass the same tests. The SQS and S3 adapters are tested against `moto`, which
-imitates both inside the test process.
+exceptions, the calendar, the notices and the queue, including the in-memory ones used by fast
+tests. A replacement adapter has to pass the same tests. The SQS and S3 adapters are tested against
+`moto`, which imitates both inside the test process.
 
 The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
 around them differ, because the local queue is first in, first out, and SQS is not.

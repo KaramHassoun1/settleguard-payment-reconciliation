@@ -5,6 +5,7 @@ Without a calendar, no day has started. Without a store for notices, they are no
 
 from collections.abc import Callable
 
+from adapters.dynamodb.exceptions import DynamoExceptions
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.dynamodb.notices import DynamoNotices
@@ -26,10 +27,17 @@ from application.use_cases.record_notice import RecordNotice
 from application.use_cases.start_day import StartDay
 from application.use_cases.start_day_in_sections import StartDayInSections
 from application.waiting import WAITING_DAYS
-from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger, InMemoryNotices
+from tests.fakes import (
+    InMemoryCalendar,
+    InMemoryExceptions,
+    InMemoryFactStore,
+    InMemoryLedger,
+    InMemoryNotices,
+)
 
 AnyFactStore = InMemoryFactStore | DynamoFactStore
 AnyLedger = InMemoryLedger | DynamoLedger
+AnyExceptions = InMemoryExceptions | DynamoExceptions
 AnyNotices = InMemoryNotices | DynamoNotices
 
 

@@ -54,6 +54,9 @@ A port is an interface to the outside world that stands for one role. All are in
 | `CardFinder` | Reading the cards of many payments at once | Tests. No use case yet | `DynamoLedger` |
 | `RowKeeper` | Keeping rows that came before their capture | `ReconcilePayment` | `DynamoLedger` |
 | `ExceptionWriter` | Opening and closing an exception | `ReconcilePayment` | `DynamoLedger` |
+| `OpenExceptions` | Which exceptions are open and in no case | Tests. No use case yet | `DynamoExceptions` |
+| `ExceptionFinder` | Reading many exceptions at once by their IDs | Tests. No use case yet | `DynamoExceptions` |
+| `CaseMarks` | Putting an open exception into one case at most, and taking it out | Tests. No use case yet | `DynamoExceptions` |
 | `WaitingList` | Which payments of a section have waited since a date | `FlagSection` | `DynamoLedger` |
 | `Calendar` | The latest day that a day message has brought | `PostFacts`, `StartDay`, `StartDayInSections` | `DynamoCalendar` |
 | `NoticeRecorder` | Adding a notice of the provider | `RecordNotice` | `DynamoNotices` |
@@ -64,8 +67,8 @@ A port is an interface to the outside world that stands for one role. All are in
 | `MessageQueue` | Receiving messages and releasing them | `DrainQueue` | `SqliteQueue` |
 
 `tests/fakes.py` holds in-memory versions of all but `FileStore`. The tests in `tests/contract` run
-against each implementation of the fact store, the ledger with its cards, the calendar, the notices
-and the queue.
+against each implementation of the fact store, the ledger with its cards, the exceptions, the
+calendar, the notices and the queue.
 
 ## Use cases
 
@@ -115,12 +118,26 @@ exceptions in one transaction, and the reader of the ledger has to understand wh
 store. Rejected: one class per port, which would spread the format of the items over several
 classes. `DynamoCalendar` is a class of its own, because its item is in no transaction. So is
 `DynamoNotices`, because no other store touches its items. It keeps each notice in two, one to find
-it by its ID and one by its day, and writes them in one transaction.
+it by its ID and one by its day, and writes them in one transaction. `DynamoExceptions` is also a
+class of its own, although it marks the same items that `DynamoLedger` opens and closes. A mark is
+never in a transaction with a card, and whoever works on cases gets no object that can post. Both
+take the format of the items from `items.py`.
 
 **Formats of the items in `items.py`.** It says how entries, cards, exceptions, lines of the waiting
-list and kept rows look in the table, and the fields of a capture or a row, which the facts use too.
+list and kept rows look in the table, which exceptions are in the index, and the fields of a capture
+or a row, which the facts use too.
 Rejected: formats inside `ledger.py` and `facts.py`, where the stores would have to import them from
 each other and the transactions would be hidden among them.
+
+**An index for the open exceptions.** `open-exceptions` holds the exceptions that are open and in no
+case, because only their items have the attribute that is its key. The write that opens an exception
+puts it in, and the one that closes it or marks it with a case takes it out. The index has 16
+sections, so that no single partition takes all writes of a large window, and it holds only the keys
+of the items. It can lag behind the table, so a mark is decided by its conditions on the item.
+Rejected: a scan, which would read and pay for the whole table to find a few items. Also rejected: a
+list with items of its own, like the waiting list. It would not lag, but it takes a second write in
+each transaction that opens or closes an exception, and a right to delete these items. Today only
+lines of the waiting list can be deleted.
 
 **One card for each payment, and one `apply`.** What later windows need to know of a payment is on
 one item, its card. Rows that came before their sale are items of their own, and the card notes
@@ -217,7 +234,7 @@ module in `infra/cdk/settleguard_infra`:
 | Stack | Holds | Needs |
 |---|---|---|
 | `settleguard-dev-alerts` | The topic for the alerts, with the email address | |
-| `settleguard-dev-storage` | The table | |
+| `settleguard-dev-storage` | The table and its index | |
 | `settleguard-dev-post-parts` | The function, its role and log group, the parts queue, its dead-letter queue and the alarm | The table and the alert topic |
 | `settleguard-dev-record-events` | The same, with the events queue. Also the daily schedule and its role | The table, the parts queue and the alert topic |
 | `settleguard-dev-split-files` | The same, with the files queue. Also the inbox, and the function that empties it when the stack is deleted | The events queue, its dead-letter queue and the alert topic |
