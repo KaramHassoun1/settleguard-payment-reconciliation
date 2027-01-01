@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import random
 import secrets
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from collections.abc import Callable, Collection, Mapping
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import NamedTuple
 
@@ -15,6 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from application.codec import to_json
 from application.parts import split
 from entrypoints.aws_check.checks import check_ledger
+from entrypoints.aws_check.late import LatePayouts, late_payouts, send_late_payouts
 from entrypoints.aws_check.report import (
     CheckReport,
     LedgerResult,
@@ -23,56 +23,26 @@ from entrypoints.aws_check.report import (
     one_line,
     say,
 )
-from entrypoints.aws_check.stack import METRICS, CannotRun, Deployment, is_temporary
+from entrypoints.aws_check.stack import METRICS, CannotRun, Deployment
+from entrypoints.aws_check.watching import Patience, look_at, wait_for_parts
 from entrypoints.reports import verdict
 from synthetic.generator import Dataset, generate
 
 FILES = 4
 # One event in this many is uploaded a second time.
 REPEAT_ONE_IN = 20
-POLL_SECONDS = 2
 # CloudWatch shows what happened a few minutes late.
 METRICS_DELAY_SECONDS = 180
 
 # From the cost table of the design. An estimate, which leaves conflicts out.
 WRITE_UNITS_PER_FACT = 4
 WRITE_UNITS_PER_ENTRY = 4
+# For a line of the waiting list, once when it is written and once when it is taken off.
+WRITE_UNITS_PER_WAITING_LINE = 2
 # The price of an on-demand write unit by Region, from the AWS price list of December 2026.
 NANODOLLARS_PER_WRITE_UNIT = {"us-east-1": 625, "eu-north-1": 670}
 # Its price stands in for that of a Region not listed above. The report names the one it used.
 DEFAULT_PRICE_REGION = "us-east-1"
-
-
-@dataclass
-class _Patience:
-    """Calls AWS again while it is out of reach, up to a deadline."""
-
-    window_id: str
-    deadline: datetime
-    now: Callable[[], datetime]
-    sleep: Callable[[float], None]
-
-    def ask[T](self, call: Callable[[], T], at_deadline: str = "") -> T:
-        """What `call` returns. Raises CannotRun at the deadline, and a refusal at once.
-
-        `at_deadline` is what to say then, if it is not that the end of the window is unknown.
-        """
-        said = False
-        while True:
-            try:
-                return call()
-            except (BotoCoreError, ClientError) as error:
-                if not is_temporary(error):
-                    raise
-                if self.now() >= self.deadline:
-                    outcome = at_deadline or f"so it is not known how window {self.window_id} ended"
-                    raise CannotRun(
-                        f"AWS was out of reach until the timeout, {outcome}: {one_line(error)}"
-                    ) from error
-                if not said:
-                    say(f"no answer from AWS yet, trying again: {one_line(error)}")
-                    said = True
-            self.sleep(POLL_SECONDS)
 
 
 class Window(NamedTuple):
@@ -83,29 +53,13 @@ class Window(NamedTuple):
     first_ref: int
 
 
-class _Look(NamedTuple):
-    """What one look at the stack saw."""
-
-    began: datetime
-    dead_letters: dict[str, int]
-    # How many parts of the window are posted.
-    posted: int
-
-
-class _Wait(NamedTuple):
-    """How the wait for the parts ended."""
-
-    last: _Look
-    # From the start of the check until the last look ended, and until the look before it began.
-    waited: timedelta
-    waited_before: timedelta
-
-
 def new_window(rows: int, seed: int, now: datetime) -> Window:
     """A window with an ID of its own, and payments that hardly any other run can have used."""
     # Out of ten billion references, of which a window uses fewer than 2 * rows.
     first_ref = secrets.randbelow(10**10 - 2 * rows)
-    data = generate(seed, rows, f"check-{now:%Y%m%dT%H%M%S.%fZ}", first_ref)
+    # Dated with the day of the run, so that no day message finds its payments overdue already.
+    today = now.astimezone(UTC).date()
+    data = generate(seed, rows, f"check-{now:%Y%m%dT%H%M%S.%fZ}", first_ref, today)
     return Window(data, seed, first_ref)
 
 
@@ -116,32 +70,36 @@ def check(
     now: Callable[[], datetime],
     sleep: Callable[[float], None],
 ) -> CheckReport:
-    """Upload the window, wait until it is posted, and compare the ledger with the expected one."""
+    """Upload the window, wait until it is posted, and compare the ledger with the expected one.
+
+    A posted window is followed by a second one, which pays some of the payments that wait.
+    """
     data = window.data
     window_id = data.close.window_id
     parts = set(split(data.close))
 
-    def look() -> _Look:
-        began = now()
-        posted = parts & deployment.facts.posted_parts(window_id)
-        return _Look(began, deployment.dead_letters(), len(posted))
-
+    look = partial(look_at, deployment, window_id, parts, now)
     uploaded = 0
     started = now()
     # Asked while nothing is uploaded, because a refusal costs nothing yet.
     deployment.metrics(started - timedelta(minutes=1), started)
     first = look()
-    patience = _Patience(window_id, started + timeout, now, sleep)
+    patience = Patience(window_id, started + timeout, now, sleep)
     if not first.dead_letters:
         source = describe(window_id, len(data.rows), window.seed, window.first_ref)
         say(f"uploading window {source}")
         uploaded = _upload(deployment, window, patience)
 
-    wait = _wait_for_parts(look, first, len(parts), started, timeout, patience)
+    wait = wait_for_parts(look, first, len(parts), started, timeout, patience)
     dead_letters, posted = wait.last.dead_letters, wait.last.posted
-    ledger = writes = None
+    late = ledger = writes = None
     if posted == len(parts) and not dead_letters:
-        dead_letters, ledger, writes = _inspect(deployment, data, started, patience)
+        payouts = late_payouts(data, window.seed)
+        if payouts is not None:
+            late = send_late_payouts(deployment, payouts, started + timeout, now, sleep)
+            # The ledger and the writes are expected only of what was sent.
+            payouts = payouts if late.sent else None
+        dead_letters, ledger, writes = _inspect(deployment, data, payouts, started, patience)
     return CheckReport(
         window_id=window_id,
         rows=len(data.rows),
@@ -153,12 +111,24 @@ def check(
         seconds=wait.waited.total_seconds(),
         seconds_at_least=wait.waited_before.total_seconds(),
         dead_letters=dead_letters,
+        dead_letter_reasons=_reasons(deployment, dead_letters),
+        late=late,
         ledger=ledger,
         writes=writes,
     )
 
 
-def _upload(deployment: Deployment, window: Window, patience: _Patience) -> int:
+def _reasons(deployment: Deployment, queues: Collection[str]) -> dict[str, list[str]]:
+    """Why some dead letters of these queues were set aside, or nothing if they cannot be read."""
+    try:
+        return deployment.dead_letter_reasons(queues)
+    except (BotoCoreError, ClientError) as error:
+        # The result of the run stands without them.
+        say(f"the reasons of the dead letters cannot be read: {one_line(error)}")
+        return {}
+
+
+def _upload(deployment: Deployment, window: Window, patience: Patience) -> int:
     """Upload the events with some repeats, shuffled over a few files, and return how many."""
     window_id = window.data.close.window_id
     # The seed has to give the same order again.
@@ -180,34 +150,12 @@ def _upload(deployment: Deployment, window: Window, patience: _Patience) -> int:
     return len(events)
 
 
-def _wait_for_parts(
-    look: Callable[[], _Look],
-    first: _Look,
-    parts: int,
-    started: datetime,
-    timeout: timedelta,
-    patience: _Patience,
-) -> _Wait:
-    """Look until every part is posted, a dead letter shows or the time is up."""
-    last = first
-    waited = waited_before = timedelta()
-    said = None
-    while not last.dead_letters and last.posted < parts and waited < timeout:
-        waited_before = last.began - started
-        patience.sleep(POLL_SECONDS)
-        last = patience.ask(look)
-        waited = patience.now() - started
-        # A line for every change, and one a minute.
-        progress = last.posted, waited // timedelta(minutes=1)
-        if progress != said:
-            seconds = waited.total_seconds()
-            say(f"{last.posted} of {parts} parts posted after {seconds:.0f} s")
-            said = progress
-    return _Wait(last, waited, waited_before)
-
-
 def _inspect(
-    deployment: Deployment, data: Dataset, started: datetime, patience: _Patience
+    deployment: Deployment,
+    data: Dataset,
+    payouts: LatePayouts | None,
+    started: datetime,
+    patience: Patience,
 ) -> tuple[dict[str, int], LedgerResult, Writes]:
     """What the run left: the dead letters, the ledger of the window and the writes."""
     say(f"waiting {METRICS_DELAY_SECONDS} s for the metrics")
@@ -215,11 +163,12 @@ def _inspect(
     patience.deadline += timedelta(seconds=METRICS_DELAY_SECONDS)
     # Only now, so that a message that arrived late cannot go unnoticed.
     dead_letters = patience.ask(deployment.dead_letters)
-    ledger = patience.ask(lambda: check_ledger(deployment.ledger, data))
+    ledger = patience.ask(lambda: check_ledger(deployment.ledger, data, payouts))
     # Before the metrics, because asking for them can take until the deadline.
     say(
         f"ledger {verdict(ledger.digest_ok)}, "
         f"trial balance {verdict(ledger.trial_balance_ok)}, "
+        f"waiting list {verdict(ledger.waiting_ok)}, "
         f"dead letters {verdict(not dead_letters)}"
     )
     metrics: Mapping[str, float] = {}
@@ -232,7 +181,7 @@ def _inspect(
     except (BotoCoreError, ClientError, CannotRun) as error:
         # The result for the ledger stands without them.
         problem = one_line(error)
-    writes = _writes(metrics, problem, data, ledger.expected_entries, deployment.region)
+    writes = _writes(metrics, problem, data, payouts, ledger.expected_entries, deployment.region)
     return dead_letters, ledger, writes
 
 
@@ -240,6 +189,7 @@ def _writes(
     metrics: Mapping[str, float],
     problem: str | None,
     data: Dataset,
+    payouts: LatePayouts | None,
     expected_entries: int,
     region: str,
 ) -> Writes:
@@ -251,8 +201,15 @@ def _writes(
         # No run does without writes, so the other counts have not arrived either.
         problem = problem or "CloudWatch does not show the writes of this run yet"
         metrics, units = {}, None
-    facts = len(data.captures) + len(data.rows)
-    estimate = WRITE_UNITS_PER_FACT * facts + WRITE_UNITS_PER_ENTRY * expected_entries
+    late_rows = 0 if payouts is None else len(payouts.rows)
+    facts = len(data.captures) + len(data.rows) + late_rows
+    # Every waiting payment of the window is put on the list, and a late row takes one off.
+    lines = len(data.waiting) + late_rows
+    estimate = (
+        WRITE_UNITS_PER_FACT * facts
+        + WRITE_UNITS_PER_ENTRY * expected_entries
+        + WRITE_UNITS_PER_WAITING_LINE * lines
+    )
     price_region = region if region in NANODOLLARS_PER_WRITE_UNIT else DEFAULT_PRICE_REGION
     return Writes(
         problem=problem,

@@ -1,81 +1,24 @@
 """The same events, delivered in any order and any number of times, give the same ledger."""
 
 import random
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, closing
-from itertools import count
-from pathlib import Path
-from typing import NamedTuple
+from collections.abc import Callable
 
 import pytest
 from hypothesis import given, settings
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.sqlite.queue import SqliteQueue
-from application.codec import to_json
-from application.use_cases.drain_queue import DrainReport
 from domain.events import Event
 from domain.matching import ReconException
 from synthetic.generator import Dataset, generate
-from tests.assembly import AnyFactStore, AnyLedger, drain_queue
 from tests.conftest import temporary_table
-from tests.fakes import InMemoryFactStore, InMemoryLedger, InMemoryQueue, Queue, digest_of, facts_of
+from tests.fakes import InMemoryQueue, facts_of
+from tests.proofs.books import Books, Run, deliver, dynamo_books, memory_books
 from tests.strategies import deliveries
 
 DATA = generate(3, 60)
 # Two windows with no payment in common: the references of the first are numbered below 61.
 FIRST = generate(4, 30, window_id="w1")
 SECOND = generate(5, 30, window_id="w2", first_ref=1000)
-
-
-class Books(NamedTuple):
-    """A ledger and the fact store that stays with it for its whole life."""
-
-    facts: AnyFactStore
-    ledger: AnyLedger
-
-
-def memory_books() -> Books:
-    return Books(InMemoryFactStore(), InMemoryLedger())
-
-
-def dynamo_books(client: DynamoDBClient, table: str) -> Books:
-    return Books(DynamoFactStore(client, table), DynamoLedger(client, table))
-
-
-@pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
-def new_books(request: pytest.FixtureRequest) -> Iterator[Callable[[], Books]]:
-    if request.param == "memory":
-        yield memory_books
-        return
-    client: DynamoDBClient = request.getfixturevalue("client")
-    with ExitStack() as tables:
-        yield lambda: dynamo_books(client, tables.enter_context(temporary_table(client)))
-
-
-def deliver(books: Books, queue: Queue, events: Sequence[Event]) -> str:
-    """Send the events through the worker and return the digest of the ledger."""
-    queue.send(map(to_json, events))
-    report = drain_queue(queue, books.facts, books.ledger)()
-    assert report == DrainReport(processed=len(events), dead_lettered=0, waiting=0)
-    return digest_of(books.ledger)
-
-
-@pytest.fixture
-def run(tmp_path: Path) -> Callable[[Books, Sequence[Event]], str]:
-    """Deliver through a fresh durable queue."""
-    numbers = count()
-
-    def run(books: Books, events: Sequence[Event]) -> str:
-        with closing(SqliteQueue(tmp_path / f"queue-{next(numbers)}.db")) as queue:
-            return deliver(books, queue, events)
-
-    return run
-
-
-type Run = Callable[[Books, Sequence[Event]], str]
 
 
 def shuffled(*windows: Dataset, seed: int) -> list[Event]:
@@ -102,12 +45,18 @@ def replay(books: Books, run: Run, *windows: Dataset, seed: int) -> set[str]:
     return digests
 
 
-def test_ten_shuffles_give_one_ledger(new_books: Callable[[], Books], run: Run) -> None:
-    digests = set[str]()
-    for seed in range(10):
-        digests |= replay(new_books(), run, DATA, seed=seed)
+def digest_in_order(*windows: Dataset) -> str:
+    """Of the ledger after every event once, window after window, from a worker in memory."""
+    events = [event for window in windows for event in window.events()]
+    return deliver(memory_books(), InMemoryQueue(), events)
 
-    assert len(digests) == 1
+
+@pytest.mark.parametrize("seed", range(10))
+def test_ten_shuffles_give_one_ledger(new_books: Callable[[], Books], run: Run, seed: int) -> None:
+    """One case for each shuffle, which keeps the runs on DynamoDB short. All are compared with the
+    ledger of one run in order, so together they show that the ten give one.
+    """
+    assert replay(new_books(), run, DATA, seed=seed) == {digest_in_order(DATA)}
 
 
 def test_ten_replays_into_one_ledger_change_nothing(
@@ -121,14 +70,14 @@ def test_ten_replays_into_one_ledger_change_nothing(
     assert len(digests) == 1
 
 
+@pytest.mark.parametrize("seed", range(10))
 def test_ten_shuffles_of_two_interleaved_windows_give_one_ledger(
-    new_books: Callable[[], Books], run: Run
+    new_books: Callable[[], Books], run: Run, seed: int
 ) -> None:
-    digests = set[str]()
-    for seed in range(10):
-        digests |= replay(new_books(), run, FIRST, SECOND, seed=seed)
+    """One case for each shuffle, as above."""
+    digests = replay(new_books(), run, FIRST, SECOND, seed=seed)
 
-    assert len(digests) == 1
+    assert digests == {digest_in_order(FIRST, SECOND)}
 
 
 @settings(max_examples=300, deadline=None)

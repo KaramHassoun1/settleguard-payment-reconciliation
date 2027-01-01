@@ -1,10 +1,13 @@
 """The functions as Lambda calls them: use cases built from the environment, once per process."""
 
 import importlib
+import json
+import os
 import pkgutil
 import sys
 from collections import Counter
 from collections.abc import Callable
+from datetime import date
 from typing import Any
 
 import pytest
@@ -14,10 +17,13 @@ from mypy_boto3_sqs import SQSClient
 
 import entrypoints
 from adapters import aws as clients
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import to_json
-from domain.events import Event
+from domain.events import DayStarted, Event, PaymentCaptured, WindowClosed
+from domain.matching import missing_in_settlement
+from domain.refs import make_ref
 from synthetic.generator import generate
 from tests.assembly import close_window
 from tests.fakes import InMemoryLedger, digest_of, facts_of, stored
@@ -41,7 +47,7 @@ NEEDED = {
         "PARTS_QUEUE_URL",
         "EVENTS_DEAD_LETTERS_URL",
     ],
-    "post_parts": ["TABLE_NAME", "PARTS_DEAD_LETTERS_URL"],
+    "post_parts": ["TABLE_NAME", "PARTS_DEAD_LETTERS_URL", "WAITING_DAYS"],
 }
 
 
@@ -56,6 +62,7 @@ class Deployment:
             name: self.sqs.create_queue(QueueName=name)["QueueUrl"] for name in QUEUES.values()
         }
         monkeypatch.setenv("INBOX_BUCKET", BUCKET)
+        monkeypatch.setenv("WAITING_DAYS", "7")
         for variable, name in QUEUES.items():
             monkeypatch.setenv(variable, self.urls[name])
 
@@ -142,6 +149,82 @@ def test_a_window_goes_through_the_three_functions(
     assert deployment.receive("parts-dead-letters") == []
 
 
+@pytest.mark.db
+def test_a_day_goes_to_the_calendar_and_to_every_section(
+    client: DynamoDBClient, table_name: str, aws: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TABLE_NAME", table_name)
+    monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
+    deployment = Deployment(monkeypatch)
+    day = to_json(DayStarted(date(2027, 1, 8))).replace("2027-01-08", "2027-01-08T06:00:00Z")
+
+    deployment.call("record_events", sqs_record("m0", day))
+
+    assert DynamoCalendar(client, table_name).latest() == date(2027, 1, 8)
+    sections = []
+    while messages := deployment.receive("parts"):
+        sections += [json.loads(message["body"]) for message in messages]
+    assert sorted(section["index"] for section in sections) == list(range(16))
+    assert {(section["type"], section["day"]) for section in sections} == {
+        ("waiting_section", "2027-01-08")
+    }
+
+    # A window that is posted after it finds the day in the table.
+    sale = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    deployment.call("record_events", sqs_record("m1", to_json(sale)))
+    close = WindowClosed("close", "w1", 1, 0, date(2027, 1, 1))
+    deployment.call("record_events", sqs_record("m2", to_json(close)))
+    deployment.drain("parts", "post_parts")
+
+    ledger = DynamoLedger(client, table_name)
+    assert ledger.exceptions() == [missing_in_settlement(sale)]
+    assert ledger.waiting() == set()
+    assert deployment.receive("events-dead-letters") == []
+    assert deployment.receive("parts-dead-letters") == []
+
+
+@pytest.mark.db
+def test_the_setting_of_the_waiting_days_reaches_late_windows_and_sections(
+    client: DynamoDBClient, table_name: str, aws: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TABLE_NAME", table_name)
+    monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
+    deployment = Deployment(monkeypatch)
+    monkeypatch.setenv("WAITING_DAYS", "3")
+    # Both windows are 3 days old on 8 January, which is not overdue with the usual 7.
+    first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    late = PaymentCaptured("c2", "w2", make_ref(2), 1000, "USD", 30)
+
+    def post_window(sale: PaymentCaptured) -> None:
+        close = WindowClosed("close", sale.window_id, 1, 0, date(2027, 1, 5))
+        for event in (sale, close):
+            deployment.call("record_events", sqs_record("m0", to_json(event)))
+        deployment.drain("parts", "post_parts")
+
+    post_window(first)
+    day = to_json(DayStarted(date(2027, 1, 8)))
+    deployment.call("record_events", sqs_record("m1", day))
+    deployment.drain("parts", "post_parts")
+    ledger = DynamoLedger(client, table_name)
+    assert ledger.exceptions() == [missing_in_settlement(first)]
+
+    post_window(late)
+
+    expected = [missing_in_settlement(first), missing_in_settlement(late)]
+    assert Counter(ledger.exceptions()) == Counter(expected)
+    assert deployment.receive("parts-dead-letters") == []
+
+
+# int() would read "1_0" as 10, and take the signs, spaces and digits of other scripts as well.
+@pytest.mark.parametrize("value", ["0", "366", "7.5", "seven", "1_0", "+7", "-7", " 7", "\u0667"])
+def test_waiting_days_that_are_no_number_from_1_to_365_are_refused_by_name(
+    deployment: Deployment, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("WAITING_DAYS", value)
+    with pytest.raises(RuntimeError, match="WAITING_DAYS"):
+        deployment.call("post_parts")
+
+
 def test_what_can_never_work_goes_to_the_dead_letters_of_its_queue(deployment: Deployment) -> None:
     deployment.s3.put_object(Bucket=BUCKET, Key="inbox/a.jsonl", Body=b"{\x00}")
     deployment.call("split_files", sqs_record("m0", notification("inbox/a.jsonl")))
@@ -179,10 +262,11 @@ def test_a_second_call_builds_no_new_client(deployment: Deployment, function: st
 def test_a_missing_environment_variable_is_named(
     deployment: Deployment, monkeypatch: pytest.MonkeyPatch, function: str, variable: str
 ) -> None:
+    value = os.environ[variable]
     monkeypatch.delenv(variable)
     with pytest.raises(RuntimeError, match=variable):
         deployment.call(function)
 
     # The next call looks again.
-    monkeypatch.setenv(variable, "set")
+    monkeypatch.setenv(variable, value)
     deployment.call(function)

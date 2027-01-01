@@ -94,12 +94,14 @@ class SynthesizedStacks:
         return [s for policy in policies for s in policy["PolicyDocument"]["Statement"]]
 
     def allowed(self, role: str) -> dict[str, set[str]]:
-        """The actions that a role allows, by resource. `key` gives the keys."""
+        """The actions that a role allows, by resource. `right_on` gives the keys."""
         allowed = defaultdict(set)
         for statement in self.statements(role):
             assert statement["Effect"] == "Allow"
             for resource in as_list(statement["Resource"]):
-                allowed[key(resource)].update(as_list(statement["Action"]))
+                allowed[right_on(resource, statement.get("Condition"))].update(
+                    as_list(statement["Action"])
+                )
         return dict(allowed)
 
     def dependencies(self) -> dict[str, set[str]]:
@@ -119,6 +121,11 @@ def arn(id: str) -> dict[str, list[str]]:
 def key(value: object) -> str:
     """A reference in a template as the key of a dict."""
     return json.dumps(value, sort_keys=True)
+
+
+def right_on(resource: object, condition: object = None) -> str:
+    """The key of what a role may do there. A right with a condition is not one without it."""
+    return key(resource) if condition is None else key([resource, condition])
 
 
 def as_list(value: Any) -> list[Any]:

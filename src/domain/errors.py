@@ -14,4 +14,4 @@ class WindowOverflow(Exception):
 
 
 class PostingConflict(Exception):
-    """An entry contradicts what is already in the ledger."""
+    """An entry, or a step of a payment, contradicts what is already in the ledger."""

@@ -9,7 +9,7 @@ def freeze(windows: WindowState, event: WindowClosed) -> bool:
     """Close the window. False, without closing it, while facts are missing.
 
     Raises WindowOverflow, without closing it, if there are more facts than expected, and
-    FactConflict if it is already closed with other expected counts.
+    FactConflict if it is already closed with other expected counts or another date.
     """
     counts = windows.counts(event.window_id)
     if counts != event.expected_counts:
@@ -32,9 +32,12 @@ def check_frozen(counts: tuple[int, int], event: WindowClosed) -> None:
 
 def _reject_conflicting_close(windows: WindowState, event: WindowClosed) -> None:
     closed = windows.closed_window(event.window_id)
-    # Another worker may have closed it with the same counts since they were read. That is fine.
-    if closed is not None and closed.expected_counts != event.expected_counts:
-        raise FactConflict(f"window {event.window_id} is already closed with other counts")
+    # Another worker may have closed it with the same counts and date since they were read.
+    # That is fine.
+    if closed is not None and not closed.agrees_with(event):
+        raise FactConflict(
+            f"window {event.window_id} is already closed with other counts or another date"
+        )
 
 
 def _reject_overflow(counts: tuple[int, int], event: WindowClosed) -> None:

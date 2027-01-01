@@ -6,6 +6,7 @@ import importlib
 import inspect
 import json
 from collections.abc import Callable
+from datetime import date
 from fnmatch import fnmatchcase
 from graphlib import TopologicalSorter
 from pathlib import Path
@@ -13,6 +14,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from application.codec import from_json
+from application.waiting import WAITING_DAYS
+from domain.events import DayStarted
 from entrypoints.aws_check import command as aws_check
 from entrypoints.aws_check import stack as deployed_stack
 from entrypoints.bench import report as bench_report
@@ -28,6 +32,7 @@ from tests.infra.synthesized import (
     key,
     names_in,
     ref,
+    right_on,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +59,7 @@ NAMES = {
         "record-events-role",
         "post-parts-role",
         "empty-inbox-role",
+        "daily-message-role",
     ],
     ("AWS::Lambda::Function", "FunctionName"): [
         "split-files",
@@ -63,6 +69,7 @@ NAMES = {
     ],
     # CloudFormation adds the account and the Region.
     ("AWS::S3::Bucket", "BucketNamePrefix"): ["inbox"],
+    ("AWS::Scheduler::Schedule", "Name"): ["daily-message"],
     ("AWS::SNS::Topic", "TopicName"): ["alerts"],
     ("AWS::SQS::Queue", "QueueName"): [
         "files-queue",
@@ -86,6 +93,13 @@ NAMELESS = {
 # What a function uses to receive from its own queue and to send to another.
 RECEIVE = {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"}
 SEND = {"sqs:SendMessage"}
+
+# The one right to delete: items whose partition key begins like that of the waiting list. A request
+# without keys would pass `ForAllValues`, so `Null` asks for them.
+ONLY_WAITING_LINES = {
+    "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["WAITING#*"]},
+    "Null": {"dynamodb:LeadingKeys": "false"},
+}
 
 
 def test_the_app_describes_these_stacks_and_no_others(assembly: CloudAssembly) -> None:
@@ -379,7 +393,8 @@ def test_no_role_can_create_a_log_group(system: SynthesizedStacks) -> None:
         for function in system.resources("AWS::Lambda::Function").values()
         if function["Runtime"].startswith("nodejs")
     ]
-    [helper_role] = set(roles) - {system.role(function) for function in FUNCTIONS}
+    others = {system.role(function) for function in FUNCTIONS} | {schedule_role(system)}
+    [helper_role] = set(roles) - others
     assert helper["Role"] == arn(helper_role)
     logs = arn(helper["LoggingConfig"]["LogGroup"]["Ref"])
     assert system.allowed(helper_role) == {key(logs): {"logs:CreateLogStream", "logs:PutLogEvents"}}
@@ -549,17 +564,13 @@ def test_each_role_allows_what_its_function_needs_and_nothing_else(
         "post_parts": [
             (
                 arn(table),
-                {
-                    "dynamodb:GetItem",
-                    "dynamodb:Query",
-                    "dynamodb:PutItem",
-                    "dynamodb:UpdateItem",
-                },
+                {"dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"},
             ),
             (arn(parts), RECEIVE),
             (arn(parts_dead_letters), SEND),
         ],
     }
+    delete_waiting_lines = right_on(arn(table), ONLY_WAITING_LINES)
     # The loop would pass over a function that is not written out here.
     assert set(expected) == set(FUNCTIONS)
     for function, rights in expected.items():
@@ -567,7 +578,10 @@ def test_each_role_allows_what_its_function_needs_and_nothing_else(
         logs = arn(properties["LoggingConfig"]["LogGroup"]["Ref"])
         rights.append((logs, {"logs:CreateLogStream", "logs:PutLogEvents"}))
         allowed = system.allowed(system.role(function))
-        assert allowed == {key(resource): may for resource, may in rights}
+        expected_of_it = {key(resource): may for resource, may in rights}
+        if function == "post_parts":
+            expected_of_it[delete_waiting_lines] = {"dynamodb:DeleteItem"}
+        assert allowed == expected_of_it
 
 
 def test_each_function_has_its_own_role_without_managed_policies(system: SynthesizedStacks) -> None:
@@ -578,6 +592,96 @@ def test_each_function_has_its_own_role_without_managed_policies(system: Synthes
         assert "ManagedPolicyArns" not in roles[role]
         [trust] = roles[role]["AssumeRolePolicyDocument"]["Statement"]
         assert trust["Principal"] == {"Service": "lambda.amazonaws.com"}
+
+
+def test_no_role_but_that_of_post_parts_can_delete_an_item(system: SynthesizedStacks) -> None:
+    deletes = ("dynamodb:deleteitem", "dynamodb:batchwriteitem", "dynamodb:partiqldelete")
+    found = [
+        (role, statement)
+        for role in system.resources("AWS::IAM::Role")
+        for statement in system.statements(role)
+        for action in as_list(statement["Action"])
+        # As IAM reads an action: without regard to case, and with `*` for any text.
+        if any(fnmatchcase(delete, action.lower()) for delete in deletes)
+    ]
+    [(role, statement)] = found
+    assert role == system.role("post_parts")
+    assert statement["Action"] == "dynamodb:DeleteItem"
+    assert statement["Condition"] == ONLY_WAITING_LINES
+
+
+def test_the_table_has_no_policy_of_its_own(system: SynthesizedStacks) -> None:
+    """A resource policy could allow a delete that no role has, past every test of the roles."""
+    _, table = system.only("AWS::DynamoDB::Table")
+    assert "ResourcePolicy" not in table
+
+
+def schedule_role(system: SynthesizedStacks) -> str:
+    """The logical ID of the role that the schedule sends with."""
+    _, schedule = system.only("AWS::Scheduler::Schedule")
+    id, attribute = schedule["Target"]["RoleArn"]["Fn::GetAtt"]
+    assert attribute == "Arn"
+    return str(id)
+
+
+def test_the_day_message_is_sent_to_the_events_queue_at_6_utc(system: SynthesizedStacks) -> None:
+    _, schedule = system.only("AWS::Scheduler::Schedule")
+    # A copy, because the template is shared between the tests.
+    target = dict(schedule["Target"])
+    assert json.loads(target.pop("Input")) == {
+        "type": "day_started",
+        "day": "<aws.scheduler.scheduled-time>",
+    }
+    # Written out, so that the schedule is on: without a state it is.
+    assert schedule | {"Target": target} == {
+        "Name": "settleguard-dev-daily-message",
+        "ScheduleExpression": "cron(0 6 * * ? *)",
+        "ScheduleExpressionTimezone": "UTC",
+        "FlexibleTimeWindow": {"Mode": "OFF"},
+        "Target": {
+            "Arn": arn(system.queue("record_events")),
+            "RoleArn": arn(schedule_role(system)),
+            "DeadLetterConfig": {"Arn": arn(system.dead_letters("record_events"))},
+        },
+    }
+
+
+def test_the_day_message_is_read_as_the_day_it_was_sent(system: SynthesizedStacks) -> None:
+    _, schedule = system.only("AWS::Scheduler::Schedule")
+    # As EventBridge Scheduler fills it in.
+    body = schedule["Target"]["Input"].replace(
+        "<aws.scheduler.scheduled-time>", "2027-01-08T06:00:00Z"
+    )
+    assert from_json(body) == DayStarted(date(2027, 1, 8))
+
+
+def test_the_schedule_may_send_to_the_two_queues_and_do_nothing_else(
+    system: SynthesizedStacks,
+) -> None:
+    id = schedule_role(system)
+    role = system.resources("AWS::IAM::Role")[id]
+    assert role["RoleName"] == "settleguard-dev-daily-message-role"
+    assert "ManagedPolicyArns" not in role
+    assert role["AssumeRolePolicyDocument"]["Statement"] == [
+        {
+            "Effect": "Allow",
+            "Principal": {"Service": "scheduler.amazonaws.com"},
+            "Action": "sts:AssumeRole",
+            # Not for a schedule of another account, which could name this role.
+            "Condition": {"StringEquals": {"aws:SourceAccount": ref("AWS::AccountId")}},
+        }
+    ]
+    events, dead_letters = system.queue("record_events"), system.dead_letters("record_events")
+    assert system.allowed(id) == {key(arn(events)): SEND, key(arn(dead_letters)): SEND}
+    for statement in system.statements(id):
+        assert set(statement) == {"Effect", "Action", "Resource"}
+
+
+def test_the_schedule_is_in_the_stack_of_the_queue_it_writes_to(
+    system: SynthesizedStacks,
+) -> None:
+    schedule, _ = system.only("AWS::Scheduler::Schedule")
+    assert system.stacks[STACKS["record_events"]] >= {schedule, schedule_role(system)}
 
 
 @pytest.mark.parametrize(
@@ -606,12 +710,14 @@ def test_functions_get_the_environment_the_handlers_read(
         settings.EVENTS_DEAD_LETTERS_URL: ref(system.dead_letters("record_events")),
         settings.PARTS_QUEUE_URL: ref(system.queue("post_parts")),
         settings.PARTS_DEAD_LETTERS_URL: ref(system.dead_letters("post_parts")),
+        settings.WAITING_DAYS: str(WAITING_DAYS),
     }
     read = []
 
     def read_setting(name: str) -> str:
         read.append(name)
-        return "set"
+        # The one setting that is not a name, so the function has to be able to read it.
+        return str(resources[name]) if name == settings.WAITING_DAYS else "set"
 
     monkeypatch.setattr(settings, "read", read_setting)
     # Past the cache, which would keep this use case for the tests that follow.

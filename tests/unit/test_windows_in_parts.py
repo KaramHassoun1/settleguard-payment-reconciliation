@@ -12,7 +12,6 @@ from application.ports import Fact, OutgoingMessage
 from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, PostingConflict, WindowOverflow
 from domain.events import PaymentCaptured, WindowClosed
-from domain.journal import capture_entry
 from domain.refs import make_ref
 from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, close_in_parts, close_window, post_part
@@ -24,6 +23,7 @@ from tests.fakes import (
     InterruptedLedger,
     LosesFacts,
     RecordingSender,
+    RefusingLedger,
     digest_of,
     facts_of,
     is_empty,
@@ -187,10 +187,8 @@ def test_a_part_stopped_at_any_write_is_not_recorded_and_can_be_rerun() -> None:
 
 
 def test_a_conflict_in_one_part_leaves_the_others_to_post() -> None:
-    facts, ledger = closed(), InMemoryLedger()
     taken = DATA.captures[0]
-    earlier = capture_entry(replace(taken, event_id="earlier", window_id="w0"))
-    ledger.post(earlier)
+    facts, ledger = closed(), RefusingLedger(taken.payment_ref)
 
     [stopped] = [part for part in PARTS if part.holds(taken.payment_ref)]
     with pytest.raises(PostingConflict):
@@ -202,6 +200,6 @@ def test_a_conflict_in_one_part_leaves_the_others_to_post() -> None:
     assert facts.posted_parts("w1") == set(others)
     captured = {entry.payment_ref for entry in ledger.entries() if entry.kind == "capture"}
     assert captured >= {c.payment_ref for c in DATA.captures if not stopped.holds(c.payment_ref)}
-    assert earlier in ledger.entries()
+    assert taken.payment_ref not in captured
     # What is left is sent again when the close event is.
     assert close(facts) == [stopped]

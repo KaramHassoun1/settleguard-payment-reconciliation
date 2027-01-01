@@ -15,6 +15,7 @@ from urllib.parse import quote_plus
 from adapters.sqs.sender import SendFailed
 from application.parts import FACTS_PER_PART
 from application.ports import (
+    Calendar,
     FileStore,
     MessageSender,
     OutgoingMessage,
@@ -25,6 +26,7 @@ from entrypoints.lambdas.post_parts.handler import handle_parts
 from entrypoints.lambdas.record_events.handler import handle_events
 from entrypoints.lambdas.split_files.handler import handle_files
 from tests.assembly import AnyFactStore, AnyLedger, deliver_event, deliver_part
+from tests.fakes import InMemoryCalendar
 
 MAX_RECEIVES = 5
 
@@ -114,7 +116,8 @@ class StandardQueue(MessageSender):
     - a batch is settled before the next one is received, so no message is with two functions at
       once,
     - a message is repeated only once, and never within the batch that holds it,
-    - a failed message is back at once and not after the visibility timeout,
+    - a failed message is back at once and not after the visibility timeout, unless
+      `hides_failed_for` says how long that is,
     - time moves only when nothing can be received, so a delayed message comes after all others,
     - the names of attributes are not checked.
     """
@@ -143,6 +146,8 @@ class StandardQueue(MessageSender):
         self._sends = 0
         # How many of them have failed so far.
         self.failed_sends = 0
+        # The visibility timeout of a failed message, in seconds.
+        self.hides_failed_for = 0
 
     def __len__(self) -> int:
         """How many messages it holds, delayed ones included."""
@@ -188,6 +193,8 @@ class StandardQueue(MessageSender):
                 if message.repeated or self._rng.random() >= self._repeats:
                     continue
                 message.repeated = True
+            else:
+                message.visible_at = self._clock.now + self.hides_failed_for
             if message.receives >= MAX_RECEIVES and self._dead_letters is not None:
                 # SQS moves it by itself, so this is not a send that could fail.
                 self._dead_letters._accept(_outgoing(message))
@@ -272,6 +279,7 @@ class Pipeline:
         facts_per_part: int = FACTS_PER_PART,
         workers: int = 1,
         repeats: float = 0.1,
+        calendar: Calendar | None = None,
     ) -> None:
         self._rng = random.Random(seed)
         self.clock = Clock()
@@ -287,10 +295,12 @@ class Pipeline:
         self.parts = queue("parts", self.parts_dead_letters)
         self._inbox = InMemoryFiles()
         split_file = SplitFile(self._inbox, self.events, self.events_dead_letters)
+        # One for both, as the table of the functions is.
+        calendar = calendar or InMemoryCalendar()
         record = deliver_event(
-            facts, self.events, self.parts, self.events_dead_letters, facts_per_part
+            facts, self.events, self.parts, self.events_dead_letters, facts_per_part, calendar
         )
-        post = deliver_part(facts, ledger, self.parts_dead_letters, workers)
+        post = deliver_part(facts, ledger, self.parts_dead_letters, workers, calendar)
         self._functions = [
             _Function(self.files, 1, lambda event: handle_files(event, split_file)),
             _Function(self.events, 10, lambda event: handle_events(event, record, workers)),

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -15,6 +15,7 @@ from adapters import aws
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from adapters.s3.files import S3Files
+from application.messages import REASON
 from application.ports import LedgerReader, PartProgress
 
 if TYPE_CHECKING:
@@ -33,6 +34,9 @@ OUTPUTS: Mapping[str, tuple[str, ...]] = {
     "split-files": ("InboxName", "FilesDeadLettersUrl"),
 }
 DEAD_LETTER_OUTPUTS = ("FilesDeadLettersUrl", "EventsDeadLettersUrl", "PartsDeadLettersUrl")
+# How many dead letters of a queue are read for their reasons, which is the most that SQS gives at
+# once.
+_MESSAGES_READ = 10
 # Every stack puts these tags on everything in it, the second one with its environment. The budget
 # has none, because it is meant to stay.
 PROJECT_TAG, PROJECT = "project", "settleguard"
@@ -74,6 +78,9 @@ class Deployment:
     ledger: LedgerReader
     # How many messages each dead-letter queue holds, without the empty ones.
     dead_letters: Callable[[], dict[str, int]]
+    # Why some messages of the named queues were set aside, by the name of the queue. A queue from
+    # which no message could be read is left out.
+    dead_letter_reasons: Callable[[Collection[str]], dict[str, list[str]]]
     # The sum of each of METRICS between two times, by its ID there. 0 if there is no data, and
     # left out if CloudWatch did not give a complete answer.
     metrics: Callable[[datetime, datetime], Mapping[str, float]]
@@ -118,12 +125,16 @@ def connect(environment: str) -> Deployment:
         outputs |= _read_outputs(cloudformation, stack_name(part, environment), needed)
     dynamodb, table = aws.dynamodb_client(), outputs["TableName"]
     sqs, cloudwatch = aws.sqs_client(), aws.cloudwatch_client()
+    dead_letter_urls = [outputs[name] for name in DEAD_LETTER_OUTPUTS]
     return Deployment(
         region=cloudformation.meta.region_name,
         put=S3Files(aws.upload_client(), outputs["InboxName"]).put,
         facts=DynamoFactStore(dynamodb, table),
         ledger=DynamoLedger(dynamodb, table),
-        dead_letters=lambda: _count_messages(sqs, [outputs[name] for name in DEAD_LETTER_OUTPUTS]),
+        dead_letters=lambda: _count_messages(sqs, dead_letter_urls),
+        dead_letter_reasons=lambda queues: _read_reasons(
+            sqs, [url for url in dead_letter_urls if _queue_name(url) in queues]
+        ),
         metrics=lambda start, end: _sum_metrics(cloudwatch, table, start, end),
     )
 
@@ -171,8 +182,37 @@ def _count_messages(sqs: SQSClient, urls: Iterable[str]) -> dict[str, int]:
             ],
         )
         if count := sum(map(int, response["Attributes"].values())):
-            counts[url.rpartition("/")[2]] = count
+            counts[_queue_name(url)] = count
     return counts
+
+
+def _read_reasons(sqs: SQSClient, urls: Iterable[str]) -> dict[str, list[str]]:
+    """The reasons that some messages of each queue give, by its name.
+
+    A message that SQS moved by itself gives none. A queue that gave no message is left out.
+    """
+    reasons = {}
+    for url in urls:
+        response = sqs.receive_message(
+            QueueUrl=url,
+            MaxNumberOfMessages=_MESSAGES_READ,
+            MessageAttributeNames=[REASON],
+            # Whoever looks into the queue next still sees them.
+            VisibilityTimeout=0,
+            # Without a wait, SQS can answer with nothing although the queue holds a few messages.
+            WaitTimeSeconds=1,
+        )
+        if messages := response.get("Messages"):
+            reasons[_queue_name(url)] = [
+                message["MessageAttributes"][REASON]["StringValue"]
+                for message in messages
+                if REASON in message.get("MessageAttributes", {})
+            ]
+    return reasons
+
+
+def _queue_name(url: str) -> str:
+    return url.rpartition("/")[2]
 
 
 def _sum_metrics(

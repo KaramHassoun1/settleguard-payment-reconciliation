@@ -1,34 +1,39 @@
 """What happens to one delivered message, on in-memory ports."""
 
 import json
+import re
 from collections.abc import Callable
+from datetime import date
 
 import pytest
 
-from application.codec import part_to_json, to_json
+from application.codec import part_to_json, section_to_json, to_json
 from application.deliveries import PERMANENT_ERRORS, Outcome
 from application.messages import MAX_ATTRIBUTE_CHARS, REASON, can_carry
 from application.parts import Part
-from application.ports import OutgoingMessage, PostResult
+from application.ports import OutgoingMessage
 from application.use_cases.deliver_event import MAX_WAITS, WAITS, DeliverEvent, wait_seconds
-from application.use_cases.deliver_part import DeliverPart
 from application.use_cases.handle_event import HandleEvent
 from application.use_cases.record_fact import RecordFact
+from application.waiting import Section, section_of
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from domain.journal import Entry
+from domain.matching import missing_in_settlement
+from domain.payments import Change
 from domain.refs import make_ref
-from tests.assembly import close_window, post_part
+from tests.assembly import close_window, deliver_part, post_facts, start_day
 from tests.fakes import (
+    WINDOW_DATE,
     InMemoryFactStore,
     InMemoryLedger,
     RecordingSender,
+    RefusingLedger,
     is_empty,
     stored,
 )
 
 CAPTURE = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
 ROW = SettlementRow("r1", "w1", make_ref(1), 1000, 30, 970, "USD")
-CLOSE = WindowClosed("close", "w1", 1, 1)
+CLOSE = WindowClosed("close", "w1", 1, 1, WINDOW_DATE)
 
 
 class Delivery:
@@ -41,7 +46,7 @@ class Delivery:
         self.dead_letters = RecordingSender()
 
     def closing_with(self, close: Callable[[WindowClosed], bool]) -> DeliverEvent:
-        handle_event = HandleEvent(RecordFact(self.facts), close)
+        handle_event = HandleEvent(RecordFact(self.facts), close, start_day(self.ledger))
         return DeliverEvent(handle_event, self.events, self.dead_letters)
 
     def event(self, body: str, waits: int = 0) -> Outcome:
@@ -49,7 +54,7 @@ class Delivery:
         return self.closing_with(close)(body, waits)
 
     def part(self, body: str) -> Outcome:
-        return DeliverPart(post_part(self.facts, self.ledger, workers=1), self.dead_letters)(body)
+        return deliver_part(self.facts, self.ledger, self.dead_letters, workers=1)(body)
 
     def reason(self) -> str:
         [message] = self.dead_letters.messages
@@ -61,7 +66,7 @@ class FailingLedger(InMemoryLedger):
         super().__init__()
         self._error = error
 
-    def post(self, entry: Entry) -> PostResult:
+    def apply(self, change: Change) -> bool:
         raise self._error
 
 
@@ -153,7 +158,7 @@ def test_an_unexpected_error_passes_through_and_sends_nothing(error: type[Except
 
 def test_a_reason_that_quotes_a_control_character_can_be_sent() -> None:
     delivery = Delivery()
-    delivery.facts.mark_closed(WindowClosed("close", "w1", 0, 0))
+    delivery.facts.mark_closed(WindowClosed("close", "w1", 0, 0, WINDOW_DATE))
     late = PaymentCaptured("late\u0001", "w1", make_ref(1), 1000, "USD", 30)
 
     assert delivery.event(to_json(late)) is Outcome.DEAD_LETTERED
@@ -204,9 +209,7 @@ def test_an_unreadable_part_is_a_dead_letter(body: str, error: str) -> None:
 
 def test_a_part_that_contradicts_the_ledger_is_a_dead_letter() -> None:
     delivery = closed_delivery()
-    # The same payment, captured with another amount in an earlier window.
-    other = stored([PaymentCaptured("c0", "w0", make_ref(1), 500, "USD", 10)])
-    assert close_window(other, delivery.ledger, workers=1)(WindowClosed("close0", "w0", 1, 0))
+    delivery.ledger = RefusingLedger(CAPTURE.payment_ref)
     body = part_to_json(Part("w1", 0, 1))
 
     assert delivery.part(body) is Outcome.DEAD_LETTERED
@@ -226,3 +229,39 @@ def test_an_unexpected_error_in_a_part_passes_through_and_sends_nothing(
         delivery.part(part_to_json(Part("w1", 0, 1)))
 
     assert delivery.dead_letters.messages == []
+
+
+# Sections of the waiting list, which come on the same queue
+
+
+def test_a_section_is_flagged() -> None:
+    delivery = Delivery()
+    post_facts(delivery.ledger)([CAPTURE], [], WINDOW_DATE)
+    body = section_to_json(Section(date(2027, 1, 8), section_of(CAPTURE.payment_ref)))
+
+    assert delivery.part(body) is Outcome.DONE
+
+    assert delivery.ledger.exceptions() == [missing_in_settlement(CAPTURE)]
+    assert delivery.dead_letters.messages == []
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"day": "2027-01-08", "index": 16}, "ValueError: index "),
+        ({"day": "2027-01-08", "index": -1}, "ValueError: index "),
+        ({"day": "2027-01-08", "index": None}, "TypeError: index "),
+        ({"index": 0}, "TypeError: .*'day'"),
+    ],
+)
+def test_an_unreadable_section_is_a_dead_letter(fields: dict[str, object], error: str) -> None:
+    delivery = Delivery()
+    # A payment that a section of 8 January would flag, if it were read.
+    post_facts(delivery.ledger)([CAPTURE], [], WINDOW_DATE)
+    body = json.dumps({"type": "waiting_section", **fields})
+
+    assert delivery.part(body) is Outcome.DEAD_LETTERED
+
+    assert delivery.dead_letters.messages[0].body == body
+    assert re.match(error, delivery.reason())
+    assert delivery.ledger.exceptions() == []

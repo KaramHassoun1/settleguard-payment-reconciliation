@@ -31,7 +31,8 @@ class Refusal:
     """The action whose condition stopped a transaction."""
 
     action: int
-    # The item already there, if the action asked for it with ReturnValuesOnConditionCheckFailure.
+    # The item already there, if there is one and the action asked for it with
+    # ReturnValuesOnConditionCheckFailure. Empty otherwise.
     stored: Item
 
 
@@ -54,7 +55,7 @@ def transact(
             reasons: list[Any] = error.response.get("CancellationReasons", [])
             codes = [reason["Code"] for reason in reasons]
             if codes and codes[0] == "ConditionalCheckFailed":
-                return Refusal(0, reasons[0]["Item"])
+                return Refusal(0, reasons[0].get("Item", {}))
             # Checked before the other conditions, because these can hide a repeated write.
             if not _is_temporary(error, codes):
                 if "ConditionalCheckFailed" in codes and codes[0] == "None":

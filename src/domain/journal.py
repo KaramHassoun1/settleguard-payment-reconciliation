@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-from domain.events import PaymentCaptured
+from domain.events import Evidence, PaymentCaptured
 from domain.matching import Match
 
 type Side = Literal["D", "C"]
@@ -42,7 +42,7 @@ class Entry:
     entry_id: str
     payment_ref: str
     kind: EntryKind
-    evidence_ids: tuple[str, ...]
+    evidence: tuple[Evidence, ...]
     lines: tuple[Line, ...]
 
     def __post_init__(self) -> None:
@@ -62,7 +62,7 @@ def capture_entry(c: PaymentCaptured) -> Entry:
         entry_id=f"capture:{c.payment_ref}",
         payment_ref=c.payment_ref,
         kind="capture",
-        evidence_ids=(c.event_id,),
+        evidence=(c.evidence,),
         lines=(
             Line("provider_receivable", "D", c.amount_minor, c.currency),
             Line("merchant_payable", "C", c.amount_minor, c.currency),
@@ -86,7 +86,7 @@ def settlement_entry(m: Match) -> Entry:
         entry_id=f"settle:{capture.payment_ref}",
         payment_ref=capture.payment_ref,
         kind="settlement",
-        evidence_ids=(capture.event_id, row.event_id),
+        evidence=(capture.evidence, row.evidence),
         lines=(
             *(line for line in debits if line.amount_minor != 0),
             Line("provider_receivable", "C", capture.amount_minor, capture.currency),

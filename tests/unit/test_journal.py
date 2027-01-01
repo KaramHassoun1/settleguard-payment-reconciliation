@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from domain.digest import ledger_digest
-from domain.events import PaymentCaptured, SettlementRow
+from domain.events import Evidence, PaymentCaptured, SettlementRow
 from domain.journal import (
     Entry,
     Line,
@@ -25,12 +25,12 @@ CREDIT = Line("merchant_payable", "C", 1000, "USD")
 
 
 def entry(*lines: Line) -> Entry:
-    return Entry("capture:x", "x", "capture", ("c1",), lines)
+    return Entry("capture:x", "x", "capture", (Evidence("w1", "c1"),), lines)
 
 
 def test_capture_entry() -> None:
     assert capture_entry(CAPTURE) == Entry(
-        f"capture:{REF}", REF, "capture", ("c1",), (DEBIT, CREDIT)
+        f"capture:{REF}", REF, "capture", (Evidence("w1", "c1"),), (DEBIT, CREDIT)
     )
 
 
@@ -39,13 +39,21 @@ def test_settlement_entry() -> None:
         f"settle:{REF}",
         REF,
         "settlement",
-        ("c1", "r1"),
+        (Evidence("w1", "c1"), Evidence("w1", "r1")),
         (
             Line("cash_in_transit", "D", 970, "USD"),
             Line("provider_fees", "D", 30, "USD"),
             Line("provider_receivable", "C", 1000, "USD"),
         ),
     )
+
+
+def test_the_same_event_id_in_two_windows_gives_two_different_settlements() -> None:
+    first = settlement_entry(Match(CAPTURE, ROW))
+    second = settlement_entry(Match(CAPTURE, replace(ROW, window_id="w2")))
+    assert first.entry_id == second.entry_id
+    assert first != second
+    assert second.evidence == (Evidence("w1", "c1"), Evidence("w2", "r1"))
 
 
 @pytest.mark.parametrize(
@@ -135,8 +143,8 @@ def test_line_side_must_be_debit_or_credit() -> None:
 def test_digest_ignores_order_only() -> None:
     first, second = capture_entry(CAPTURE), settlement_entry(Match(CAPTURE, ROW))
     problems = [
-        ReconException("w1", ReasonCode.FEE_MISMATCH, ("a",)),
-        ReconException("w1", ReasonCode.DUPLICATE_ROW, ("b",)),
+        ReconException("w1", ReasonCode.FEE_MISMATCH, (Evidence("w1", "a"),)),
+        ReconException("w1", ReasonCode.DUPLICATE_ROW, (Evidence("w1", "b"),)),
     ]
     statuses = {"p1": "CAPTURED", "p2": "SETTLED"}
     digest = ledger_digest([first, second], statuses, problems)
@@ -148,7 +156,9 @@ def test_digest_ignores_order_only() -> None:
     others = [
         ledger_digest([first], statuses, problems),
         ledger_digest([first, second, second], statuses, problems),
-        ledger_digest([replace(first, evidence_ids=("c2",)), second], statuses, problems),
+        ledger_digest(
+            [replace(first, evidence=(Evidence("w1", "c2"),)), second], statuses, problems
+        ),
         ledger_digest([first, second], {**statuses, "p1": "SETTLED"}, problems),
         ledger_digest([first, second], statuses, problems[:1]),
     ]

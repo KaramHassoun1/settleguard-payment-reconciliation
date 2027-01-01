@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class LedgerResult:
-    """The window in the ledger, next to what the matcher gives for the generated data."""
+    """The windows in the ledger, next to what the generated data says they should hold."""
 
     expected_digest: str
     digest: str
@@ -22,6 +22,11 @@ class LedgerResult:
     entries: int
     expected_exceptions: int
     exceptions: int
+    # The payments of the window that should wait for a payout, and that do.
+    expected_waiting: int
+    waiting: int
+    # Whether they are the same payments, which the two numbers alone do not tell.
+    waiting_ok: bool
     trial_balance_ok: bool
 
     @property
@@ -47,13 +52,30 @@ class Writes:
 
 
 @dataclass(frozen=True)
+class LateResult:
+    """The second window, which pays payments that the first one left waiting."""
+
+    window_id: str
+    rows: int
+    # Not if the timeout of the run had passed, so that there was no time left for them.
+    sent: bool
+    posted: bool
+    # Whether the timeout of the run left less than their own time limit for them.
+    cut_short: bool
+    # A dead letter that shows later, while the metrics are waited for, did not end the wait.
+    dead_lettered: bool
+    # From shortly before its upload until it was seen as posted, or until the wait was given up.
+    seconds: float
+
+
+@dataclass(frozen=True)
 class CheckReport:
-    # With the next three, all that it takes to generate the window again.
+    # With the next three, all that it takes to generate the window again. Its date is in the ID.
     window_id: str
     rows: int
     seed: int
     first_ref: int
-    # Repeats included. 0 if a dead-letter queue was not empty before the run.
+    # Of the first window, repeats included. 0 if a dead-letter queue was not empty before.
     uploaded_events: int
     parts: int
     posted_parts: int
@@ -64,6 +86,10 @@ class CheckReport:
     seconds_at_least: float
     # By the name of the queue.
     dead_letters: dict[str, int]
+    # Why some of them were set aside, by the name of the queue. Not all of them say.
+    dead_letter_reasons: dict[str, list[str]]
+    # None if the first window was given up, or if no payment of it waits.
+    late: LateResult | None
     # Both None if the wait was given up.
     ledger: LedgerResult | None
     writes: Writes | None
@@ -75,11 +101,15 @@ class CheckReport:
     @property
     def passed(self) -> bool:
         balanced = self.ledger is not None and self.ledger.trial_balance_ok
+        waiting = self.ledger is not None and self.ledger.waiting_ok
+        late = self.late is None or self.late.posted
         return (
             self.posted_parts == self.parts
+            and late
             and not self.dead_letters
             and self.ledger_ok
             and balanced
+            and waiting
         )
 
 
@@ -105,6 +135,8 @@ def render(report: CheckReport, files: int) -> str:
         f"parts posted    {verdict(parts_ok)} "
         f"({report.posted_parts} of {report.parts} after {seconds} s)",
         f"dead letters    {verdict(not report.dead_letters)} ({queues or 'none'})",
+        *_render_reasons(report),
+        *_render_late(report),
     ]
     if report.ledger is not None:
         ledger = report.ledger
@@ -115,10 +147,62 @@ def render(report: CheckReport, files: int) -> str:
             f"digest          {ledger.digest}",
             f"expected        {ledger.expected_digest}",
             f"trial balance   {verdict(ledger.trial_balance_ok)}",
+            f"waiting list    {verdict(ledger.waiting_ok)} "
+            f"({ledger.waiting:,} payments of {ledger.expected_waiting:,} expected)",
         ]
     if report.writes is not None:
         lines += ["", *_render_writes(report.writes)]
     return "\n".join([*lines, "", f"Result: {'passed' if report.passed else 'FAILED'}"])
+
+
+def _render_reasons(report: CheckReport) -> list[str]:
+    lines = []
+    for name in report.dead_letters:
+        reasons = report.dead_letter_reasons.get(name)
+        if reasons is None:
+            lines.append(f"reason          {name}: could not be read")
+        else:
+            lines += [f"reason          {name}: {' '.join(reason.split())}" for reason in reasons]
+    return lines
+
+
+def _render_late(report: CheckReport) -> list[str]:
+    late = report.late
+    if late is None:
+        if report.ledger is not None:
+            why = "no payment of the window waits"
+        elif report.posted_parts == report.parts:
+            why = "a dead letter showed"
+        else:
+            why = "the window was given up"
+        return [f"late payouts    not tried, because {why}"]
+    if late.sent:
+        posted = "posted" if late.posted else "not posted"
+        outcome = f"in window {late.window_id}, {posted} after {late.seconds:.0f} s"
+    else:
+        outcome = f"for window {late.window_id}, not sent"
+    lines = [f"late payouts    {verdict(late.posted)} ({late.rows:,} rows {outcome})"]
+    if not late.posted:
+        lines.append(f"                {_why_not_posted(late)}")
+    return lines
+
+
+def _why_not_posted(late: LateResult) -> str:
+    if not late.sent:
+        return "No time was left for late payouts. Run again with a larger --timeout-minutes."
+    if late.dead_lettered:
+        # Not every dead letter has a reason: SQS gives none for a message that it moved itself.
+        seen = "See the dead letters above and the logs of the functions."
+        return f"A dead letter ended the wait. {seen}"
+    if late.cut_short:
+        return (
+            "The timeout of the run left less than 10 minutes for them. Run again with a larger "
+            "--timeout-minutes. If that does not help, see the log of the function post-parts."
+        )
+    return (
+        "The log of the function post-parts tells why. Look for a refused dynamodb:DeleteItem, "
+        "the right to take a line off the waiting list."
+    )
 
 
 def _render_writes(writes: Writes) -> list[str]:

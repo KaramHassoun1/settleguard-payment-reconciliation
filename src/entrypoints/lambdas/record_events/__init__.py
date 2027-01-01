@@ -1,1 +1,1 @@
-"""Records events, and sends the parts of the windows that can close."""
+"""Records events, and sends the parts of closable windows and the sections of a new day."""

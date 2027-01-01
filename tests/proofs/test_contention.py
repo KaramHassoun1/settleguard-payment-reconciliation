@@ -4,28 +4,44 @@ DynamoDB Local never reports a conflict by itself, so the writers compete throug
 """
 
 import random
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from dataclasses import replace
-from threading import Barrier, Event
+from datetime import date, timedelta
+from threading import Barrier, Event, Lock
 from typing import Any, cast
 
 import pytest
 from botocore.exceptions import ClientError
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
 from application.parts import split
-from application.ports import PostResult
+from application.ports import Fact, LedgerReader
 from application.use_cases.record_fact import RecordFact
-from domain.errors import PostingConflict
-from domain.journal import Entry
+from application.waiting import WAITING_DAYS, section_of
+from domain.events import DayStarted, PaymentCaptured, SettlementRow
+from domain.events import Event as DomainEvent
+from domain.matching import Match, ReasonCode
+from domain.payments import Card, Change, capture_payment, settle
+from domain.refs import make_ref
 from synthetic.generator import Dataset, generate
-from tests.assembly import close_in_parts, close_window, post_part
+from tests.assembly import close_in_parts, close_window, post_facts, post_part, start_day
+from tests.comparing import check_accounts, result_of
 from tests.contention import ContendedClient
-from tests.fakes import InMemoryFactStore, InMemoryLedger, RecordingSender, digest_of, facts_of
+from tests.fakes import (
+    WINDOW_DATE,
+    InMemoryFactStore,
+    InMemoryLedger,
+    RecordingSender,
+    digest_of,
+    facts_of,
+    window_of,
+)
+from tests.model import expected_result
 
 WRITERS = 20
 
@@ -123,28 +139,161 @@ def test_two_workers_that_post_the_same_part_at_once_give_the_ledger_of_a_quiet_
 
 @pytest.mark.db
 def test_racing_settlements_with_different_entry_ids_settle_once(
-    client: DynamoDBClient, table_name: str, cap: Entry, stl: Entry
+    client: DynamoDBClient, table_name: str
 ) -> None:
     contended = ContendedClient(client)
     _, ledger = stores_on(contended, table_name)
-    ledger.post(cap)
-    start = Barrier(8)
+    ref = make_ref(1)
+    sale = PaymentCaptured("c1", "w1", ref, 1000, "USD", 30)
+    row = SettlementRow("r1", "w1", ref, 1000, 30, 970, "USD")
+    capture = capture_payment(Card(ref), sale, WINDOW_DATE, has_rows=True)
+    assert ledger.apply(capture)
+    change = settle(capture.after, Match(sale, row))
+    assert change.entry is not None
+    entry, start = change.entry, Barrier(8)
 
-    def settle(number: int) -> PostResult | None:
-        entry = replace(stl, entry_id=f"settle:{number}")
+    def race(number: int) -> bool:
+        another = replace(change, entry=replace(entry, entry_id=f"settle:{number}"))
         start.wait()
-        with suppress(PostingConflict):
-            return ledger.post(entry)
-        return None
+        return ledger.apply(another)
 
     with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(settle, range(8)))
+        results = list(pool.map(race, range(8)))
 
-    assert results.count(PostResult.POSTED) == 1
-    assert results.count(None) == 7
+    assert results.count(True) == 1
+    assert results.count(False) == 7
     assert contended.conflicts > 0
     assert sorted(entry.kind for entry in ledger.entries()) == ["capture", "settlement"]
-    assert ledger.payment_statuses() == {cap.payment_ref: "SETTLED"}
+    assert ledger.payment_statuses() == {ref: "SETTLED"}
+
+
+# Late payments: two workers meet at the cards of the same payments.
+
+# Of each of the two workers, which post several payments at the same time, as they do by default.
+THREADS = 8
+SALES = [PaymentCaptured(f"c{n}", "w1", make_ref(n), 1000, "USD", 30) for n in range(1, 101)]
+PAYOUTS = [
+    SettlementRow(f"r{n}", "w2", sale.payment_ref, 1000, 30, 970, "USD")
+    for n, sale in enumerate(SALES, start=1)
+]
+SALE_DATE, PAYOUT_DATE = WINDOW_DATE, WINDOW_DATE + timedelta(days=2)
+
+
+class MeetingLedger(DynamoLedger):
+    """The first two changes of each card wait for each other. Each of two workers brings one, so
+    both write a card as they have read it at the same moment, for every payment, and not only where
+    their threads happen to cross.
+    """
+
+    def __init__(self, client: ContendedClient, table: str) -> None:
+        super().__init__(cast(DynamoDBClient, client), table)
+        self._lock = Lock()
+        self._changes: Counter[str] = Counter()
+        self._meetings: dict[str, Barrier] = {}
+
+    def apply(self, change: Change) -> bool:
+        payment_ref = change.before.payment_ref
+        with self._lock:
+            self._changes[payment_ref] += 1
+            first_two = self._changes[payment_ref] <= 2
+            # With a timeout, so that a worker that never comes fails the test.
+            meeting = self._meetings.setdefault(payment_ref, Barrier(2, timeout=5))
+        if first_two:
+            meeting.wait()
+        return super().apply(change)
+
+
+def at_once(*workers: Callable[[], None]) -> None:
+    """Run each on a thread of its own, all from the same moment."""
+    start = Barrier(len(workers))
+
+    def work(worker: Callable[[], None]) -> None:
+        start.wait()
+        worker()
+
+    with ThreadPoolExecutor(len(workers)) as pool:
+        list(pool.map(work, workers))
+
+
+def posting(ledger: DynamoLedger, facts: Sequence[Fact], window_date: date) -> Callable[[], None]:
+    captures = [fact for fact in facts if isinstance(fact, PaymentCaptured)]
+    rows = [fact for fact in facts if isinstance(fact, SettlementRow)]
+    return lambda: post_facts(ledger, THREADS)(captures, rows, window_date)
+
+
+def check_late_payments(ledger: LedgerReader, events: Sequence[DomainEvent]) -> None:
+    """The ledger is what the model says, and every payment is settled and accounted for."""
+    check_accounts(ledger)
+    assert result_of(ledger, events) == expected_result(events)
+    assert ledger.payment_statuses() == {sale.payment_ref: "SETTLED" for sale in SALES}
+    assert ledger.waiting() == set()
+
+
+@pytest.mark.db
+def test_a_sale_and_its_payout_posted_at_the_same_moment(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    contended = ContendedClient(client)
+    ledger = MeetingLedger(contended, table_name)
+
+    at_once(posting(ledger, SALES, SALE_DATE), posting(ledger, PAYOUTS, PAYOUT_DATE))
+
+    assert contended.conflicts > 0
+    events = [*window_of("w1", SALE_DATE, SALES), *window_of("w2", PAYOUT_DATE, PAYOUTS)]
+    check_late_payments(ledger, events)
+    # Those for rows that came first are closed.
+    assert ledger.exceptions() == []
+
+
+@pytest.mark.db
+def test_two_payouts_race_for_each_payment(client: DynamoDBClient, table_name: str) -> None:
+    contended = ContendedClient(client)
+    _, ledger = stores_on(contended, table_name)
+    again = [replace(row, window_id="w3") for row in PAYOUTS]
+    posting(ledger, SALES, SALE_DATE)()
+    contended.conflicts = 0
+    ledger = MeetingLedger(contended, table_name)
+
+    at_once(posting(ledger, PAYOUTS, PAYOUT_DATE), posting(ledger, again, PAYOUT_DATE))
+
+    assert contended.conflicts > 0
+    events = [
+        *window_of("w1", SALE_DATE, SALES),
+        *window_of("w2", PAYOUT_DATE, PAYOUTS),
+        *window_of("w3", PAYOUT_DATE, again),
+    ]
+    check_late_payments(ledger, events)
+    kinds = Counter(entry.kind for entry in ledger.entries())
+    assert kinds == {"capture": 100, "settlement": 100}
+    reasons = Counter(e.reason for e in ledger.exceptions())
+    assert reasons == {ReasonCode.DUPLICATE_ROW: 100}
+
+
+@pytest.mark.db
+def test_a_day_message_runs_while_its_payments_are_settled(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    contended = ContendedClient(client)
+    _, ledger = stores_on(contended, table_name)
+    calendar = DynamoCalendar(cast(DynamoDBClient, contended), table_name)
+    posting(ledger, SALES, SALE_DATE)()
+    contended.conflicts = 0
+    ledger = MeetingLedger(contended, table_name)
+    day = DayStarted(SALE_DATE + timedelta(days=WAITING_DAYS))
+    # In the order in which the day message goes through the list, or each worker would wait for
+    # a payment that the other has not reached.
+    in_list_order = sorted(PAYOUTS, key=lambda row: (section_of(row.payment_ref), row.payment_ref))
+
+    at_once(
+        lambda: start_day(ledger, calendar, THREADS)(day),
+        posting(ledger, in_list_order, PAYOUT_DATE),
+    )
+
+    assert contended.conflicts > 0
+    events = [*window_of("w1", SALE_DATE, SALES), *window_of("w2", PAYOUT_DATE, PAYOUTS), day]
+    check_late_payments(ledger, events)
+    # Also of those that were flagged before their row came.
+    assert ledger.exceptions() == []
 
 
 class DuringEachTransaction:

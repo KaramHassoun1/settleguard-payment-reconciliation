@@ -1,7 +1,8 @@
 """What the use cases need from the outside world."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from enum import StrEnum, auto
 from typing import Protocol
 
@@ -9,13 +10,9 @@ from application.parts import Part
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
+from domain.payments import Card, Change, Closing
 
 Fact = PaymentCaptured | SettlementRow
-
-
-class PostResult(StrEnum):
-    POSTED = auto()
-    ALREADY_POSTED = auto()
 
 
 class AddResult(StrEnum):
@@ -58,7 +55,7 @@ class WindowState(Protocol):
     def mark_closed(self, event: WindowClosed) -> None:
         """Close the window, so that no fact can be added. Closing it again changes nothing.
 
-        Raises FactConflict if it was closed with other expected counts.
+        Raises FactConflict if it was closed with other expected counts or another date.
         """
         ...
 
@@ -83,19 +80,65 @@ class PartProgress(Protocol):
         ...
 
 
-class JournalWriter(Protocol):
-    def post(self, entry: Entry) -> PostResult:
-        """Write the entry and move its payment to the next status, both or neither.
+class PaymentCards(Protocol):
+    def card(self, payment_ref: str) -> Card:
+        """The latest card, or one with revision 0 if none is stored."""
+        ...
 
-        An identical entry that is already there is left alone. Raises PostingConflict if the
-        entry ID holds other content, or if the payment is not in the status the entry requires.
+    def apply(self, change: Change) -> bool:
+        """Write the change, all of it or nothing. Keeps the waiting list in step with the card.
+
+        False if the stored card is no longer `change.before`, or if the entry exists. Also if the
+        exception it opens is there already, or the one it closes is closed. That cannot happen as
+        long as only changes of the card write that exception.
+
+        This call writes nothing then, except after a lost response: the change is sent again, and
+        what refuses it can be its own first write, which looks like that of another. So the caller
+        reads the card again after False, and goes by what it says.
         """
         ...
 
 
+class RowKeeper(Protocol):
+    """Holds the rows that came before their capture, which may come in another window."""
+
+    def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
+        """Store rows whose capture is unknown. Again changes nothing."""
+        ...
+
+    def kept_rows(self, payment_ref: str, window_id: str) -> list[SettlementRow]:
+        """The rows stored for the payment from that window, in no particular order."""
+        ...
+
+
+class WaitingList(Protocol):
+    def waiting_since(self, section: int, until: date) -> Iterator[str]:
+        """References of the section that wait since `until` or longer, the oldest date first.
+
+        Payments may leave the list while it is read.
+        """
+        ...
+
+
+class Calendar(Protocol):
+    """The latest day that a day message has brought, in place of a clock."""
+
+    def advance(self, day: date) -> None:
+        """Store the day, unless the same or a later one is stored."""
+        ...
+
+    def latest(self) -> date | None:
+        """The latest day, or None if none has started. Sees every `advance` that has returned."""
+        ...
+
+
 class ExceptionWriter(Protocol):
-    def put_exception(self, e: ReconException) -> None:
-        """Store an exception. Storing it again changes nothing."""
+    def open(self, e: ReconException) -> None:
+        """Store the exception, unless it is already there, open or closed."""
+        ...
+
+    def close(self, closing: Closing) -> None:
+        """Store the exception as closed, whether or not it is there. Final."""
         ...
 
 
@@ -105,11 +148,23 @@ class LedgerReader(Protocol):
         ...
 
     def payment_statuses(self) -> dict[str, str]:
-        """Status by payment reference."""
+        """Status by payment reference, for every payment that has one."""
+        ...
+
+    def cards(self) -> list[Card]:
+        """Every card, in no particular order."""
+        ...
+
+    def waiting(self) -> set[tuple[date, str]]:
+        """Every line of the waiting list: the date of the window and the payment reference."""
         ...
 
     def exceptions(self) -> list[ReconException]:
-        """Every exception, in no particular order."""
+        """Every open exception, in no particular order."""
+        ...
+
+    def closed_exceptions(self) -> list[Closing]:
+        """Every closed exception with what closed it, in no particular order."""
         ...
 
 

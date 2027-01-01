@@ -5,18 +5,25 @@ from collections.abc import Callable
 from application.codec import from_json
 from application.deliveries import read_body
 from application.use_cases.record_fact import RecordFact
-from domain.events import WindowClosed
+from domain.events import DayStarted, WindowClosed
 
 
 class HandleEvent:
-    """`close` acts on a close event, as CloseWindow and CloseInParts do.
+    """`close` acts on a close event, as CloseWindow and CloseInParts do. It returns False if the
+    event has to wait for more facts.
 
-    It returns False if the event has to wait for more facts.
+    `start_day` acts on a day message, as StartDay and StartDayInSections do.
     """
 
-    def __init__(self, record_fact: RecordFact, close: Callable[[WindowClosed], bool]) -> None:
+    def __init__(
+        self,
+        record_fact: RecordFact,
+        close: Callable[[WindowClosed], bool],
+        start_day: Callable[[DayStarted], None],
+    ) -> None:
         self._record_fact = record_fact
         self._close = close
+        self._start_day = start_day
 
     def __call__(self, body: str) -> bool:
         """Act on one event. True when it is done, so the message can be acknowledged.
@@ -28,5 +35,8 @@ class HandleEvent:
         event = read_body(body, from_json)
         if isinstance(event, WindowClosed):
             return self._close(event)
-        self._record_fact(event)
+        if isinstance(event, DayStarted):
+            self._start_day(event)
+        else:
+            self._record_fact(event)
         return True

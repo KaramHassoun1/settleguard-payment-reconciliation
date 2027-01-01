@@ -1,4 +1,4 @@
-"""The function `post_parts`, with the queue of the parts that it posts."""
+"""The function `post_parts`, with the queue of its parts and sections."""
 
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_sns as sns
@@ -14,7 +14,13 @@ _WORKER = Worker("PostParts", post_parts, timeout_minutes=5, batch_size=1, max_c
 
 class PostPartsStack(PartStack):
     def __init__(
-        self, scope: Construct, environment: str, *, alerts: sns.Topic, table: dynamodb.Table
+        self,
+        scope: Construct,
+        environment: str,
+        *,
+        alerts: sns.Topic,
+        table: dynamodb.Table,
+        waiting_days: int,
     ) -> None:
         super().__init__(scope, environment, "post-parts")
         self.queues = add_queues(self, "Parts", _WORKER, alerts)
@@ -22,17 +28,27 @@ class PostPartsStack(PartStack):
             self,
             _WORKER,
             self.queues.main,
-            environment={settings.TABLE_NAME: table.table_name},
+            environment={
+                settings.TABLE_NAME: table.table_name,
+                settings.WAITING_DAYS: str(waiting_days),
+            },
             sends_to={settings.PARTS_DEAD_LETTERS_URL: self.queues.dead_letters},
             permissions=[
                 allow(
-                    [
-                        "dynamodb:GetItem",
-                        "dynamodb:Query",
-                        "dynamodb:PutItem",
-                        "dynamodb:UpdateItem",
-                    ],
+                    ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"],
                     table.table_arn,
-                )
+                ),
+                # Takes a line off the waiting list, inside a transaction. Entries, cards and
+                # exceptions have other keys, so they cannot be deleted. Only AWS can show that
+                # the condition works as documented.
+                allow(
+                    ["dynamodb:DeleteItem"],
+                    table.table_arn,
+                    conditions={
+                        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["WAITING#*"]},
+                        # `ForAllValues` holds for a request without keys.
+                        "Null": {"dynamodb:LeadingKeys": "false"},
+                    },
+                ),
             ],
         )

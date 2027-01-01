@@ -3,6 +3,7 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import date
 
 import pytest
 
@@ -12,10 +13,11 @@ from domain.errors import FactConflict
 from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.refs import make_ref
 from tests.assembly import AnyFactStore
+from tests.fakes import WINDOW_DATE
 
 CAPTURE = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
 ROW = SettlementRow("r1", "w1", make_ref(1), 1000, 30, 970, "USD")
-CLOSE = WindowClosed("close", "w1", 1, 1)
+CLOSE = WindowClosed("close", "w1", 1, 1, WINDOW_DATE)
 
 
 @pytest.mark.parametrize("fact", [CAPTURE, ROW])
@@ -123,11 +125,18 @@ def test_a_window_is_closed_once(facts: AnyFactStore) -> None:
 
 
 @pytest.mark.parametrize(
-    "other", [replace(CLOSE, expected_captures=2), replace(CLOSE, expected_rows=2)]
+    "other",
+    [
+        replace(CLOSE, expected_captures=2),
+        replace(CLOSE, expected_rows=2),
+        replace(CLOSE, window_date=date(2027, 1, 2)),
+    ],
 )
-def test_closing_with_other_counts_is_a_conflict(facts: AnyFactStore, other: WindowClosed) -> None:
+def test_closing_with_other_counts_or_another_date_is_a_conflict(
+    facts: AnyFactStore, other: WindowClosed
+) -> None:
     facts.mark_closed(CLOSE)
-    with pytest.raises(FactConflict):
+    with pytest.raises(FactConflict, match="other counts or another date"):
         facts.mark_closed(other)
     assert facts.closed_window("w1") == CLOSE
 

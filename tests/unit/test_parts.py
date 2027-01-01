@@ -15,6 +15,7 @@ from domain.events import (
     WindowClosed,
 )
 from domain.matching import match
+from tests.fakes import WINDOW_DATE
 from tests.strategies import deliveries
 
 
@@ -46,19 +47,19 @@ def test_a_part_holds_the_references_whose_bucket_is_in_its_range() -> None:
 )
 def test_a_window_is_split_by_its_expected_facts(facts: int, parts: int) -> None:
     captures = facts // 3
-    close = WindowClosed("close", "w1", captures, facts - captures)
+    close = WindowClosed("close", "w1", captures, facts - captures, WINDOW_DATE)
     assert split(close) == [Part("w1", index, parts) for index in range(parts)]
 
 
 def test_a_window_has_no_more_parts_than_buckets() -> None:
-    parts = split(WindowClosed("close", "w1", BUCKETS, 1), facts_per_part=1)
+    parts = split(WindowClosed("close", "w1", BUCKETS, 1, WINDOW_DATE), facts_per_part=1)
     assert len(parts) == BUCKETS
 
 
 @pytest.mark.parametrize("facts_per_part", [0, -1])
 def test_a_window_cannot_be_split_into_parts_of_no_facts(facts_per_part: int) -> None:
     with pytest.raises(ValueError, match="facts_per_part"):
-        split(WindowClosed("close", "w1", 1, 1), facts_per_part)
+        split(WindowClosed("close", "w1", 1, 1, WINDOW_DATE), facts_per_part)
 
 
 @pytest.mark.parametrize(("index", "count"), [(-1, 1), (1, 1), (0, 0), (0, -1), (0, BUCKETS + 1)])
@@ -122,3 +123,5 @@ def test_matching_the_parts_equals_matching_the_window(
     assert sorted(matches, key=lambda m: m.capture.event_id) == list(whole.matches)
     exceptions = [exception for result in results for exception in result.exceptions]
     assert sorted(exceptions, key=lambda e: e.exception_id) == list(whole.exceptions)
+    waiting = [capture for result in results for capture in result.waiting]
+    assert sorted(waiting, key=lambda c: c.event_id) == list(whole.waiting)

@@ -13,7 +13,7 @@ def post_parts(event: SqsEvent, context: object) -> BatchResponse:
 
 
 def handle_parts(event: SqsEvent, deliver_part: DeliverPart) -> BatchResponse:
-    """Post one part after the other."""
+    """Post a part or flag a section, one message after the other."""
 
     def deliver(record: SqsRecord) -> Counter[str]:
         return Counter([deliver_part(record["body"])])

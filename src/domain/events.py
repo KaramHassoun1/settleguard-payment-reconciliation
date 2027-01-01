@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import date
 
 from domain.refs import is_valid_ref
 
@@ -12,6 +13,9 @@ CURRENCIES = frozenset({"USD", "EUR", "JPY"})
 MAX_AMOUNT_MINOR = 10**15
 MAX_ID_BYTES = 128
 MAX_REF_BYTES = 256
+
+# So that counting days back from the date of a window can never leave the range of `date`.
+EARLIEST_DATE = date(2000, 1, 1)
 
 _CURRENCY_CODE = re.compile(r"[A-Z]{3}")
 
@@ -54,6 +58,23 @@ def _require_amounts(**fields: int) -> None:
             raise ValueError(f"{name} is beyond {MAX_AMOUNT_MINOR} minor units")
 
 
+def _require_date(**fields: object) -> None:
+    for name, value in fields.items():
+        # datetime is a subclass of date, but has a time of day.
+        if type(value) is not date:
+            raise TypeError(f"{name} must be a date, not {type(value).__name__}")
+        if value < EARLIEST_DATE:
+            raise ValueError(f"{name} is before {EARLIEST_DATE}: {value}")
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class Evidence:
+    """Names one event behind an entry or an exception. An event ID is unique only in its window."""
+
+    window_id: str
+    event_id: str
+
+
 @dataclass(frozen=True, slots=True)
 class PaymentCaptured:
     """A payment in our own books. Trusted, so validated strictly."""
@@ -78,6 +99,10 @@ class PaymentCaptured:
         if self.currency not in CURRENCIES:
             raise ValueError(f"unsupported currency: {self.currency!r}")
 
+    @property
+    def evidence(self) -> Evidence:
+        return Evidence(self.window_id, self.event_id)
+
 
 @dataclass(frozen=True, slots=True)
 class SettlementRow:
@@ -101,26 +126,49 @@ class SettlementRow:
         if not _CURRENCY_CODE.fullmatch(self.currency):
             raise ValueError(f"currency must be three uppercase letters: {self.currency!r}")
 
+    @property
+    def evidence(self) -> Evidence:
+        return Evidence(self.window_id, self.event_id)
+
 
 @dataclass(frozen=True, slots=True)
 class WindowClosed:
-    """How many captures and rows a window should hold."""
+    """The date of a window, and how many captures and rows it should hold."""
 
     event_id: str
     window_id: str
     expected_captures: int
     expected_rows: int
+    window_date: date
 
     def __post_init__(self) -> None:
         _require_ids(self.event_id, self.window_id)
         _require_ints(expected_captures=self.expected_captures, expected_rows=self.expected_rows)
         if self.expected_captures < 0 or self.expected_rows < 0:
             raise ValueError("expected counts must not be negative")
+        _require_date(window_date=self.window_date)
 
     @property
     def expected_counts(self) -> tuple[int, int]:
         """Captures, then rows."""
         return self.expected_captures, self.expected_rows
 
+    def agrees_with(self, other: "WindowClosed") -> bool:
+        """Whether both say the same about their window. The event IDs may differ."""
+        return (self.expected_counts, self.window_date) == (
+            other.expected_counts,
+            other.window_date,
+        )
 
-Event = PaymentCaptured | SettlementRow | WindowClosed
+
+@dataclass(frozen=True, slots=True)
+class DayStarted:
+    """A day has begun, so some payments may have waited too long by now. Belongs to no window."""
+
+    day: date
+
+    def __post_init__(self) -> None:
+        _require_date(day=self.day)
+
+
+Event = PaymentCaptured | SettlementRow | WindowClosed | DayStarted

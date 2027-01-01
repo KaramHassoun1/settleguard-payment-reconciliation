@@ -2,9 +2,11 @@
 
 import random
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import date
 from threading import Barrier
 from typing import Any, cast
 
@@ -12,12 +14,14 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import make_client
 from adapters.dynamodb.facts import DynamoFactStore
+from adapters.dynamodb.items import from_entry
 from adapters.dynamodb.ledger import DynamoLedger
 from application.codec import part_from_json, to_json
 from application.parts import Part
-from application.ports import AddResult, Fact
+from application.ports import AddResult, Calendar, Fact
 from application.use_cases.drain_queue import DrainReport
 from application.use_cases.record_fact import RecordFact
 from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
@@ -25,13 +29,15 @@ from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
+    DayStarted,
     Event,
     PaymentCaptured,
     SettlementRow,
     WindowClosed,
 )
 from domain.journal import capture_entry, settlement_entry
-from domain.matching import Match, ReasonCode, ReconException
+from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.payments import Closing
 from domain.refs import make_ref
 from synthetic.generator import Dataset, generate
 from tests.assembly import (
@@ -40,13 +46,18 @@ from tests.assembly import (
     close_in_parts,
     close_window,
     drain_queue,
+    post_facts,
     post_part,
+    start_day,
 )
 from tests.fakes import (
+    WINDOW_DATE,
+    InMemoryCalendar,
     InMemoryFactStore,
     InMemoryLedger,
     InMemoryQueue,
     RecordingSender,
+    contents,
     digest_of,
     facts_of,
     stored,
@@ -86,7 +97,7 @@ def test_messages_at_every_limit_are_stored_posted_and_read_back(
     unknown = SettlementRow(
         longest_id("u"), window, "?" * MAX_REF_BYTES, -most, -most, -most, "JPY"
     )
-    close = WindowClosed(longest_id("x"), window, 1, 2)
+    close = WindowClosed(longest_id("x"), window, 1, 2, WINDOW_DATE)
     facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
     queue = InMemoryQueue()
     events: list[Event] = [capture, row, unknown, close]
@@ -101,22 +112,121 @@ def test_messages_at_every_limit_are_stored_posted_and_read_back(
     assert facts.closed_window(window) == close
     entries = sorted(ledger.entries(), key=lambda entry: entry.kind)
     assert entries == [capture_entry(capture), settlement_entry(Match(capture, row))]
-    garbled = ReconException(window, ReasonCode.GARBLED_REFERENCE, (unknown.event_id,))
+    garbled = ReconException(window, ReasonCode.GARBLED_REFERENCE, (unknown.evidence,))
     assert ledger.exceptions() == [garbled]
 
 
-def test_a_payment_captured_in_two_windows_stops_the_second(
+def test_a_payment_captured_in_two_windows_is_an_exception_in_the_second(
     client: DynamoDBClient, table_name: str
 ) -> None:
     facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
     first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    second = replace(first, event_id="c2", window_id="w2")
     RecordFact(facts)(first)
-    RecordFact(facts)(replace(first, event_id="c2", window_id="w2"))
-    assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0))
-    before = digest_of(ledger)
-    with pytest.raises(PostingConflict):
-        close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0))
-    assert digest_of(ledger) == before
+    RecordFact(facts)(second)
+    assert close_window(facts, ledger)(WindowClosed("x1", "w1", 1, 0, WINDOW_DATE))
+    assert close_window(facts, ledger)(WindowClosed("x2", "w2", 1, 0, WINDOW_DATE))
+    assert ledger.entries() == [capture_entry(first)]
+    evidence = (first.evidence, second.evidence)
+    assert ledger.exceptions() == [ReconException("w2", ReasonCode.DUPLICATE_CAPTURE, evidence)]
+
+
+def test_an_entry_without_its_card_is_a_conflict_and_nothing_is_written(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    # Both are always written together, so such a table is damaged.
+    capture = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
+    client.put_item(TableName=table_name, Item=from_entry(capture_entry(capture)))
+    ledger = DynamoLedger(client, table_name)
+    before = contents(ledger)
+    with pytest.raises(PostingConflict, match=capture.payment_ref):
+        post_facts(ledger)([capture], [], WINDOW_DATE)
+    assert contents(ledger) == before
+    assert (ledger.entries(), ledger.cards()) == ([capture_entry(capture)], [])
+
+
+def test_late_payments_give_the_same_ledger_on_dynamodb_and_in_memory(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    """Sales in one window, and what comes for them in windows before and after it."""
+
+    def sale(number: int) -> PaymentCaptured:
+        return PaymentCaptured(f"c{number}", "w2", make_ref(number), 1000, "USD", 30)
+
+    def paid(number: int, window_id: str, gross: int = 1000) -> SettlementRow:
+        ref = make_ref(number)
+        return SettlementRow(f"r{number}", window_id, ref, gross, 30, gross - 30, "USD")
+
+    windows: list[list[Fact]] = [
+        # Before the sales: a correct row, a wrong one, and one whose sale never comes.
+        [paid(1, "w1"), paid(2, "w1", gross=900), paid(9, "w1")],
+        [sale(number) for number in range(1, 7)],
+        # After them. Payment 1 is paid twice, 2 and 3 correctly, 4 wrongly, and 5 and 6 not at all.
+        [paid(1, "w3"), paid(2, "w3"), paid(3, "w3"), paid(4, "w3", gross=900)],
+    ]
+    in_memory = InMemoryLedger()
+    ledger = DynamoLedger(client, table_name)
+    for repeated in (False, True):
+        for facts in windows:
+            captures = [fact for fact in facts if isinstance(fact, PaymentCaptured)]
+            rows = [fact for fact in facts if isinstance(fact, SettlementRow)]
+            post_facts(ledger)(captures, rows, WINDOW_DATE)
+            if not repeated:
+                post_facts(in_memory)(captures, rows, WINDOW_DATE)
+
+    assert contents(ledger) == contents(in_memory)
+    settled = {ref for ref, status in ledger.payment_statuses().items() if status == "SETTLED"}
+    assert settled == {make_ref(number) for number in (1, 2, 3)}
+    assert ledger.waiting() == {(WINDOW_DATE, make_ref(number)) for number in (5, 6)}
+    assert Counter(e.reason for e in ledger.exceptions()) == {
+        ReasonCode.AMOUNT_MISMATCH: 2,
+        ReasonCode.DUPLICATE_ROW: 1,
+        ReasonCode.MISSING_IN_LEDGER: 1,
+    }
+    assert len(ledger.closed_exceptions()) == 2
+
+
+def test_days_flag_the_same_payments_on_dynamodb_and_in_memory(
+    client: DynamoDBClient, table_name: str
+) -> None:
+    def sale(number: int, window_id: str) -> PaymentCaptured:
+        return PaymentCaptured(f"c{number}", window_id, make_ref(number), 1000, "USD", 30)
+
+    in_time = [sale(number, "w1") for number in range(40)]
+    a_day_later = [sale(number, "w2") for number in range(40, 60)]
+    uploaded_late = [sale(number, "w3") for number in range(60, 100)]
+    payout = SettlementRow("r1", "w4", make_ref(0), 1000, 30, 970, "USD")
+
+    def run(ledger: AnyLedger, calendar: Calendar) -> None:
+        def post(facts: list[PaymentCaptured], rows: list[SettlementRow], day: date) -> None:
+            post_facts(ledger, calendar=calendar)(facts, rows, day)
+
+        def start(day: date) -> None:
+            start_day(ledger, calendar)(DayStarted(day))
+
+        post(in_time, [], date(2027, 1, 1))
+        post(a_day_later, [], date(2027, 1, 2))
+        start(date(2027, 1, 7))
+        assert ledger.exceptions() == []
+        # Twice, and with an older one between.
+        for day in (8, 7, 8):
+            start(date(2027, 1, day))
+        post(uploaded_late, [], date(2026, 12, 20))
+        post([], [payout], date(2027, 1, 9))
+
+    ledger, calendar = DynamoLedger(client, table_name), DynamoCalendar(client, table_name)
+    in_memory = InMemoryLedger()
+    run(ledger, calendar)
+    run(in_memory, InMemoryCalendar())
+
+    assert contents(ledger) == contents(in_memory)
+    assert calendar.latest() == date(2027, 1, 8)
+    paid, *unpaid = in_time
+    assert set(ledger.exceptions()) == {
+        missing_in_settlement(capture) for capture in (*unpaid, *uploaded_late)
+    }
+    assert ledger.closed_exceptions() == [Closing(missing_in_settlement(paid), payout.evidence)]
+    assert ledger.waiting() == {(date(2027, 1, 2), c.payment_ref) for c in a_day_later}
 
 
 def test_thousands_of_rows_that_share_a_reference_are_posted_in_parts(
@@ -129,7 +239,7 @@ def test_thousands_of_rows_that_share_a_reference_are_posted_in_parts(
         for n in range(5000)
     ]
     everything: list[Fact] = [shared, other, *rows]
-    close = WindowClosed("close", "w1", 2, len(rows))
+    close = WindowClosed("close", "w1", 2, len(rows), WINDOW_DATE)
     facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
     with ThreadPoolExecutor(8) as pool:
         assert all(pool.map(RecordFact(facts), everything))
@@ -238,7 +348,7 @@ def test_part_reads_are_consistent_and_cover_every_page(table_name: str) -> None
 
 
 FACT = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
-CLOSE = WindowClosed("close", "w1", 1, 0)
+CLOSE = WindowClosed("close", "w1", 1, 0, WINDOW_DATE)
 
 
 def store_on(faulty: FaultyClient, table: str) -> DynamoFactStore:

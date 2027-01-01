@@ -1,0 +1,364 @@
+"""The model says what the design says, and a comparison ignores nothing but what the design allows.
+
+Both judge the ledger in other tests, so a mistake in them would hide one in the code.
+"""
+
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from datetime import date
+from itertools import chain, permutations
+
+import pytest
+
+from application.ports import Fact
+from domain.events import DayStarted, Event, Evidence, PaymentCaptured, SettlementRow
+from domain.journal import Entry, Line
+from domain.matching import ReasonCode, ReconException
+from domain.payments import Awaiting, Change, Closing
+from domain.refs import make_ref
+from tests.assembly import post_facts
+from tests.comparing import check_accounts, result_of
+from tests.fakes import InMemoryLedger, window_of
+from tests.model import SWAPPED, Reported, expected_result
+
+REF = make_ref(1)
+C1 = PaymentCaptured("c1", "w1", REF, 1000, "USD", 30)
+R1 = SettlementRow("r1", "w1", REF, 1000, 30, 970, "USD")
+R2 = replace(R1, window_id="w2")
+R3 = replace(R1, window_id="w3")
+DATES = {"w1": date(2027, 1, 1), "w2": date(2027, 1, 3), "w3": date(2027, 1, 5)}
+
+
+def events_of(*facts: Fact, day: int | None = None) -> list[Event]:
+    """All three windows with those facts, and the message for that day of January."""
+    windows = [
+        window_of(window_id, window_date, [fact for fact in facts if fact.window_id == window_id])
+        for window_id, window_date in DATES.items()
+    ]
+    return [*chain(*windows), *([] if day is None else [DayStarted(date(2027, 1, day))])]
+
+
+def reported(window_id: str, reason: ReasonCode, *events: Fact) -> Reported:
+    return window_id, reason, tuple(event.evidence for event in events)
+
+
+# The model, against the table under "Rules" in the design
+
+
+def wrong(row: SettlementRow, by: int = 100) -> SettlementRow:
+    return replace(row, gross_minor=row.gross_minor + by, net_minor=row.net_minor + by)
+
+
+UNKNOWN = ReasonCode.MISSING_IN_LEDGER
+REPEATED = ReasonCode.DUPLICATE_ROW
+AMOUNT = ReasonCode.AMOUNT_MISMATCH
+R2_AGAIN = replace(R2, event_id="r2")
+C1_AGAIN = replace(C1, event_id="c2")
+GARBLED = replace(R2, payment_ref="PAY-1")
+
+
+@pytest.mark.parametrize(
+    ("facts", "status", "exceptions"),
+    [
+        pytest.param([C1, R1], "SETTLED", [], id="paid in its own window"),
+        pytest.param([C1, R2], "SETTLED", [], id="paid in a later window"),
+        pytest.param([R2], None, [reported("w2", UNKNOWN, R2)], id="no capture"),
+        pytest.param(
+            [C1, wrong(R2)], "CAPTURED", [reported("w2", AMOUNT, C1, R2)], id="wrong amount"
+        ),
+        pytest.param(
+            [C1, replace(R2, net_minor=960)],
+            "CAPTURED",
+            [reported("w2", AMOUNT, C1, R2)],
+            id="wrong net amount",
+        ),
+        pytest.param(
+            [C1, replace(R2, fee_minor=40, net_minor=960)],
+            "CAPTURED",
+            [reported("w2", ReasonCode.FEE_MISMATCH, C1, R2)],
+            id="wrong fee",
+        ),
+        pytest.param(
+            [C1, replace(wrong(R2), currency="EUR")],
+            "CAPTURED",
+            [reported("w2", ReasonCode.CURRENCY_MISMATCH, C1, R2)],
+            id="wrong currency comes before a wrong amount",
+        ),
+        pytest.param(
+            [C1, wrong(R2), R3], "SETTLED", [reported("w2", AMOUNT, C1, R2)], id="wrong, then right"
+        ),
+        pytest.param([C1, R1, R2, R3], "SETTLED", [SWAPPED, SWAPPED], id="right in three windows"),
+        pytest.param(
+            [C1, R2, R2_AGAIN],
+            "SETTLED",
+            [reported("w2", REPEATED, R2, R2_AGAIN)],
+            id="repeated within a window",
+        ),
+        pytest.param(
+            [C1, wrong(R2), R2_AGAIN],
+            "CAPTURED",
+            [reported("w2", REPEATED, C1, R2, R2_AGAIN)],
+            id="rows of a window that differ",
+        ),
+        pytest.param(
+            [C1, wrong(R2), wrong(R2_AGAIN)],
+            "CAPTURED",
+            [reported("w2", REPEATED, R2, R2_AGAIN), reported("w2", AMOUNT, C1, R2)],
+            id="a wrong row that is repeated",
+        ),
+        pytest.param(
+            [C1, C1_AGAIN, R1, R2],
+            None,
+            [
+                reported("w1", ReasonCode.DUPLICATE_CAPTURE, C1, C1_AGAIN, R1),
+                reported("w2", UNKNOWN, R2),
+            ],
+            id="two captures in one window",
+        ),
+    ],
+)
+def test_the_model_follows_the_rules(
+    facts: Sequence[Fact], status: str | None, exceptions: Sequence[Reported]
+) -> None:
+    # Long after, so that nothing but a row can keep a payment from being overdue.
+    result = expected_result(events_of(*facts, day=31))
+
+    assert result.statuses == ({} if status is None else {REF: status})
+    assert result.waiting == frozenset()
+    assert result.exceptions == Counter(exceptions)
+    entry_ids = [] if status is None else [f"capture:{REF}"]
+    assert set(result.entries) == {*entry_ids, *([f"settle:{REF}"] * (status == "SETTLED"))}
+
+
+@pytest.mark.parametrize(("day", "overdue"), [(None, False), (7, False), (8, True), (31, True)])
+@pytest.mark.parametrize("garbled", [[], [GARBLED]], ids=["no row", "a garbled row"])
+def test_the_model_flags_an_unpaid_payment_from_the_seventh_day_on(
+    day: int | None, overdue: bool, garbled: list[Fact]
+) -> None:
+    result = expected_result(events_of(C1, *garbled, day=day))
+
+    assert result.statuses == {REF: "CAPTURED"}
+    assert result.waiting == (frozenset() if overdue else {REF})
+    flagged = [reported("w1", ReasonCode.MISSING_IN_SETTLEMENT, C1)] * overdue
+    set_aside = [reported("w2", ReasonCode.GARBLED_REFERENCE, row) for row in garbled]
+    assert result.exceptions == Counter([*flagged, *set_aside])
+
+
+def test_the_model_counts_the_waiting_days_it_is_given() -> None:
+    events = events_of(C1, day=4)
+    assert expected_result(events, waiting_days=4).waiting == {REF}
+    assert expected_result(events, waiting_days=3).waiting == frozenset()
+
+
+def test_the_model_knows_the_lines_of_each_entry() -> None:
+    entries = expected_result(events_of(C1, R2)).entries
+
+    assert entries[f"capture:{REF}"].lines == (
+        Line("provider_receivable", "D", 1000, "USD"),
+        Line("merchant_payable", "C", 1000, "USD"),
+    )
+    assert entries[f"settle:{REF}"].lines == (
+        Line("cash_in_transit", "D", 970, "USD"),
+        Line("provider_fees", "D", 30, "USD"),
+        Line("provider_receivable", "C", 1000, "USD"),
+    )
+    assert entries[f"settle:{REF}"].evidence == (C1.evidence, R2.evidence)
+
+
+def test_the_model_takes_the_events_as_a_set() -> None:
+    events = events_of(C1, wrong(R2), R3, day=31)
+    assert expected_result([*events, *reversed(events)]) == expected_result(events)
+
+
+def test_the_model_refuses_what_depends_on_the_order() -> None:
+    with pytest.raises(ValueError, match="more than one window"):
+        expected_result(events_of(C1, replace(C1, window_id="w2")))
+
+
+# The comparison
+
+
+def posted(*facts: Fact, order: Sequence[str] = ("w1", "w2", "w3")) -> InMemoryLedger:
+    ledger = InMemoryLedger()
+    post_windows(ledger, facts, order)
+    return ledger
+
+
+def post_windows(ledger: InMemoryLedger, facts: Sequence[Fact], order: Sequence[str]) -> None:
+    for window_id in order:
+        of_window = [fact for fact in facts if fact.window_id == window_id]
+        captures = [fact for fact in of_window if isinstance(fact, PaymentCaptured)]
+        rows = [fact for fact in of_window if isinstance(fact, SettlementRow)]
+        post_facts(ledger, workers=1)(captures, rows, DATES[window_id])
+
+
+@pytest.mark.parametrize("order", list(permutations(DATES)))
+def test_which_of_the_correct_rows_settled_makes_no_difference(order: Sequence[str]) -> None:
+    facts: list[Fact] = [C1, R1, R2, R2_AGAIN, R3]
+    result = result_of(posted(*facts, order=order), events_of(*facts))
+
+    assert result == result_of(posted(*facts), events_of(*facts))
+    assert result == expected_result(events_of(*facts))
+    # The repeat within the window is there under its own names, whatever settled the payment.
+    assert result.exceptions == Counter([SWAPPED, SWAPPED, reported("w2", REPEATED, R2, R2_AGAIN)])
+
+
+def test_another_amount_makes_a_difference() -> None:
+    events = events_of(C1, R1, R2)
+    other = posted(
+        replace(C1, amount_minor=1100, expected_fee_minor=130),
+        *(replace(row, gross_minor=1100, fee_minor=130) for row in (R1, R2)),
+    )
+    assert result_of(other, events) != result_of(posted(C1, R1, R2), events)
+    # Only the amounts differ.
+    assert result_of(other, events)[:3] == result_of(posted(C1, R1, R2), events)[:3]
+
+
+def test_one_exception_less_makes_a_difference() -> None:
+    events = events_of(C1, R1, R2, R3)
+    assert result_of(posted(C1, R1, R2), events) != result_of(posted(C1, R1, R2, R3), events)
+
+
+def test_another_wrong_row_makes_a_difference() -> None:
+    first, second = wrong(R1), wrong(R3)
+    events = events_of(C1, first, R2, second)
+    assert result_of(posted(C1, first, R2), events) != result_of(posted(C1, R2, second), events)
+
+
+@pytest.mark.parametrize(
+    ("window_id", "rows"),
+    [
+        pytest.param("w3", (R2, R3), id="names a row that did not settle"),
+        pytest.param("w1", (R1, R3), id="in the window of the row that settled"),
+    ],
+)
+def test_a_duplicate_that_names_the_wrong_rows_makes_a_difference(
+    window_id: str, rows: tuple[SettlementRow, SettlementRow]
+) -> None:
+    """The row of `w1` settles the payment, and that of `w2` is a duplicate, reported as it should.
+    The exception for the row of `w3` is wrong.
+    """
+    ledger = posted(C1, R1, R2)
+    ledger.open(ReconException(window_id, REPEATED, tuple(row.evidence for row in rows)))
+
+    events = events_of(C1, R1, R2, R3)
+    assert result_of(ledger, events) != result_of(posted(C1, R1, R2, R3), events)
+
+
+# The check of the accounts
+
+
+def change_card(ledger: InMemoryLedger, entry: Entry | None = None, **fields: object) -> None:
+    """Write what no step of the domain would."""
+    card = ledger.card(REF)
+    after = replace(card, revision=card.revision + 1, **fields)  # type: ignore[arg-type]
+    assert ledger.apply(Change(card, after, entry))
+
+
+def flag_without_the_card(ledger: InMemoryLedger) -> None:
+    change_card(ledger, awaiting=None)
+    ledger.open(FLAGGED)
+
+
+def payout(
+    entry_id: str, amount: int, ref: str = REF, account: str = "provider_receivable"
+) -> Entry:
+    lines = (Line("cash_in_transit", "D", amount, "USD"), Line(account, "C", amount, "USD"))
+    return Entry(entry_id, ref, "settlement", (C1.evidence, R2.evidence), lines)
+
+
+FLAGGED = ReconException("w1", ReasonCode.MISSING_IN_SETTLEMENT, (C1.evidence,))
+CLOSED = Closing(FLAGGED, closed_by=Evidence("w2", "r1"))
+
+
+@pytest.mark.parametrize(
+    ("facts", "damage"),
+    [
+        pytest.param([C1], lambda ledger: change_card(ledger, awaiting=None), id="unexplained"),
+        pytest.param(
+            [C1],
+            lambda ledger: change_card(ledger, awaiting=Awaiting.OVERDUE),
+            id="overdue without an exception",
+        ),
+        pytest.param([C1], lambda ledger: ledger.open(FLAGGED), id="flagged, but waits"),
+        pytest.param([C1], lambda ledger: ledger.close(CLOSED), id="not flagged any more, waits"),
+        pytest.param([C1, R1], lambda ledger: ledger.open(FLAGGED), id="settled, but flagged"),
+        pytest.param(
+            [C1, R1],
+            lambda ledger: change_card(ledger, awaiting=Awaiting.WAITING),
+            id="settled, but waits",
+        ),
+        pytest.param(
+            [C1],
+            lambda ledger: change_card(ledger, status="SETTLED", awaiting=None),
+            id="settled without an entry",
+        ),
+        pytest.param(
+            [C1],
+            lambda ledger: change_card(
+                ledger, payout(f"settle:{REF}", 900), status="SETTLED", awaiting=None
+            ),
+            id="settled with another amount",
+        ),
+        pytest.param(
+            [C1, wrong(R2)],
+            lambda ledger: change_card(ledger, awaiting=Awaiting.WAITING),
+            id="paid wrongly, but waits",
+        ),
+        pytest.param([C1], flag_without_the_card, id="flagged, but its card is not"),
+        pytest.param(
+            [C1, R1],
+            lambda ledger: change_card(
+                ledger, payout("settle:again", 1000, account="provider_fees")
+            ),
+            id="settled twice",
+        ),
+        pytest.param(
+            [C1, R1],
+            lambda ledger: change_card(ledger, payout("settle:other", 1000, make_ref(2))),
+            id="an entry of a payment without a card",
+        ),
+        pytest.param(
+            [C1, R1],
+            lambda ledger: change_card(ledger, status="CAPTURED"),
+            id="an entry, but not settled",
+        ),
+        pytest.param(
+            [C1, R1],
+            lambda ledger: change_card(ledger, settled_by=R3.evidence),
+            id="settled by another row than the entry names",
+        ),
+    ],
+)
+def test_the_accounts_are_refused(
+    facts: Sequence[Fact], damage: Callable[[InMemoryLedger], None]
+) -> None:
+    ledger = posted(*facts)
+    check_accounts(ledger)
+
+    damage(ledger)
+
+    with pytest.raises(AssertionError):
+        check_accounts(ledger)
+
+
+class AltersTheList(InMemoryLedger):
+    def __init__(self, lines: set[tuple[date, str]]) -> None:
+        super().__init__()
+        self._lines = lines
+
+    def waiting(self) -> set[tuple[date, str]]:
+        return self._lines
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [set(), {(DATES["w2"], REF)}, {(DATES["w1"], REF), (DATES["w1"], make_ref(2))}],
+    ids=["no line", "another date", "a line without a card"],
+)
+def test_a_list_that_does_not_fit_the_cards_is_refused(lines: set[tuple[date, str]]) -> None:
+    ledger = AltersTheList(lines)
+    post_windows(ledger, [C1], ["w1"])
+    with pytest.raises(AssertionError):
+        check_accounts(ledger)

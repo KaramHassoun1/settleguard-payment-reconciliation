@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -12,18 +12,23 @@ import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from adapters.dynamodb.client import create_table
+from adapters.dynamodb.items import from_entry
 from adapters.dynamodb.ledger import DynamoLedger
 from application.parts import Part
-from application.ports import PostResult
 from application.use_cases.close_in_parts import CloseInParts
 from application.use_cases.close_window import CloseWindow
+from application.use_cases.flag_section import FlagSection
 from application.use_cases.post_part import PostPart
-from domain.events import WindowClosed
+from application.waiting import SECTIONS, Section
+from domain.events import PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry
+from domain.matching import MatchResult, ReconException, match
+from domain.payments import Card, Change
 from entrypoints.bench import command as command_line
-from entrypoints.bench import measure, wiring
+from entrypoints.bench import late, measure, stages, wiring
 from entrypoints.bench.environment import Environment
-from entrypoints.bench.report import BenchReport, StageResult
+from entrypoints.bench.report import BenchReport, LateResult, StageResult
+from synthetic.generator import generate
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb.type_defs import TransactWriteItemTypeDef
@@ -69,8 +74,8 @@ def test_posting_in_parts_passes_every_check(monkeypatch: pytest.MonkeyPatch) ->
             closes.append(("in parts", event.window_id))
             return super().__call__(event)
 
-    monkeypatch.setattr(measure, "CloseWindow", InOneGo)
-    monkeypatch.setattr(measure, "CloseInParts", InParts)
+    monkeypatch.setattr(stages, "CloseWindow", InOneGo)
+    monkeypatch.setattr(stages, "CloseInParts", InParts)
 
     report = measure.run(rows=400, post_rows=100, seed=1, facts_per_part=50)
 
@@ -109,9 +114,9 @@ def test_the_close_and_the_slowest_part_of_the_sample_are_reported(
             super().__call__(part)
 
     clock = SimpleNamespace(perf_counter=lambda: time.perf_counter() + jumped)
-    monkeypatch.setattr(measure, "time", clock)
-    monkeypatch.setattr(measure, "CloseInParts", SlowClose)
-    monkeypatch.setattr(measure, "PostPart", SlowPost)
+    monkeypatch.setattr(stages, "time", clock)
+    monkeypatch.setattr(stages, "CloseInParts", SlowClose)
+    monkeypatch.setattr(stages, "PostPart", SlowPost)
 
     report = measure.run(rows=100, post_rows=40, seed=1, facts_per_part=20)
 
@@ -155,7 +160,7 @@ def test_the_table_is_deleted_when_a_run_is_stopped(
             raise failure
 
     monkeypatch.setattr(wiring, "create_table", remember)
-    monkeypatch.setattr(measure, "CloseWindow", Stops)
+    monkeypatch.setattr(stages, "CloseWindow", Stops)
 
     with pytest.raises(failure):
         measure.run(rows=100, post_rows=40, seed=1)
@@ -166,43 +171,48 @@ def test_the_table_is_deleted_when_a_run_is_stopped(
 
 
 class SkipsASettlement(DynamoLedger):
-    """Says that one settlement of the sample was posted, without writing it."""
+    """Says that one settlement of a window was posted, without writing it."""
 
+    window_id = "sample"
     skipped = False
 
-    def post(self, entry: Entry) -> PostResult:
-        sample = entry.evidence_ids[0].startswith("sample-")
-        if sample and entry.kind == "settlement" and not self.skipped:
+    def apply(self, change: Change) -> bool:
+        settled_by = change.after.settled_by
+        if settled_by is not None and settled_by.window_id == self.window_id and not self.skipped:
             self.skipped = True
-            return PostResult.POSTED
-        return super().post(entry)
+            return True
+        return super().apply(change)
 
 
 class PostsAgain(DynamoLedger):
     """Writes a second copy of an entry that it is asked to post again."""
 
-    def post(self, entry: Entry) -> PostResult:
-        result = super().post(entry)
-        if result is PostResult.ALREADY_POSTED:
-            key = {"pk": {"S": f"ENTRY#{entry.entry_id}"}, "sk": {"S": "ENTRY"}}
-            item = self._client.get_item(TableName=self._table, Key=key)["Item"]
-            copy = {**item, "pk": {"S": f"ENTRY#copy:{entry.entry_id}"}}
+    def apply(self, change: Change) -> bool:
+        written = super().apply(change)
+        if not written and change.entry is not None:
+            item = from_entry(change.entry)
+            copy = {**item, "pk": {"S": f"ENTRY#copy:{change.entry.entry_id}"}}
             self._client.put_item(TableName=self._table, Item=copy)
-        return result
+        return written
 
 
 class PostsWithoutConditions(DynamoLedger):
     """Overwrites whatever is there, so a repeated post is a write that adds no entry."""
 
-    def _actions(self, entry: Entry) -> "Sequence[TransactWriteItemTypeDef]":
-        put, update = deepcopy(super()._actions(entry))
-        del put["Put"]["ConditionExpression"]
-        del update["Update"]["ConditionExpression"]
-        update["Update"]["ExpressionAttributeValues"] = {
-            ":after": update["Update"]["ExpressionAttributeValues"][":after"],
-            ":ref": {"S": entry.payment_ref},
-        }
-        return [put, update]
+    def _actions_of(self, change: Change) -> "Sequence[TransactWriteItemTypeDef]":
+        actions = deepcopy(super()._actions_of(change))
+        for action in actions:
+            if "Put" in action:
+                action["Put"].pop("ConditionExpression", None)
+                action["Put"].pop("ExpressionAttributeValues", None)
+        return actions
+
+
+class ForgetsTheWaitingList(DynamoLedger):
+    """Posts a payment without its line on the waiting list."""
+
+    def _waiting_actions(self, before: Card, after: Card) -> "list[TransactWriteItemTypeDef]":
+        return []
 
 
 @pytest.mark.db
@@ -228,8 +238,10 @@ def test_an_entry_posted_twice_is_counted_and_fails_the_run(
 
     report = measure.run(rows=100, post_rows=40, seed=1)
 
-    # Every entry of the repeat window, which is as large as the sample here.
-    assert report.double_posts > 40
+    # Every capture of the repeat window. A payment that is settled is not settled again, as its
+    # card says so.
+    repeat = generate(1, 40, "repeat", first_ref=81)
+    assert report.double_posts == len(repeat.captures) > 30
     assert report.all_entries_posted is True
     assert report.passed is False
 
@@ -249,6 +261,42 @@ def test_posting_without_conditions_fails_the_run(
     # The ledger looks right afterwards, so no other check notices.
     assert (report.answer_key_ok, report.trial_balance_ok) == (True, True)
     assert report.all_entries_posted is True
+
+
+@pytest.mark.db
+def test_a_payment_that_is_missing_from_the_waiting_list_fails_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wiring, "DynamoLedger", ForgetsTheWaitingList)
+
+    report = measure.run(rows=100, post_rows=40, seed=1)
+
+    assert report.answer_key_ok is False
+    assert report.passed is False
+    # No other check notices, which is why this one is needed.
+    assert (report.trial_balance_ok, report.double_posts) == (True, 0)
+    assert report.all_entries_posted is True
+
+
+@pytest.mark.db
+def test_a_matcher_that_leaves_a_paid_payment_waiting_fails_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def leave_one_waiting(
+        captures: Iterable[PaymentCaptured], rows: Iterable[SettlementRow]
+    ) -> MatchResult:
+        result = match(captures, rows)
+        first, *matches = result.matches
+        return replace(result, matches=tuple(matches), waiting=(*result.waiting, first.capture))
+
+    # Only where matching is measured. What the ledger should hold is worked out in `checks`.
+    monkeypatch.setattr(measure, "match", leave_one_waiting)
+
+    report = measure.run(rows=100, post_rows=40, seed=1)
+
+    assert report.answer_key_ok is False
+    assert report.passed is False
+    assert (report.trial_balance_ok, report.all_entries_posted) == (True, True)
 
 
 PASSING = BenchReport(
@@ -273,6 +321,23 @@ PASSING = BenchReport(
     all_entries_posted=True,
     environment=Environment("3.13.0", "test machine", 4, "3.3.2"),
 )
+LATE = LateResult(
+    payments=40,
+    parts=0,
+    slowest_close_seconds=0.0,
+    slowest_part_seconds=0.0,
+    sections=0,
+    slowest_section_seconds=0.0,
+    settlements=40,
+    open_after_payouts=0,
+    waiting_after_payouts=0,
+    paid_entries_ok=True,
+    paid_ok=True,
+    flagged=40,
+    waiting_after_flags=0,
+    flagged_entries_ok=True,
+    flagged_ok=True,
+)
 
 
 @pytest.mark.parametrize(
@@ -283,6 +348,9 @@ PASSING = BenchReport(
         (replace(PASSING, trial_balance_ok=False), 1),
         (replace(PASSING, double_posts=1), 1),
         (replace(PASSING, posted_entries=195, all_entries_posted=False), 1),
+        (replace(PASSING, late=LATE), 0),
+        (replace(PASSING, late=replace(LATE, paid_ok=False)), 1),
+        (replace(PASSING, late=replace(LATE, flagged_ok=False)), 1),
     ],
 )
 def test_the_command_writes_json_and_fails_on_a_failed_check(
@@ -292,7 +360,7 @@ def test_the_command_writes_json_and_fails_on_a_failed_check(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(command_line, "run", lambda rows, post_rows, seed, facts_per_part: report)
+    monkeypatch.setattr(command_line, "run", lambda *arguments: report)
     path = tmp_path / "report.json"
 
     assert command_line.main(["--json", str(path)]) == status
@@ -331,7 +399,13 @@ def test_the_command_reports_the_close_and_the_slowest_part(
         slowest_part_seconds=6.08,
     )
 
-    def run(rows: int, post_rows: int, seed: int, facts_per_part: int | None) -> BenchReport:
+    def run(
+        rows: int,
+        post_rows: int,
+        seed: int,
+        facts_per_part: int | None,
+        late_payments: int | None,
+    ) -> BenchReport:
         asked.append(facts_per_part)
         return report
 
@@ -348,3 +422,258 @@ def test_the_command_reports_the_close_and_the_slowest_part(
     close = "close           4.3 s of the 60 s a function has, without sending the parts to SQS"
     assert close in printed
     assert "parts           40, the slowest took 6.1 s of the 300 s a function has" in printed
+
+
+LATE_STAGES = ["sales", "payouts", "unpaid", "flag"]
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("facts_per_part", [None, 20])
+def test_late_payments_are_timed_and_checked(
+    facts_per_part: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sections: list[int] = []
+
+    class Counted(FlagSection):
+        def __call__(self, section: Section) -> None:
+            sections.append(section.index)
+            super().__call__(section)
+
+    monkeypatch.setattr(late, "FlagSection", Counted)
+    path = tmp_path / "report.json"
+    options = ["--rows", "100", "--post-rows", "40", "--late-payments", "40", "--json", str(path)]
+    if facts_per_part is not None:
+        options += ["--facts-per-part", str(facts_per_part)]
+
+    assert command_line.main(options) == 0
+
+    written = json.loads(path.read_text())
+    assert list(written["stages"]) == ["generate", "match", "record", "post", *LATE_STAGES]
+    for name in LATE_STAGES:
+        stage = written["stages"][name]
+        assert (stage["rows"], stage["count"]) == (40, 40)
+        assert stage["seconds"] > 0
+    result = written["late"]
+    assert result["payments"] == 40
+    assert (result["settlements"], result["flagged"]) == (40, 40)
+    assert (result["paid_ok"], result["flagged_ok"]) == (True, True)
+    assert (result["open_after_payouts"], result["waiting_after_payouts"]) == (0, 0)
+    assert result["waiting_after_flags"] == 0
+    assert (result["paid_entries_ok"], result["flagged_entries_ok"]) == (True, True)
+    printed = capsys.readouterr().out
+    lines = printed.splitlines()
+    assert [
+        line.split()[0] for line in lines if line.split()[:1] and line.split()[0] in LATE_STAGES
+    ] == (LATE_STAGES)
+    paid = "40 settlements of 40 expected, 0 open exceptions, 0 waiting, entries as expected"
+    assert f"paid later      ok ({paid})" in lines
+    flagged = "40 exceptions of 40 expected, 0 waiting, entries as expected"
+    assert f"flagged         ok ({flagged})" in lines
+    # Each of the three windows has 40 facts.
+    if facts_per_part is None:
+        assert (result["parts"], result["slowest_part_seconds"]) == (0, 0.0)
+        assert (result["sections"], result["slowest_section_seconds"]) == (0, 0.0)
+        assert sections == list(range(SECTIONS))
+        assert result["slowest_close_seconds"] == 0.0
+        assert "slowest section" not in printed
+        assert "late close" not in printed
+    else:
+        assert (result["parts"], result["sections"]) == (6, SECTIONS)
+        assert sections == list(range(SECTIONS))
+        assert result["slowest_part_seconds"] > 0
+        assert result["slowest_section_seconds"] > 0
+        assert result["slowest_close_seconds"] > 0
+        assert "late close      the slowest took " in printed
+        assert "late parts      6, the slowest took " in printed
+        assert "sections        16, the slowest section took " in printed
+
+
+@pytest.mark.db
+def test_the_slowest_late_close_part_and_section_are_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a clock that jumps by known times, far longer than the work itself takes."""
+    jumped = 0.0
+    for_windows = {"late-sales": 200.0, "late-payouts": 700.0, "late-unpaid": 400.0}
+
+    closes = {"late-sales": 10.0, "late-payouts": 40.0, "late-unpaid": 20.0}
+
+    class SlowClose(CloseInParts):
+        def __call__(self, event: WindowClosed) -> bool:
+            nonlocal jumped
+            jumped += closes.get(event.window_id, 5000)
+            return super().__call__(event)
+
+    class SlowPost(PostPart):
+        def __call__(self, part: Part) -> None:
+            nonlocal jumped
+            jumped += for_windows.get(part.window_id, 5000)
+            super().__call__(part)
+
+    class SlowFlag(FlagSection):
+        def __call__(self, section: Section) -> None:
+            nonlocal jumped
+            jumped += 900 if section.index == 3 else 100
+            super().__call__(section)
+
+    clock = SimpleNamespace(perf_counter=lambda: time.perf_counter() + jumped)
+    monkeypatch.setattr(stages, "time", clock)
+    monkeypatch.setattr(late, "time", clock)
+    monkeypatch.setattr(stages, "CloseInParts", SlowClose)
+    monkeypatch.setattr(stages, "PostPart", SlowPost)
+    monkeypatch.setattr(late, "FlagSection", SlowFlag)
+
+    report = measure.run(rows=100, post_rows=40, seed=1, facts_per_part=100, late_payments=40)
+
+    assert report.late is not None
+    assert 40 <= report.late.slowest_close_seconds < 50
+    assert 700 <= report.late.slowest_part_seconds < 710
+    assert 900 <= report.late.slowest_section_seconds < 910
+
+
+class SkipsALateSettlement(SkipsASettlement):
+    window_id = "late-payouts"
+
+
+class SkipsAFlag(DynamoLedger):
+    """Says that one payment was flagged, without writing it."""
+
+    skipped = False
+
+    def apply(self, change: Change) -> bool:
+        if change.opens is not None and not self.skipped:
+            self.skipped = True
+            return True
+        return super().apply(change)
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(
+    ("ledger", "paid_ok", "flagged_ok"),
+    [(SkipsALateSettlement, False, True), (SkipsAFlag, True, False)],
+)
+def test_a_late_payment_that_goes_missing_fails_the_run(
+    ledger: type[DynamoLedger],
+    paid_ok: bool,
+    flagged_ok: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(wiring, "DynamoLedger", ledger)
+    path = tmp_path / "report.json"
+    options = ["--rows", "100", "--post-rows", "40", "--late-payments", "40", "--json", str(path)]
+
+    assert command_line.main(options) == 1
+
+    written = json.loads(path.read_text())
+    result = written["late"]
+    assert (result["paid_ok"], result["flagged_ok"]) == (paid_ok, flagged_ok)
+    assert (result["settlements"], result["flagged"]) == (40 - (not paid_ok), 40 - (not flagged_ok))
+    # The sample is untouched, so nothing else notices.
+    assert (written["answer_key_ok"], written["all_entries_posted"]) == (True, True)
+    assert "FAILED (" in capsys.readouterr().out
+
+
+class ChangesOneEntry(DynamoLedger):
+    """Writes one entry of a late window otherwise than it was asked to, and still balanced."""
+
+    window_id: str
+    changed = False
+
+    def wrong(self, entry: Entry) -> Entry:
+        raise NotImplementedError
+
+    def apply(self, change: Change) -> bool:
+        entry = change.entry
+        if entry and entry.evidence[-1].window_id == self.window_id and not self.changed:
+            self.changed = True
+            change = replace(change, entry=self.wrong(entry))
+        return super().apply(change)
+
+
+class SwapsNetAndFee(ChangesOneEntry):
+    window_id = "late-payouts"
+
+    def wrong(self, entry: Entry) -> Entry:
+        cash, fees, receivable = entry.lines
+        swapped = (
+            replace(cash, amount_minor=fees.amount_minor),
+            replace(fees, amount_minor=cash.amount_minor),
+            receivable,
+        )
+        return replace(entry, lines=swapped)
+
+
+class NamesAnotherRow(ChangesOneEntry):
+    window_id = "late-payouts"
+
+    def wrong(self, entry: Entry) -> Entry:
+        capture, row = entry.evidence
+        return replace(entry, evidence=(capture, replace(row, event_id="another")))
+
+
+class PostsAnotherAmountForAnUnpaidSale(ChangesOneEntry):
+    window_id = "late-unpaid"
+
+    def wrong(self, entry: Entry) -> Entry:
+        lines = tuple(replace(line, amount_minor=line.amount_minor + 1) for line in entry.lines)
+        return replace(entry, lines=lines)
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(
+    ("ledger", "paid_ok"),
+    [(SwapsNetAndFee, False), (NamesAnotherRow, False), (PostsAnotherAmountForAnUnpaidSale, True)],
+)
+def test_a_late_entry_that_is_not_as_expected_fails_the_run(
+    ledger: type[DynamoLedger],
+    paid_ok: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(wiring, "DynamoLedger", ledger)
+    path = tmp_path / "report.json"
+    options = ["--rows", "100", "--post-rows", "40", "--late-payments", "40", "--json", str(path)]
+
+    assert command_line.main(options) == 1
+
+    result = json.loads(path.read_text())["late"]
+    assert (result["paid_ok"], result["paid_entries_ok"]) == (paid_ok, paid_ok)
+    assert (result["flagged_ok"], result["flagged_entries_ok"]) == (paid_ok is False,) * 2
+    # The counts are all right, so only the entries tell.
+    assert (result["settlements"], result["flagged"]) == (40, 40)
+    assert "entries differ from the expected" in capsys.readouterr().out
+
+
+class ListsAnExceptionTwice(DynamoLedger):
+    def exceptions(self) -> list[ReconException]:
+        found = super().exceptions()
+        return found + found[:1]
+
+
+@pytest.mark.db
+def test_an_exception_that_is_listed_twice_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wiring, "DynamoLedger", ListsAnExceptionTwice)
+
+    report = measure.run(rows=100, post_rows=40, seed=1, late_payments=40)
+
+    assert report.late is not None
+    assert (report.late.paid_ok, report.late.flagged_ok) == (True, False)
+    assert (report.late.flagged, report.late.flagged_entries_ok) == (41, True)
+    assert report.passed is False
+
+
+def test_too_few_late_payments_are_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValueError, match="late_payments"):
+        measure.run(rows=100, post_rows=40, seed=1, late_payments=19)
+
+    with pytest.raises(SystemExit) as stopped:
+        command_line.main(["--late-payments", "19"])
+
+    assert stopped.value.code == 2
+    assert "late_payments must be at least 20" in capsys.readouterr().err

@@ -9,15 +9,13 @@ from botocore.exceptions import BotoCoreError
 from moto import mock_aws
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.client import create_table, make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
-from domain.events import PaymentCaptured, SettlementRow
-from domain.journal import Entry, capture_entry, settlement_entry
-from domain.matching import Match
-from domain.refs import make_ref
+from application.ports import Calendar
 from tests.assembly import AnyFactStore, AnyLedger
-from tests.fakes import InMemoryFactStore, InMemoryLedger
+from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger
 
 
 @pytest.fixture(scope="session")
@@ -62,20 +60,11 @@ def facts(request: pytest.FixtureRequest) -> AnyFactStore:
     return DynamoFactStore(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
 
 
-@pytest.fixture
-def captured() -> PaymentCaptured:
-    return PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
-
-
-@pytest.fixture
-def cap(captured: PaymentCaptured) -> Entry:
-    return capture_entry(captured)
-
-
-@pytest.fixture
-def stl(captured: PaymentCaptured) -> Entry:
-    row = SettlementRow("r1", "w1", captured.payment_ref, 1000, 30, 970, "USD")
-    return settlement_entry(Match(captured, row))
+@pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
+def calendar(request: pytest.FixtureRequest) -> Calendar:
+    if request.param == "memory":
+        return InMemoryCalendar()
+    return DynamoCalendar(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
 
 
 @pytest.fixture

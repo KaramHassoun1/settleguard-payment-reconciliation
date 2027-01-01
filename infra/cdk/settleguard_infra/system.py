@@ -16,12 +16,19 @@ from settleguard_infra.storage import StorageStack
 ENVIRONMENTS = ("dev",)
 
 
-def add_system(scope: Construct, environment: str, *, alert_email: str) -> None:
-    """Add the stacks of one environment."""
+def add_system(
+    scope: Construct, environment: str, *, alert_email: str, waiting_days: int = 7
+) -> None:
+    """Add the stacks of one environment.
+
+    A payment waits `waiting_days` for its payout before it is flagged.
+    """
     alerts = AlertsStack(scope, environment, alert_email=alert_email).topic
     table = StorageStack(scope, environment).table
     # The last function comes first, because each one sends to the queue of the next.
-    parts = PostPartsStack(scope, environment, alerts=alerts, table=table).queues
+    parts = PostPartsStack(
+        scope, environment, alerts=alerts, table=table, waiting_days=waiting_days
+    ).queues
     events = RecordEventsStack(
         scope, environment, alerts=alerts, table=table, parts=parts.main
     ).queues
