@@ -180,10 +180,18 @@ class ImitatedStack:
                 f"provide-client-params.{operation}",
                 lambda model, **_: self.before_read(model.name),
             )
+        # How long each read of a dead-letter queue asked to wait for a message.
+        self.waits: list[int] = []
+        self.sqs.meta.events.register("provide-client-params.sqs.ReceiveMessage", self._not_waiting)
         for name, port in (("DynamoFactStore", facts), ("DynamoLedger", ledger)):
             announced = Announced(port, lambda read: self.before_read(read))
             monkeypatch.setattr(deployed_stack, name, lambda client, table, port=announced: port)
         self._report = report
+
+    def _not_waiting(self, params: dict[str, Any], **_: object) -> None:
+        """moto would wait in real time for a message that it does not have."""
+        self.waits.append(params.get("WaitTimeSeconds", 0))
+        params["WaitTimeSeconds"] = 0
 
     def check(
         self,
@@ -799,6 +807,7 @@ def test_a_refused_delete_fails_the_check_after_ten_minutes(
     assert "not posted after 600 s)" in printed
     assert "The log of the function post-parts tells why" in printed
     assert "dynamodb:DeleteItem" in printed
+    assert "--timeout-minutes" not in printed
     assert printed.splitlines()[-1] == "Result: FAILED"
 
 
@@ -867,6 +876,8 @@ def test_a_dead_letter_during_the_second_wait_fails_the_check(
     assert "\nlate payouts    FAILED (" in printed
     [reason] = report["dead_letter_reasons"]["events-dead-letters"]
     assert f"\nreason          events-dead-letters: {reason}\n" in printed
+    assert "A dead letter ended the wait" in printed
+    assert "dynamodb:DeleteItem" not in printed
 
 
 def test_the_report_shows_why_the_dead_letters_are_there(
@@ -901,7 +912,9 @@ def test_dead_letters_that_cannot_be_read_are_still_counted(
 
     assert stack.report["dead_letters"] == {"events-dead-letters": 1}
     assert stack.report["dead_letter_reasons"] == {}
-    assert "AccessDenied" in capsys.readouterr().err
+    printed = capsys.readouterr()
+    assert "AccessDenied" in printed.err
+    assert "\nreason          events-dead-letters: could not be read\n" in printed.out
 
 
 def test_a_window_without_a_waiting_payment_passes_and_says_so(
@@ -923,7 +936,9 @@ def test_a_window_without_a_waiting_payment_passes_and_says_so(
     assert "\nlate payouts    not tried, because no payment of the window waits\n" in printed
 
 
-def test_the_wait_for_late_payouts_ends_with_the_timeout_of_the_run(stack: ImitatedStack) -> None:
+def test_the_wait_for_late_payouts_ends_with_the_timeout_of_the_run(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
     def before_read(name: str) -> None:
         if name == "PutObject" and stack.seconds > 0:
             stack.works = False
@@ -935,6 +950,59 @@ def test_the_wait_for_late_payouts_ends_with_the_timeout_of_the_run(stack: Imita
     assert stack.report["late"]["posted"] is False
     # Both waits together, then the metrics.
     assert 300 <= stack.seconds < 310
+    assert (stack.report["late"]["sent"], stack.report["late"]["cut_short"]) == (True, True)
+    printed = capsys.readouterr().out
+    assert "The timeout of the run left less than 10 minutes" in printed
+    assert "--timeout-minutes" in printed
+    assert "post-parts" in printed
+
+
+def first_window_posted_at(stack: ImitatedStack, seconds: float) -> None:
+    """The look that sees the first window as posted takes until then. Late payouts stay."""
+
+    def before_read(name: str) -> None:
+        if name == "posted_parts" and stack.seconds >= 32 and stack.works:
+            stack.seconds = seconds
+            stack.works = False
+
+    stack.before_read = before_read
+
+
+def test_late_payouts_with_no_time_left_are_not_uploaded_and_fail_the_check(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first_window_posted_at(stack, 125)
+
+    assert stack.check("--timeout-minutes", "2") == 1
+
+    report = stack.report
+    assert report["posted_parts"] == 1
+    late = report["late"]
+    assert (late["sent"], late["posted"], late["cut_short"]) == (False, False, True)
+    assert not any(map(is_late, stack.files))
+    # The ledger is compared with what was sent.
+    assert report["ledger"]["digest"] == report["ledger"]["expected_digest"]
+    assert report["ledger"]["waiting_ok"] is True
+    printed = capsys.readouterr().out
+    assert "not sent)" in printed
+    assert "No time was left for late payouts" in printed
+    assert "dynamodb:DeleteItem" not in printed
+    assert printed.splitlines()[-1] == "Result: FAILED"
+
+
+def test_late_payouts_with_a_few_seconds_left_say_that_the_run_ran_out_of_time(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first_window_posted_at(stack, 115)
+
+    assert stack.check("--timeout-minutes", "2") == 1
+
+    late = stack.report["late"]
+    assert (late["sent"], late["posted"], late["cut_short"]) == (True, False, True)
+    assert any(map(is_late, stack.files))
+    printed = capsys.readouterr().out
+    assert "The timeout of the run left less than 10 minutes" in printed
+    assert "dynamodb:DeleteItem" not in printed
 
 
 def test_a_dropout_during_the_wait_for_late_payouts_does_not_end_the_run(
@@ -1016,6 +1084,7 @@ def test_nothing_is_uploaded_beside_an_old_dead_letter(
     stack.set_aside("from an earlier run", output)
     # Somebody is looking at it, which hides it from others for a while.
     assert stack.sqs.receive_message(QueueUrl=stack.urls[output])["Messages"]
+    stack.waits.clear()
 
     assert stack.check(measured=None) == 1
 
@@ -1024,7 +1093,11 @@ def test_nothing_is_uploaded_beside_an_old_dead_letter(
     assert stack.report["uploaded_events"] == 0
     stack.sleep(1)
     assert stack.files == {}
-    assert "Nothing was uploaded" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "Nothing was uploaded" in printed
+    # Short polling can miss a message of a real queue, so each read waits for a moment.
+    assert stack.waits == [1]
+    assert f"\nreason          {queue}: could not be read\n" in printed
 
 
 def out_of_order(

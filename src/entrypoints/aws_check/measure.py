@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import NamedTuple
@@ -97,6 +97,8 @@ def check(
         payouts = late_payouts(data, window.seed)
         if payouts is not None:
             late = send_late_payouts(deployment, payouts, started + timeout, now, sleep)
+            # The ledger and the writes are expected only of what was sent.
+            payouts = payouts if late.sent else None
         dead_letters, ledger, writes = _inspect(deployment, data, payouts, started, patience)
     return CheckReport(
         window_id=window_id,
@@ -109,17 +111,17 @@ def check(
         seconds=wait.waited.total_seconds(),
         seconds_at_least=wait.waited_before.total_seconds(),
         dead_letters=dead_letters,
-        dead_letter_reasons=_reasons(deployment) if dead_letters else {},
+        dead_letter_reasons=_reasons(deployment, dead_letters),
         late=late,
         ledger=ledger,
         writes=writes,
     )
 
 
-def _reasons(deployment: Deployment) -> dict[str, list[str]]:
-    """Why some dead letters were set aside, or nothing if they cannot be read."""
+def _reasons(deployment: Deployment, queues: Collection[str]) -> dict[str, list[str]]:
+    """Why some dead letters of these queues were set aside, or nothing if they cannot be read."""
     try:
-        return deployment.dead_letter_reasons()
+        return deployment.dead_letter_reasons(queues)
     except (BotoCoreError, ClientError) as error:
         # The result of the run stands without them.
         say(f"the reasons of the dead letters cannot be read: {one_line(error)}")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -78,8 +78,9 @@ class Deployment:
     ledger: LedgerReader
     # How many messages each dead-letter queue holds, without the empty ones.
     dead_letters: Callable[[], dict[str, int]]
-    # Why some of those were set aside, by the name of the queue, without those that give none.
-    dead_letter_reasons: Callable[[], dict[str, list[str]]]
+    # Why some messages of the named queues were set aside, by the name of the queue. A queue from
+    # which no message could be read is left out.
+    dead_letter_reasons: Callable[[Collection[str]], dict[str, list[str]]]
     # The sum of each of METRICS between two times, by its ID there. 0 if there is no data, and
     # left out if CloudWatch did not give a complete answer.
     metrics: Callable[[datetime, datetime], Mapping[str, float]]
@@ -131,7 +132,9 @@ def connect(environment: str) -> Deployment:
         facts=DynamoFactStore(dynamodb, table),
         ledger=DynamoLedger(dynamodb, table),
         dead_letters=lambda: _count_messages(sqs, dead_letter_urls),
-        dead_letter_reasons=lambda: _read_reasons(sqs, dead_letter_urls),
+        dead_letter_reasons=lambda queues: _read_reasons(
+            sqs, [url for url in dead_letter_urls if _queue_name(url) in queues]
+        ),
         metrics=lambda start, end: _sum_metrics(cloudwatch, table, start, end),
     )
 
@@ -184,7 +187,10 @@ def _count_messages(sqs: SQSClient, urls: Iterable[str]) -> dict[str, int]:
 
 
 def _read_reasons(sqs: SQSClient, urls: Iterable[str]) -> dict[str, list[str]]:
-    """The reasons that some messages of each queue give, by its name."""
+    """The reasons that some messages of each queue give, by its name.
+
+    A message that SQS moved by itself gives none. A queue that gave no message is left out.
+    """
     reasons = {}
     for url in urls:
         response = sqs.receive_message(
@@ -193,14 +199,15 @@ def _read_reasons(sqs: SQSClient, urls: Iterable[str]) -> dict[str, list[str]]:
             MessageAttributeNames=[REASON],
             # Whoever looks into the queue next still sees them.
             VisibilityTimeout=0,
+            # Without a wait, SQS can answer with nothing although the queue holds a few messages.
+            WaitTimeSeconds=1,
         )
-        found = [
-            message["MessageAttributes"][REASON]["StringValue"]
-            for message in response.get("Messages", [])
-            if REASON in message.get("MessageAttributes", {})
-        ]
-        if found:
-            reasons[_queue_name(url)] = found
+        if messages := response.get("Messages"):
+            reasons[_queue_name(url)] = [
+                message["MessageAttributes"][REASON]["StringValue"]
+                for message in messages
+                if REASON in message.get("MessageAttributes", {})
+            ]
     return reasons
 
 

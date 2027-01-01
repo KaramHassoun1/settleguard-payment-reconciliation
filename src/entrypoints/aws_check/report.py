@@ -57,7 +57,11 @@ class LateResult:
 
     window_id: str
     rows: int
+    # Not if the timeout of the run had passed, so that there was no time left for them.
+    sent: bool
     posted: bool
+    # Whether the timeout of the run left less than their own time limit for them.
+    cut_short: bool
     # From shortly before its upload until it was seen as posted, or until the wait was given up.
     seconds: float
 
@@ -129,11 +133,7 @@ def render(report: CheckReport, files: int) -> str:
         f"parts posted    {verdict(parts_ok)} "
         f"({report.posted_parts} of {report.parts} after {seconds} s)",
         f"dead letters    {verdict(not report.dead_letters)} ({queues or 'none'})",
-        *(
-            f"reason          {name}: {' '.join(reason.split())}"
-            for name, reasons in report.dead_letter_reasons.items()
-            for reason in reasons
-        ),
+        *_render_reasons(report),
         *_render_late(report),
     ]
     if report.ledger is not None:
@@ -153,6 +153,17 @@ def render(report: CheckReport, files: int) -> str:
     return "\n".join([*lines, "", f"Result: {'passed' if report.passed else 'FAILED'}"])
 
 
+def _render_reasons(report: CheckReport) -> list[str]:
+    lines = []
+    for name in report.dead_letters:
+        reasons = report.dead_letter_reasons.get(name)
+        if reasons is None:
+            lines.append(f"reason          {name}: could not be read")
+        else:
+            lines += [f"reason          {name}: {' '.join(reason.split())}" for reason in reasons]
+    return lines
+
+
 def _render_late(report: CheckReport) -> list[str]:
     late = report.late
     if late is None:
@@ -161,17 +172,34 @@ def _render_late(report: CheckReport) -> list[str]:
         else:
             why = "no payment of the window waits"
         return [f"late payouts    not tried, because {why}"]
-    posted = "posted" if late.posted else "not posted"
-    lines = [
-        f"late payouts    {verdict(late.posted)} "
-        f"({late.rows:,} rows in window {late.window_id}, {posted} after {late.seconds:.0f} s)"
-    ]
+    if late.sent:
+        posted = "posted" if late.posted else "not posted"
+        outcome = f"in window {late.window_id}, {posted} after {late.seconds:.0f} s"
+    else:
+        outcome = f"for window {late.window_id}, not sent"
+    lines = [f"late payouts    {verdict(late.posted)} ({late.rows:,} rows {outcome})"]
     if not late.posted:
-        lines.append(
-            "                The log of the function post-parts tells why. Look for a refused "
-            "dynamodb:DeleteItem, the right to take a line off the waiting list."
-        )
+        lines.append(f"                {_why_not_posted(report, late)}")
     return lines
+
+
+def _why_not_posted(report: CheckReport, late: LateResult) -> str:
+    if not late.sent:
+        return "No time was left for late payouts. Run again with a larger --timeout-minutes."
+    if report.dead_letters:
+        return (
+            "A dead letter ended the wait. See its reason above, or the log of the function that "
+            "set it aside."
+        )
+    if late.cut_short:
+        return (
+            "The timeout of the run left less than 10 minutes for them. Run again with a larger "
+            "--timeout-minutes. If that does not help, see the log of the function post-parts."
+        )
+    return (
+        "The log of the function post-parts tells why. Look for a refused dynamodb:DeleteItem, "
+        "the right to take a line off the waiting list."
+    )
 
 
 def _render_writes(writes: Writes) -> list[str]:

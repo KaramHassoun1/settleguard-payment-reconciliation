@@ -55,11 +55,26 @@ def send_late_payouts(
     now: Callable[[], datetime],
     sleep: Callable[[float], None],
 ) -> LateResult:
-    """Upload the window in one file, and wait until it is posted."""
+    """Upload the window in one file, and wait until it is posted.
+
+    Nothing is uploaded if the run has no time left, because nothing would be looked at.
+    """
     window_id = payouts.close.window_id
     parts = set(split(payouts.close))
     started = now()
-    timeout = min(LATE_TIMEOUT, run_deadline - started)
+    left = run_deadline - started
+    cut_short = left < LATE_TIMEOUT
+    if left <= timedelta():
+        say(f"no time is left for late payouts, so window {window_id} is not uploaded")
+        return LateResult(
+            window_id=window_id,
+            rows=len(payouts.rows),
+            sent=False,
+            posted=False,
+            cut_short=cut_short,
+            seconds=0,
+        )
+    timeout = min(LATE_TIMEOUT, left)
     patience = Patience(window_id, started + timeout, now, sleep)
 
     def put() -> None:
@@ -75,6 +90,8 @@ def send_late_payouts(
     return LateResult(
         window_id=window_id,
         rows=len(payouts.rows),
+        sent=True,
         posted=wait.last.posted == len(parts),
+        cut_short=cut_short,
         seconds=wait.waited.total_seconds(),
     )
