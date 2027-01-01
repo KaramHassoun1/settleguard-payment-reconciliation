@@ -35,8 +35,8 @@ class PriceLine:
 class FeePattern:
     """What the fees of a group have in common."""
 
-    charged: FeeFormula | None  # None if several formulas explain the same fees
-    expected: FeeFormula | None  # None if no single formula explains all fees that we expected
+    charged: FeeFormula | None  # None if several formulas explain nearly the same fees
+    expected: FeeFormula | None  # None if none, or more than one, explains all that we expected
     prices: tuple[PriceLine, ...] = ()  # the ten most frequent, if `charged` is None
 
 

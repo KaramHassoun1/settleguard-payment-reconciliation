@@ -9,35 +9,43 @@ from domain.payments import Card
 from domain.refs import similar_refs
 
 
-def fits(card: Card, row: SettlementRow) -> bool:
-    """Whether the sale is captured, has had no row yet and could be settled with this one.
-
-    Ignores the references, which differ if that of the row is garbled.
-    """
-    return (
-        card.capture is not None
-        and card.awaiting is not None
-        and mismatch(card.capture, row) is None
-    )
-
-
 def sales_of(rows: Iterable[SettlementRow], cards: Mapping[str, Card]) -> dict[Evidence, str]:
-    """Find the sale of each row that fits exactly one, if no other of the rows fits that sale.
+    """Find the sale of each row. The result is sorted, and a row without a sale is not in it.
 
-    `cards` holds the cards that were found for the similar references of all rows, by reference.
-    Most similar references have none. A row without a sale is not in the result.
+    The sale of a row is the only one that it can stand for, and still waits for its row. No other
+    of the rows can stand for it.
+
+    `cards` must hold every card that was found for the similar references of all rows, by
+    reference, those of settled sales too. If one is left out, a second possible sale goes unseen.
+    Most similar references have no card.
     """
     # A set, so that a row that is given twice counts once.
-    fitting = {
-        (row.evidence, ref)
-        for row in rows
-        for ref in similar_refs(row.payment_ref)
-        if ref in cards and fits(cards[ref], row)
-    }
-    sales_per_row = Counter(evidence for evidence, _ in fitting)
-    rows_per_sale = Counter(ref for _, ref in fitting)
+    possible = sorted(
+        {
+            (row.evidence, ref)
+            for row in rows
+            for ref in similar_refs(row.payment_ref)
+            if ref in cards and _can_stand_for(row, cards[ref])
+        }
+    )
+    sales_per_row = Counter(evidence for evidence, _ in possible)
+    rows_per_sale = Counter(ref for _, ref in possible)
     return {
         evidence: ref
-        for evidence, ref in fitting
-        if sales_per_row[evidence] == 1 and rows_per_sale[ref] == 1
+        for evidence, ref in possible
+        if sales_per_row[evidence] == 1
+        and rows_per_sale[ref] == 1
+        and cards[ref].awaiting is not None
     }
+
+
+def _can_stand_for(row: SettlementRow, card: Card) -> bool:
+    """Whether the row can be meant for the payment, as far as its amount, currency and fee tell.
+
+    Also if the payment has had a row. The provider can send that row twice, the second time
+    garbled, and then no other sale may be settled in its place. If that row came before the
+    capture, the terms of the sale are not known yet, so any row can be meant for it.
+    """
+    if card.capture is None:
+        return bool(card.noted_windows)
+    return mismatch(card.capture, row) is None
