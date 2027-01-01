@@ -72,6 +72,7 @@ def send_late_payouts(
             sent=False,
             posted=False,
             cut_short=cut_short,
+            dead_lettered=False,
             seconds=0,
         )
     timeout = min(LATE_TIMEOUT, left)
@@ -93,5 +94,6 @@ def send_late_payouts(
         sent=True,
         posted=wait.last.posted == len(parts),
         cut_short=cut_short,
+        dead_lettered=bool(wait.last.dead_letters),
         seconds=wait.waited.total_seconds(),
     )

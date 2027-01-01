@@ -62,6 +62,8 @@ class LateResult:
     posted: bool
     # Whether the timeout of the run left less than their own time limit for them.
     cut_short: bool
+    # A dead letter that shows later, while the metrics are waited for, did not end the wait.
+    dead_lettered: bool
     # From shortly before its upload until it was seen as posted, or until the wait was given up.
     seconds: float
 
@@ -167,10 +169,12 @@ def _render_reasons(report: CheckReport) -> list[str]:
 def _render_late(report: CheckReport) -> list[str]:
     late = report.late
     if late is None:
-        if report.ledger is None:
-            why = "the window was given up"
-        else:
+        if report.ledger is not None:
             why = "no payment of the window waits"
+        elif report.posted_parts == report.parts:
+            why = "a dead letter showed"
+        else:
+            why = "the window was given up"
         return [f"late payouts    not tried, because {why}"]
     if late.sent:
         posted = "posted" if late.posted else "not posted"
@@ -179,18 +183,17 @@ def _render_late(report: CheckReport) -> list[str]:
         outcome = f"for window {late.window_id}, not sent"
     lines = [f"late payouts    {verdict(late.posted)} ({late.rows:,} rows {outcome})"]
     if not late.posted:
-        lines.append(f"                {_why_not_posted(report, late)}")
+        lines.append(f"                {_why_not_posted(late)}")
     return lines
 
 
-def _why_not_posted(report: CheckReport, late: LateResult) -> str:
+def _why_not_posted(late: LateResult) -> str:
     if not late.sent:
         return "No time was left for late payouts. Run again with a larger --timeout-minutes."
-    if report.dead_letters:
-        return (
-            "A dead letter ended the wait. See its reason above, or the log of the function that "
-            "set it aside."
-        )
+    if late.dead_lettered:
+        # Not every dead letter has a reason: SQS gives none for a message that it moved itself.
+        seen = "See the dead letters above and the logs of the functions."
+        return f"A dead letter ended the wait. {seen}"
     if late.cut_short:
         return (
             "The timeout of the run left less than 10 minutes for them. Run again with a larger "

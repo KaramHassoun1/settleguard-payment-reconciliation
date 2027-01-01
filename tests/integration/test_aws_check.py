@@ -876,8 +876,40 @@ def test_a_dead_letter_during_the_second_wait_fails_the_check(
     assert "\nlate payouts    FAILED (" in printed
     [reason] = report["dead_letter_reasons"]["events-dead-letters"]
     assert f"\nreason          events-dead-letters: {reason}\n" in printed
-    assert "A dead letter ended the wait" in printed
+    assert report["late"]["dead_lettered"] is True
+    why = "See the dead letters above and the logs of the functions."
+    assert f"A dead letter ended the wait. {why}" in printed
     assert "dynamodb:DeleteItem" not in printed
+
+
+def test_a_dead_letter_that_shows_after_the_wait_for_late_payouts_did_not_end_it(
+    aws: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    facts = InMemoryFactStore()
+    correct = facts.posted_parts
+    monkeypatch.setattr(
+        facts, "posted_parts", lambda id: set() if id.endswith("-late") else correct(id)
+    )
+    stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, InMemoryLedger())
+
+    def sleep(seconds: float) -> None:
+        ImitatedStack.sleep(stack, seconds)
+        if seconds == measure.METRICS_DELAY_SECONDS:
+            stack.set_aside("late")
+
+    stack.sleep = sleep  # type: ignore[method-assign]
+
+    assert stack.check() == 1
+
+    report = stack.report
+    assert report["dead_letters"] == {"events-dead-letters": 1}
+    assert (report["late"]["posted"], report["late"]["dead_lettered"]) == (False, False)
+    printed = capsys.readouterr().out
+    assert "A dead letter ended the wait" not in printed
+    assert "The log of the function post-parts tells why" in printed
 
 
 def test_the_report_shows_why_the_dead_letters_are_there(
@@ -1075,6 +1107,24 @@ def test_a_dead_letter_that_shows_late_fails_the_check(stack: ImitatedStack) -> 
 
     assert stack.report["posted_parts"] == 1
     assert stack.report["dead_letters"] == {"events-dead-letters": 1}
+
+
+def test_a_dead_letter_beside_a_posted_window_is_why_late_payouts_are_not_tried(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def before_read(name: str) -> None:
+        # In the look that sees the window as posted.
+        if name == "posted_parts" and stack.seconds >= 32:
+            stack.set_aside("beside")
+
+    stack.before_read = before_read
+
+    assert stack.check(measured=None) == 1
+
+    report = stack.report
+    assert (report["posted_parts"], report["late"]) == (1, None)
+    line = "\nlate payouts    not tried, because a dead letter showed\n"
+    assert line in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("output", "queue"), DEAD_LETTERS.items())
