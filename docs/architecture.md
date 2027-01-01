@@ -132,11 +132,11 @@ setting it aside.
 **Wiring in modules of its own.** The `wiring.py` of each function, `entrypoints/bench/wiring.py`
 and `entrypoints/aws_check/stack.py` are the only modules in `src` that build the adapters of
 `src/adapters`. A function on AWS builds its use case at the first call and keeps it for the life of
-the process. The benchmark builds its use cases itself, in `measure.py`, on the stores that its
-wiring gives it. It also keeps a sender of its own there, which holds the messages in memory in
-place of a queue. `stack.py` also reads the outputs, the metrics and the leftovers of a stack,
-because that takes AWS clients too. Rejected: a framework for dependency injection. The wiring is a
-few dozen lines of constructor calls, and mypy checks them.
+the process. The benchmark builds its use cases itself, in `stages.py`, `measure.py` and `late.py`,
+on the stores that its wiring gives it. It also keeps a sender of its own in `stages.py`, which holds
+the messages in memory in place of a queue. `stack.py` also reads the outputs, the metrics and the
+leftovers of a stack, because that takes AWS clients too. Rejected: a framework for dependency
+injection. The wiring is a few dozen lines of constructor calls, and mypy checks them.
 
 **Measuring, checking and reporting apart.** Both commands have a module for each. The checks take a
 ledger and what is expected of it, so they can be called without a run. The report is made when the

@@ -25,14 +25,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--facts-per-part", type=int, help="close each window in parts of about this many facts"
     )
+    parser.add_argument(
+        "--late-payments",
+        type=int,
+        help="also settle this many payments a window late, and flag as many that are never paid",
+    )
     parser.add_argument("--json", type=Path, help="also write the results to this file")
     args = parser.parse_args(argv)
     try:
-        check_sizes(args.rows, args.post_rows, args.facts_per_part)
+        check_sizes(args.rows, args.post_rows, args.facts_per_part, args.late_payments)
     except ValueError as error:
         parser.error(str(error))
 
-    report = run(args.rows, args.post_rows, args.seed, args.facts_per_part)
+    report = run(args.rows, args.post_rows, args.seed, args.facts_per_part, args.late_payments)
     print(render(report))
     if args.json is not None:
         args.json.write_text(json.dumps(asdict(report), indent=2) + "\n")

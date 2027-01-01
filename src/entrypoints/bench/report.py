@@ -16,7 +16,7 @@ DISCLAIMER = "Local results. Not a measure of AWS throughput."
 
 @dataclass(frozen=True)
 class StageResult:
-    # Settlement rows in the data set the stage ran on.
+    # Settlement rows in the data set the stage ran on, or late payments of each kind.
     rows: int
     # What the stage handled, in `unit`. The rate is this per second.
     count: int
@@ -26,6 +26,29 @@ class StageResult:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "rate", self.count / self.seconds)
+
+
+@dataclass(frozen=True)
+class LateResult:
+    """What the stages for late payments left, and how long their steps took."""
+
+    # Of each kind: paid in the next window, and never paid.
+    payments: int
+    # Of the three windows together, 0 if each was closed in one go. The next three are 0 then too.
+    parts: int
+    slowest_part_seconds: float
+    # Of the waiting list, for the day message.
+    sections: int
+    slowest_section_seconds: float
+    # After the window that pays: one settlement for each payment, and nothing open or waiting.
+    settlements: int
+    open_after_payouts: int
+    waiting_after_payouts: int
+    paid_ok: bool
+    # After the day message: one exception for each payment that is never paid, and nothing waits.
+    flagged: int
+    waiting_after_flags: int
+    flagged_ok: bool
 
 
 @dataclass(frozen=True)
@@ -59,11 +82,14 @@ class BenchReport:
     posted_entries: int
     all_entries_posted: bool
     environment: Environment
+    # None if no late payments were asked for.
+    late: LateResult | None = None
 
     @property
     def passed(self) -> bool:
         checks = (self.answer_key_ok, self.trial_balance_ok, self.all_entries_posted)
-        return all(checks) and self.double_posts == 0
+        late = self.late is None or (self.late.paid_ok and self.late.flagged_ok)
+        return all(checks) and late and self.double_posts == 0
 
 
 def render(report: BenchReport) -> str:
@@ -98,6 +124,7 @@ def render(report: BenchReport) -> str:
             f"double posts    {report.double_posts} "
             f"(entries written or added by closing a {report.repeat_rows:,}-row window again)",
             *parts,
+            *_render_late(report.late),
             "",
             f"Machine: {env.machine}, {env.cpu_count} CPUs",
             f"Python {env.python}, DynamoDB Local {env.dynamodb_local}",
@@ -105,3 +132,29 @@ def render(report: BenchReport) -> str:
             DISCLAIMER,
         ]
     )
+
+
+def _render_late(late: LateResult | None) -> list[str]:
+    if late is None:
+        return []
+    paid = (
+        f"{late.settlements:,} settlements of {late.payments:,} expected, "
+        f"{late.open_after_payouts:,} open exceptions, {late.waiting_after_payouts:,} waiting"
+    )
+    flagged = (
+        f"{late.flagged:,} exceptions of {late.payments:,} expected, "
+        f"{late.waiting_after_flags:,} waiting"
+    )
+    lines = [
+        f"paid later      {verdict(late.paid_ok)} ({paid})",
+        f"flagged         {verdict(late.flagged_ok)} ({flagged})",
+    ]
+    if late.parts:
+        limit = f"of the {POST_PARTS_TIMEOUT_SECONDS} s a function has"
+        lines += [
+            f"late parts      {late.parts}, the slowest took {late.slowest_part_seconds:.1f} s "
+            f"{limit}",
+            f"sections        {late.sections}, the slowest section took "
+            f"{late.slowest_section_seconds:.1f} s {limit}",
+        ]
+    return lines

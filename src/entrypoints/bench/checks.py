@@ -10,6 +10,7 @@ from application.ports import LedgerReader
 from domain.matching import MatchResult, ReconException, match
 from entrypoints.reports import balances_to_zero
 from synthetic.generator import Dataset
+from synthetic.history import LateWindows
 
 
 def matches_answer_key(result: MatchResult, data: Dataset) -> bool:
@@ -62,3 +63,35 @@ def check_ledger(
         posted_entries=posted,
         all_entries_posted=posted == expected_entries,
     )
+
+
+class PaidChecks(NamedTuple):
+    """The ledger after the window that pays the late payments."""
+
+    settlements: int
+    open_exceptions: int
+    waiting: int
+    # A settlement for each payment of the answer key, and nothing open or waiting.
+    ok: bool
+
+
+def check_paid(ledger: LedgerReader, windows: LateWindows) -> PaidChecks:
+    settled = sorted(e.payment_ref for e in ledger.entries() if e.kind == "settlement")
+    open_exceptions, waiting = len(ledger.exceptions()), len(ledger.waiting())
+    ok = settled == sorted(windows.paid) and not open_exceptions and not waiting
+    return PaidChecks(len(settled), open_exceptions, waiting, ok)
+
+
+class FlagChecks(NamedTuple):
+    """The ledger after the day message."""
+
+    flagged: int
+    waiting: int
+    # The open exceptions are those of the answer key, and nothing waits.
+    ok: bool
+
+
+def check_flagged(ledger: LedgerReader, windows: LateWindows) -> FlagChecks:
+    exceptions, waiting = ledger.exceptions(), len(ledger.waiting())
+    ok = set(exceptions) == windows.flagged and not waiting
+    return FlagChecks(len(exceptions), waiting, ok)

@@ -1,7 +1,8 @@
 """Seeded histories: several windows on different days and the day messages, with an answer key.
 
 The answer key comes from the story chosen for each payment, never from the matcher, so the two can
-be checked against each other.
+be checked against each other. A history tells every story, and the late windows only two, with any
+number of payments each.
 """
 
 import random
@@ -19,9 +20,9 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.matching import ReasonCode, ReconException
+from domain.matching import ReasonCode, ReconException, missing_in_settlement
 from domain.refs import make_ref
-from synthetic.generator import Scenario, exceptions_for, make_capture, make_rows
+from synthetic.generator import MIN_ROWS, Scenario, exceptions_for, make_capture, make_rows
 
 MIN_PAYMENTS = 30
 
@@ -187,3 +188,70 @@ def _window(
     rng.shuffle(facts)
     close = WindowClosed(f"{window_id}-close", window_id, len(captures), len(rows), window_date)
     return (*facts, close)
+
+
+@dataclass(frozen=True, slots=True)
+class LateWindow:
+    """One window of one kind of fact, and its close event."""
+
+    facts: tuple[PaymentCaptured | SettlementRow, ...]
+    close: WindowClosed
+
+
+@dataclass(frozen=True, slots=True)
+class LateWindows:
+    """Many late payments of two kinds: paid in the window after the sale, and never paid."""
+
+    sales: LateWindow
+    payouts: LateWindow  # pays every sale
+    unpaid: LateWindow  # sales that no window pays
+    day: DayStarted  # the first on which the unpaid ones are overdue
+    paid: frozenset[str]  # references that should be settled
+    flagged: frozenset[ReconException]  # what the day should open, and nothing else
+
+    def each(self) -> tuple[LateWindow, ...]:
+        """In the order to post them."""
+        return self.sales, self.payouts, self.unpaid
+
+
+def late_windows(seed: int, payments: int, first_ref: int) -> LateWindows:
+    """Build windows with `payments` payments of each kind.
+
+    References are numbered from `first_ref` and stay below `first_ref + 2 * payments`.
+    """
+    if payments < MIN_ROWS:
+        raise ValueError(f"payments must be at least {MIN_ROWS}: {payments}")
+    rng = random.Random(seed)
+    start = date(2027, 1, 1)
+
+    def sales(window_id: str, first: int) -> list[PaymentCaptured]:
+        numbers = range(first, first + payments)
+        return [make_capture(rng, window_id, make_ref(number)) for number in numbers]
+
+    sold = sales("late-sales", first_ref)
+    unpaid = sales("late-unpaid", first_ref + payments)
+    rows = [
+        row for capture in sold for row in make_rows(rng, capture, "late-payouts", scenario=None)
+    ]
+    return LateWindows(
+        sales=_late_window(rng, "late-sales", start, sold),
+        payouts=_late_window(rng, "late-payouts", start + timedelta(days=1), rows),
+        unpaid=_late_window(rng, "late-unpaid", start, unpaid),
+        day=DayStarted(start + timedelta(days=_WAITING_DAYS)),
+        paid=frozenset(capture.payment_ref for capture in sold),
+        flagged=frozenset(map(missing_in_settlement, unpaid)),
+    )
+
+
+def _late_window(
+    rng: random.Random,
+    window_id: str,
+    window_date: date,
+    facts: Sequence[PaymentCaptured | SettlementRow],
+) -> LateWindow:
+    shuffled = rng.sample(facts, len(facts))
+    captures = sum(isinstance(fact, PaymentCaptured) for fact in facts)
+    close = WindowClosed(
+        f"{window_id}-close", window_id, captures, len(facts) - captures, window_date
+    )
+    return LateWindow(tuple(shuffled), close)

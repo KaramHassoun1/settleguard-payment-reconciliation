@@ -11,9 +11,9 @@ from typing import NamedTuple
 import pytest
 
 from domain.events import DayStarted, Evidence, PaymentCaptured, SettlementRow, WindowClosed
-from domain.matching import ReasonCode
+from domain.matching import ReasonCode, missing_in_settlement
 from domain.refs import is_valid_ref, make_ref
-from synthetic.history import History, generate_history
+from synthetic.history import History, generate_history, late_windows
 from tests.comparing import answer_key_of
 from tests.model import expected_result, interchangeable_rows
 
@@ -210,3 +210,34 @@ def test_the_references_are_numbered_from_one() -> None:
 def test_fewer_than_30_payments_are_rejected() -> None:
     with pytest.raises(ValueError, match="at least 30"):
         generate_history(1, 29)
+
+
+def test_late_windows_pay_the_first_sales_and_never_the_last() -> None:
+    windows = late_windows(seed=1, payments=40, first_ref=100)
+
+    captures = [e for e in windows.sales.facts if isinstance(e, PaymentCaptured)]
+    rows = [e for e in windows.payouts.facts if isinstance(e, SettlementRow)]
+    unpaid = [e for e in windows.unpaid.facts if isinstance(e, PaymentCaptured)]
+    assert (len(captures), len(rows), len(unpaid)) == (40, 40, 40)
+    assert (len(windows.sales.facts), len(windows.payouts.facts)) == (40, 40)
+    refs = {capture.payment_ref for capture in captures}
+    assert refs == windows.paid == {row.payment_ref for row in rows}
+    assert refs == {make_ref(number) for number in range(100, 140)}
+    assert {c.payment_ref for c in unpaid} == {make_ref(number) for number in range(140, 180)}
+    assert [(w.close.expected_captures, w.close.expected_rows) for w in windows.each()] == [
+        (40, 0),
+        (0, 40),
+        (40, 0),
+    ]
+    assert {e.window_id for w in windows.each() for e in w.facts} == {
+        w.close.window_id for w in windows.each()
+    }
+    assert windows.flagged == frozenset(map(missing_in_settlement, unpaid))
+    # The day on which the payments that are never paid have waited for the 7 days they may.
+    assert windows.day.day == windows.unpaid.close.window_date + timedelta(days=7)
+    assert windows == late_windows(seed=1, payments=40, first_ref=100)
+
+
+def test_too_few_late_payments_are_refused() -> None:
+    with pytest.raises(ValueError, match="payments"):
+        late_windows(seed=1, payments=19, first_ref=1)
