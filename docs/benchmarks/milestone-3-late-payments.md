@@ -38,7 +38,7 @@ is deleted.
 - Apple M3 Max, 14 CPUs, Darwin 27.3.0 arm64
 - Python 3.13.18
 - DynamoDB Local 3.3.2, in memory, in Docker on the same machine. The Docker VM has 8 GB, and the
-  container used at most about 3.9 GB.
+  container used at most about 3.9 GiB.
 
 Both commands ran on 2027-01-01 with seed 1, one after the other, with an editor open and nothing
 else heavy beside them.
@@ -56,7 +56,7 @@ uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000
 | record, 397,966 facts | 375.87 s | 377.74 s | +0.5% |
 | post, 385,944 entries | 310.19 s | 327.83 s | +6% |
 | slowest of 40 parts | 8.0 s | 8.4 s | +5% |
-| close | 5.4 s | 5.6 s | +5% |
+| close | 5.4 s | 5.6 s | +4% |
 | whole command | 885 s | 956 s | +8% |
 
 All checks passed: the answer key, the trial balance, 385,944 of 385,944 entries, and no double
@@ -65,8 +65,8 @@ post.
 Posting took 6% longer. Single runs differ by some percent anyway, so the small differences prove
 nothing by themselves. The macOS version differs too: Darwin 27.2.0 then, 27.3.0 now.
 
-match differs by far more. The matcher now decides each payment in a step of its own, which fits
-the difference, but that was not measured separately.
+match differs by far more. The matcher now groups the facts by payment and decides each payment in
+a function of its own, which may explain the difference. That was not measured.
 
 ## Late and overdue payments
 
@@ -105,8 +105,10 @@ From the code, for each payment:
 | A payout for a waiting payment | one, consistent | changed card, settlement entry, removal of the line |
 
 A new sale is written without reading first, because nearly every payment is new when its capture
-comes. A payout has to read the card to learn what was sold. That this extra read makes up much of
-the difference is an inference. The single calls were not timed.
+comes. A payout has to read the card to learn what was sold. A payout also writes a larger entry and
+deletes a line, and it goes into a table that already holds the sales, while sales and unpaid start
+on an empty one. So the extra read makes up part of the difference. That is an inference: nothing
+separates it from the others, and the single calls were not timed.
 
 ## What this does not show
 
