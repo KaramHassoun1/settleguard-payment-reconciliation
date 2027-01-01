@@ -125,6 +125,20 @@ def test_every_part_of_a_split_is_needed() -> None:
         assert not all_posted([part for part in parts if part != missing])
 
 
+@pytest.mark.parametrize(
+    "parts",
+    [
+        # Two whole ones, two halves that only look like a whole, and two parts that do not.
+        [Part("w1", 0, 1), Part("w2", 0, 1)],
+        [Part("w1", 0, 2), Part("w2", 1, 2)],
+        [Part("w1", 0, 3), Part("w2", 1, 3)],
+    ],
+)
+def test_parts_of_two_windows_are_refused(parts: list[Part]) -> None:
+    with pytest.raises(ValueError, match="more than one window: w1, w2"):
+        all_posted(parts)
+
+
 @given(deliveries(), st.integers(1, 50))
 def test_matching_the_parts_equals_matching_the_window(
     deliveries: tuple[list[Event], list[Event]], count: int
