@@ -65,7 +65,14 @@ def test_a_row_that_fits_two_sales_has_none() -> None:
     assert sales_of([ROW_BETWEEN], BOTH) == {}
 
 
-@pytest.mark.parametrize("sale", [HAD_A_ROW, SETTLED], ids=["had-a-row", "settled"])
+@pytest.mark.parametrize(
+    "sale",
+    [
+        pytest.param(HAD_A_ROW, id="had-a-row"),
+        pytest.param(SETTLED, id="settled"),
+        pytest.param(NOTED, id="row-before-the-capture"),
+    ],
+)
 @pytest.mark.parametrize("other", [OTHER_WAITING, OTHER_SETTLED], ids=["one-waits", "none-waits"])
 def test_a_sale_that_had_its_row_still_counts_as_one_that_fits(sale: Card, other: Card) -> None:
     # The provider sent the row of SALE twice, the second time garbled.
