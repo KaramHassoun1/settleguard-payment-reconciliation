@@ -100,7 +100,7 @@ How old a window is goes by the latest day message, as for late payments, and no
 
 A window is looked at only when all of it is posted, so that its groups are complete. Its parts are recorded already. `CloseWindow`, which posts a window in one go, will record it as a single part. **(call)**
 
-An exception is in at most one case at a time. Exceptions that are open and in no case are found through an index on the table that holds only those, so no function scans the table. The index can lag by a moment. What it misses is found the next day.
+An exception is in at most one case at a time. Exceptions that are open and in no case are found through an index on the table that holds only those, so no function scans the table. The index can lag by a moment. What it misses is found the next day, in a case of its own (see "Known limits").
 
 ### Cases
 
@@ -134,7 +134,7 @@ unsolved, rejected, explained -> retried
 - **Totals.** A case has totals for each currency, and stores those of the 100 currencies with the most payments. A row may name any three capital letters, so one bad file could otherwise make a case too large to store. The cases that post something have at most three currencies.
 - **Retry.** `retry` releases the exceptions of a case that are still open. The next run groups them again, under a new number. That is for a notice that came too late.
 - **Skipped payments.** When a case is settled, the exceptions of the payments that were skipped are released too, if they are still open. If their sale is settled by now, they come into a case without a formula or a sale, which can only be explained, so they do not go round in circles.
-- **A crash while grouping.** All cases of a window are stored with their members first, and only then is the plan of the window declared complete. Until then no exception is marked, and a repeat plans again from the start. After that, a repeat goes on marking where it stopped, and never groups again. So a crash does not change the groups.
+- **A crash while grouping.** All cases of a window are stored with their members first, and only then is the plan of the window declared complete. Until then no exception is marked and nobody sees a case, and a repeat plans again from the start, from what is stored by then and under new numbers. What the first attempt left behind belongs to no case. Once the plan is complete the groups are fixed: a repeat goes on marking where it stopped, and never groups again.
 - **Very large windows.** If a provider pays nothing for a window of 200,000 sales, that is one case with 200,000 payments. Shortly before its time is up, the function sends itself a message and goes on from there. What the agent reads does not grow with the case.
 - **One at a time.** Only one message of this queue is handled at a time, so no two runs meet.
 
@@ -305,7 +305,9 @@ All but the real runs need no AWS account, and CI runs them, except for the size
 - **The fee our books expect stays as it is.** After a real change of the fee, every new window gives a new case, until the source of the captures expects the new fee.
 - **Garbled references with two possible sales** are explained at most, and not settled, even if a notice names the right one.
 - **Two garbled rows for one sale in different runs** do not see each other. The first one approved settles the sale. Both have the same amounts, so the money is right, but the entry may name the wrong one of the two rows. The other is then a row without a sale.
+- **A sale that is captured late.** Which sale a garbled reference stands for is judged when the cards are read, in the run and again at the approval. If the capture of the right sale comes only after that, another sale with the same terms and a similar reference can look like the only one that fits, and is settled in its place. The correct row of that other sale is then a `duplicate_row`.
 - **References that lost or gained a digit** are not recognised as garbled versions of a sale.
+- **An exception that is found a day later** gets into a case of its own, as the index can lag. It joins a formula that its window has already, but ten exceptions of which one is missing have no formula, and neither has the tenth alone. Once both cases are `unsolved`, `rejected` or `explained`, `retry` for both lets the next run group them together.
 - **Fee formulas** are one percentage plus one fixed part, rounded down. Tiers, minimum fees and other rounding give no formula, so those cases can only be explained.
 - **A case is approved as a whole.** There is no approval for a part of it, and none without a proposal.
 - **Trust.** Whoever can write to the inbox can send a false notice, and with it mislead the agent and perhaps the person.
