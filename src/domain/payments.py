@@ -17,6 +17,9 @@ from domain.money import amount_text
 _CAPTURED = STATUS_CHANGES["capture"][1]
 _SETTLED = STATUS_CHANGES["settlement"][1]
 
+# The reasons for which an approval posts. For any other it is only stored.
+_SETTLED_BY_CASE = frozenset({ReasonCode.FEE_MISMATCH, ReasonCode.GARBLED_REFERENCE})
+
 
 class Awaiting(StrEnum):
     """How a captured payment stands for which no row has come."""
@@ -128,7 +131,7 @@ def settle_in_case(
     the caller to check. The case closes the exception, and that of an overdue payment too.
 
     Raises PostingConflict also if the row does not add up, and ValueError also if the exception
-    does not name the row.
+    has another reason or does not name the row.
     """
     _require_same_payment(card, capture)
     if exception.reason is not ReasonCode.GARBLED_REFERENCE:
@@ -138,6 +141,8 @@ def settle_in_case(
             f"{exception.exception_id} does not name the row {row.event_id!r} "
             f"of window {row.window_id!r}"
         )
+    if exception.reason not in _SETTLED_BY_CASE:
+        raise ValueError(f"a case cannot settle a payment for {exception.reason}")
     _require_unsettled(card, capture)
     _require_sums(card, capture, row)
     return Change(

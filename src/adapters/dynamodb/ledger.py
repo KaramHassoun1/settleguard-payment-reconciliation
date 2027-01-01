@@ -194,7 +194,8 @@ class DynamoLedger(PaymentCards, CardFinder, RowKeeper, WaitingList, ExceptionWr
         if change.entry is not None:
             actions.append(self._put(from_entry(change.entry), _IS_NEW))
         actions += self._waiting_actions(before, after)
-        # An exception in a change names two events at most, so there are no extra items to write.
+        # The steps of a card open and close only exceptions about one capture, one row or both, so
+        # there are no extra items to write.
         if change.opens is not None:
             [item] = from_exception(change.opens)
             actions.append(self._put(item, _IS_NEW))

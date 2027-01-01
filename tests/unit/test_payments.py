@@ -385,6 +385,16 @@ def test_only_a_garbled_row_can_name_another_reference_than_the_card(ref: str) -
 
 
 @pytest.mark.parametrize(
+    "reason", sorted(set(ReasonCode) - {ReasonCode.FEE_MISMATCH, ReasonCode.GARBLED_REFERENCE})
+)
+def test_a_case_settles_for_no_other_reason(reason: ReasonCode) -> None:
+    # The row adds up and the exception names it, so that only the reason is wrong.
+    exception = replace(FEE_MISMATCH, reason=reason)
+    with pytest.raises(ValueError, match=f"a case cannot settle a payment for {reason}"):
+        settle_in_case(AFTER_WRONG_ROW, CAPTURE, ROW_WITH_FEE_340, exception, CaseRef(7))
+
+
+@pytest.mark.parametrize(
     "exception",
     [
         garbled_reference(replace(GARBLED_ROW, event_id="r2")),
