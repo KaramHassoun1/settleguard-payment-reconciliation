@@ -24,6 +24,8 @@ NOTED = Card(SALE, revision=1, noted_windows=frozenset({"w1"}))
 OTHER_CAPTURE = replace(CAPTURE, event_id="c2", payment_ref=OTHER_SALE)
 OTHER_WAITING = replace(WAITING, payment_ref=OTHER_SALE, capture=OTHER_CAPTURE)
 OTHER_SETTLED = replace(SETTLED, payment_ref=OTHER_SALE, capture=OTHER_CAPTURE)
+# A row came first, then the capture.
+OTHER_CAPTURED_LATE = replace(OTHER_WAITING, awaiting=None, noted_windows=frozenset({"w2"}))
 BOTH = {SALE: WAITING, OTHER_SALE: OTHER_WAITING}
 
 ROW = SettlementRow("r1", "w2", GARBLED, 1000, 30, 970, "USD")
@@ -79,7 +81,14 @@ def test_a_sale_that_had_its_row_still_counts_as_one_that_fits(sale: Card, other
     assert sales_of([ROW_BETWEEN], {SALE: sale, OTHER_SALE: other}) == {}
 
 
-@pytest.mark.parametrize("other", [OTHER_WAITING, OTHER_SETTLED], ids=["waiting", "settled"])
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(OTHER_WAITING, id="waiting"),
+        pytest.param(OTHER_SETTLED, id="settled"),
+        pytest.param(OTHER_CAPTURED_LATE, id="row-before-the-capture"),
+    ],
+)
 @pytest.mark.parametrize(
     "capture",
     [
@@ -96,7 +105,7 @@ def test_a_similar_sale_with_other_terms_is_no_second_one(
     assert sales_of([ROW_BETWEEN], cards) == {ROW_BETWEEN.evidence: SALE}
 
 
-def test_a_similar_reference_that_is_not_captured_is_no_second_sale() -> None:
+def test_a_similar_reference_that_nothing_is_known_of_is_no_second_sale() -> None:
     cards = {SALE: WAITING, OTHER_SALE: Card(OTHER_SALE)}
 
     assert sales_of([ROW_BETWEEN], cards) == {ROW_BETWEEN.evidence: SALE}
