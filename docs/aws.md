@@ -576,9 +576,9 @@ This shows up to 10 messages and hides them for 30 seconds. There are two kinds:
 - With an attribute `reason`: our code set the message aside, and the reason says why. If it starts
   with `still waiting for facts`, the window misses events. For any other reason, trying again does
   not help. A line that could not be sent also has the `file` and the `line`.
-- Without `reason`: the function failed 5 times, and SQS moved the message. The cause is in the log
-  of the function. A message with `ERROR_CODE` is one that the
-  [schedule could not send](#no-day-message-arrives).
+- Without `reason`: either the function failed 5 times and SQS moved the message, and the cause is
+  in the log of the function. Or the [schedule could not send](#no-day-message-arrives) it, and then
+  it has the attribute `ERROR_CODE`.
 
 **2. Remove the cause.** For a window that misses events, upload them in a new file. For a bad line,
 upload the corrected line in a new file.
@@ -625,7 +625,7 @@ These times follow from the settings of the stack. A window can be healthy and s
 | A failed event is tried again | After 6 minutes |
 | A failed file, part or section is tried again | After 30 minutes |
 | A message that keeps failing goes to the dead-letter queue | After 5 attempts: about 30 minutes for events, 2.5 hours for files, parts and sections |
-| A payment without a row is flagged | With the first day message that is 7 days or more after the date of its window |
+| A payment without a row is flagged | With the first day message that is the waiting days, 7 unless set otherwise, or more after the date of its window. In a window posted after that message, they are flagged as it is posted |
 
 ## What stays after teardown
 
@@ -669,7 +669,7 @@ and ends with the account number and the Region.
 | `You must wait 60 seconds after deleting a queue` | The stacks were deleted just before, and the new queues have the same names | Wait a minute, and deploy again |
 | `AccessDenied` for a file in the log of `settleguard-dev-split-files` | The file no longer exists. The function may not list the bucket, so S3 does not say that it is missing. | Upload it under a new name |
 | No alarm email, although a dead-letter queue is not empty | The subscription was not confirmed, or an email was already sent for this queue | See step 3 of the [first run](#3-deploy-the-system) |
-| Payments stay waiting for more than 7 days | No day message arrives | See [No day message arrives](#no-day-message-arrives) |
-| New windows are flagged as soon as they are posted | The stored date is far in the future, or the window is dated 7 days back or more | See [A date far in the future](#a-date-far-in-the-future) |
+| Payments stay waiting for more than 7 days | No day message arrives, `waiting_days` is larger than 7, or a contradiction in the ledger stops their section of the waiting list | See [No day message arrives](#no-day-message-arrives). Check the `-c waiting_days` of the last deploy, and look for `PostingConflict` in the [dead letters](#dead-letters) of the parts queue |
+| New windows are flagged as soon as they are posted | The stored date is far in the future. Or the window is dated the waiting days back or more, and then this is as intended | See [A date far in the future](#a-date-far-in-the-future) |
 | `waiting_days must be ...` from a `cdk` command | The number is not from 1 to 365, or not written in digits | Correct `-c waiting_days=` |
 | The check says that a dead-letter queue was not empty | Messages of an earlier run | See [Dead letters](#dead-letters) |

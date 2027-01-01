@@ -115,13 +115,14 @@ list and kept rows look in the table, and the fields of a capture or a row, whic
 Rejected: formats inside `ledger.py` and `facts.py`, where the stores would have to import them from
 each other and the transactions would be hidden among them.
 
-**One card for each payment, and one `apply`.** Everything that is known of a payment across windows
-is in one item, its card. Every step on it, such as posting, settling or flagging, is a `Change`:
-the card as it was, the card as it will be, and perhaps an entry, an exception to open or one to
-close. `PaymentCards.apply` writes a change in one conditional transaction, or nothing. The card is
-the first action of that transaction. After a refusal the caller reads the card again, and AWS
-documents that while a transaction finishes, some of its items can be read as new and others as old.
-If the entry of another writer refused the change, the card could still be the old one, as if the two
+**One card for each payment, and one `apply`.** What later windows need to know of a payment is on
+one item, its card. Rows that came before their sale are items of their own, and the card notes
+their windows. Every step on it, such as posting, settling or flagging, is a `Change`: the card as
+it was, the card as it will be, and perhaps an entry, an exception to open or one to close.
+`PaymentCards.apply` writes a change in one conditional transaction, or nothing. The card is the
+first action of that transaction. After a refusal the caller reads the card again, and AWS documents
+that while a transaction finishes, some of its items can be read as new and others as old. If the
+entry of another writer refused the change, the card could still be the old one, as if the two
 contradicted each other. With the card first, the write is tried again until the card itself is no
 longer held. Rejected: a method of the port for each step, which would put the rules of each step
 into every adapter. Also rejected: a second step for leftovers, where two places would decide about

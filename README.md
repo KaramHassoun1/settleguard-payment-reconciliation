@@ -14,9 +14,9 @@ DynamoDB Local. The data is synthetic, and there is no LLM yet.
 
 ## What it does
 
-A reconciliation window holds two kinds of fact: payments captured in our own books, and settlement
-rows claimed by the provider. A close event gives the date of the window and says how many of each
-to expect.
+A reconciliation window is one batch of sales and payouts, for example those of one day. It holds
+two kinds of fact: payments captured in our own books, and settlement rows claimed by the provider.
+A close event gives the date of the window and says how many of each to expect.
 
 1. Every capture and row is stored once, as it arrives, in any order.
 2. When the close event finds all of them, the window is frozen.
@@ -83,7 +83,8 @@ hash, and ten replays into a single ledger leave its hash unchanged. Hypothesis 
 for two orderings of small, awkward windows that disagree: 300 examples in memory and 25 on DynamoDB
 Local. For late payments, ten shuffles of 5 windows and their day messages give one result, which
 equals an answer key, and ten replays into one ledger change nothing. Hypothesis compares small
-histories with a simple model of the rules that shares no code with the system.
+histories with a simple model of the rules that shares no code with the matching or with the
+payment cards.
 
 **Pipeline.** A 60-row window, with a quarter of its events repeated, goes through the three real
 Lambda handlers as three files. A simulated queue between them reorders, repeats and redelivers
@@ -134,12 +135,13 @@ through the queue. The benchmark calls the same use cases directly, without the 
 
 **Record first, match at close.** Matching as events arrive would make the journal depend on their
 order. Here nothing posts until the set of facts of a window is complete and frozen, and the
-matcher's result for a window depends only on that set. Freezing is atomic: storing a fact and closing the window are conditional
-transactions on the same items, so a fact is either in before the close or rejected.
+matcher's result for a window depends only on that set. Freezing is atomic: storing a fact and
+closing the window are conditional transactions on the same items, so a fact is either in before the
+close or rejected.
 
-**One card for each payment.** It holds what was sold and how far the payment is: `CAPTURED` or
-`SETTLED`, waiting or overdue. Windows that bring the sale and the row of a payment meet at this
-card, in any order and also at the same moment.
+**One card for each payment.** It holds the sale, once that has arrived, and how far the payment is:
+`CAPTURED` or `SETTLED`, waiting or overdue. Windows that bring the sale and the row of a payment
+meet at this card, in any order and also at the same moment.
 
 **Posting.** One transaction writes the card, only if it is still as it was read, and the journal
 entry, only if its ID is absent. Entry IDs are `capture:<payment_ref>` and `settle:<payment_ref>`,
@@ -174,8 +176,9 @@ flowchart TD
 `SplitFiles`, `RecordEvents` and `PostParts` are Lambda functions: code that AWS runs when a message
 arrives. S3 stores the files, and SQS queues carry the messages. No function runs while there is no
 work. Once a day a schedule sends the date, so that payments which have waited too long are flagged.
-The waiting payments are on a list in the table, in 16 sections. Each function has a stack of its own, with its queue. The table has another, and so do the
-alerts. All names start with the environment, such as `settleguard-dev-ledger` for the table.
+The waiting payments are on a list in the table, in 16 sections. Each function has a stack of its
+own, with its queue. The table has another, and so do the alerts. All names start with the
+environment, such as `settleguard-dev-ledger` for the table.
 
 **Posting in parts.** One call of `PostParts` may take 5 minutes, so a window is posted in parts of
 about 10,000 facts. A payment belongs to a part by a hash of its reference. Each payment is decided
@@ -193,7 +196,7 @@ the others, except that its window waits if a fact is missing.
 
 The reasons behind these choices are in the
 [design of milestone 2](docs/design/milestone-2-aws-ingestion.md) and, for late payments, in the
-[design of milestone 3](docs/design/milestone-3-late-payments.md), and those for the stacks in
+[design of milestone 3](docs/design/milestone-3-late-payments.md). Those for the stacks are in
 [docs/architecture.md](docs/architecture.md#stacks-on-aws). For deployment, cost and operation see
 [docs/aws.md](docs/aws.md).
 
@@ -201,7 +204,7 @@ The reasons behind these choices are in the
 
 | Path | Holds | May depend on |
 |---|---|---|
-| `src/domain` | Events, matcher, journal rules, errors | Standard library |
+| `src/domain` | Events, matcher, payment cards, journal rules, errors | Standard library |
 | `src/application` | Use cases, ports, shared steps, event encoding | `domain` |
 | `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
 | `src/synthetic` | Seeded data generator with an answer key | `domain` |
@@ -217,8 +220,9 @@ Each use case is a class that is given the interfaces it needs and no others. Th
 `application/ports.py`, one for each role, such as `PaymentCards` or `FactReader`. Rules such as "a
 late fact is rejected" live in the use cases, not in the database code. The tests in
 `tests/contract` run against each implementation of the fact store, the ledger with its cards, the
-calendar and the queue, including the in-memory ones used by fast tests. A replacement adapter has to pass the same tests.
-The SQS and S3 adapters are tested against `moto`, which imitates both inside the test process.
+calendar and the queue, including the in-memory ones used by fast tests. A replacement adapter has
+to pass the same tests. The SQS and S3 adapters are tested against `moto`, which imitates both
+inside the test process.
 
 The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
 around them differ, because the local queue is first in, first out, and SQS is not.
@@ -338,8 +342,9 @@ without late payouts. It is run by hand, because it needs deployed stacks and co
 - **Window size.** Designed for 200,000 rows, and tested at that size but not beyond. Every
   part reads through the whole window, so reads grow with the square of its size. All events that
   share a reference are in one part, which must be posted within 5 minutes. The rows of one
-  reference are posted one after the other. So thousands of rows for one unknown payment can exceed
-  that time. The part is then dead-lettered with some exceptions missing, and no money is affected.
+  reference are posted one after the other. So thousands of rows for one unknown payment, or
+  thousands of identical rows for a captured one, which then stays unsettled, can exceed that time.
+  The part is then dead-lettered with some exceptions missing, and no money is posted wrongly.
 - **Trust.** Anyone who can write to the inbox can add captures as well as rows, and day messages. A
   date far in the future flags the waiting payments, and later windows too, until the stored date is
   [corrected by hand](docs/aws.md#a-date-far-in-the-future).

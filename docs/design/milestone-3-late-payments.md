@@ -35,7 +35,7 @@ The rules of milestones 1 and 2 hold. For this milestone:
 | A row with a wrong amount, fee or currency | An exception for the row. The payment is not settled, but it no longer waits, so there is one exception and not two |
 | First a wrong row, then a correct one in a later window | The correct one settles the payment. The exception for the wrong one stays open |
 | Two correct rows, in different windows | The first one processed settles the payment, the other is a `duplicate_row` |
-| A second capture with the same reference, in another window | The first one processed counts, the other is a `duplicate_capture`, and the rest of the window is posted. Today it stops the window |
+| A second capture with the same reference, in another window | The first one processed counts, the other is a `duplicate_capture`, and the rest of the window is posted. Until now it stopped the window |
 
 The rules inside one window stay as they are. If the rows of one window for one payment differ from each other, they are one `duplicate_row` and none of them settles it. That holds for a payment captured in another window too, where such a group counts as a wrong row. **(call)**
 
@@ -136,9 +136,10 @@ After its payments, the part reads the latest date the system has seen. If its w
 - A window that is posted while a day message is handled cannot slip through. The part writes the waiting list and then reads the date, the message stores the date and then reads the list, and both reads are consistent. So at least one of the two sees the other.
 - The local worker does the same in one go, without messages, as `CloseWindow` does next to `CloseInParts`.
 
-200,000 payments that become overdue on one day are 12,500 for each section. At the rate measured on AWS, about 220 posts a second for each function, that takes a minute of the 5 allowed. This is an estimate. On one machine, the slowest of the 16 sections
-took 14.6 s in the [benchmark](../benchmarks/milestone-3-late-payments.md), which is local and says
-nothing about AWS.
+200,000 payments that become overdue on one day are 12,500 for each section. At the rate measured on
+AWS, about 220 posts a second for each function, that takes a minute of the 5 allowed. This is an
+estimate. On one machine, the slowest of the 16 sections took 14.6 s in the
+[benchmark](../benchmarks/milestone-3-late-payments.md), which is local and says nothing about AWS.
 
 ### Exceptions
 
@@ -150,7 +151,7 @@ An exception is open or closed. A closed one keeps its content and names the eve
 
 - **Schedule.** One EventBridge schedule sends the day message to the events queue at 06:00 UTC, through a role that may only send to that queue and its dead-letter queue. If it cannot, the message goes to the dead-letter queue of the events queue, which has an alarm. It is in the stack of `record-events`, with the queue it writes to. **(call)**
 - **No new function.** The three functions use all 10 parallel runs that a new account may have. `post-parts` takes a second kind of message instead.
-- **Rights.** Taking a line off the waiting list is a delete, and so far no function may delete an item. `post-parts` gets that right only for keys that begin with `WAITING#`, so entries, cards and exceptions still cannot be deleted. Only AWS can show that this condition works as documented.
+- **Rights.** Taking a line off the waiting list is a delete, and until now no function could delete an item. `post-parts` gets that right only for keys that begin with `WAITING#`, so entries, cards and exceptions still cannot be deleted. Only AWS can show that this condition works as documented.
 - **Setting.** The 7 days are an environment variable of `post-parts`, set with `-c waiting_days=<days>` at deployment. From 1 to 365. A new value applies to every payment flagged from then on, and does not take back what was flagged.
 
 ### Code
@@ -210,7 +211,7 @@ All of these run locally. CI runs all but the 200,000-row benchmark.
 - **A second capture beside a row.** If one window captures a reference twice and also brings a row for it, the row is part of the `duplicate_capture` and is not compared with a capture of an earlier window. That payment can then be flagged as `missing_in_settlement`, although a row exists.
 - **Trust.** Whoever can write to the inbox can also send a day message. One with a date far in the future flags every waiting payment. The calendar never goes back, so from then on every new window counts as late, and its unpaid payments are flagged as soon as it is posted, until the item `CALENDAR` is corrected by hand. No money changes, and a row still settles each payment.
 - **A contradiction in the ledger** (`PostingConflict`) on a waiting payment stops its section of the waiting list each day, with a dead letter each time, until the table is repaired. Payments behind it in that section may not be flagged meanwhile.
-- **Many rows on one reference.** All rows of one valid reference are posted one after the other by one thread. A part with thousands of rows on one unknown payment can exceed the 5 minutes and end as a dead letter, with some of its exceptions missing and no money affected. How many rows a second AWS takes is an estimate until measured. [Milestone 2](milestone-2-aws-ingestion.md) promised that 100,000 rows on one reference fit the time limit. This no longer holds for a valid reference.
+- **Many rows on one reference.** All rows of one valid reference are posted one after the other by one thread. A part with thousands of rows on one unknown payment can exceed the 5 minutes and end as a dead letter, with some of its exceptions missing and no money affected. How many rows a second AWS takes is an estimate until measured. [Milestone 2](milestone-2-aws-ingestion.md) promised that 100,000 rows on one reference fit the time limit. This no longer holds for that many rows on an unknown payment. Nor does it for that many identical rows on a captured one: each opens a `duplicate_row`, one after the other and before the settlement is posted, so if the time runs out there, the payment is not settled until the part succeeds.
 - **A refused change on AWS.** Not verified: that a transaction names a held card (`TransactionConflict`) also when another of its items failed its condition. AWS documents that the reasons are [ordered as the requested items](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_TransactWriteItems.html) and that an item without an error has the code `None`. It does not state whether one exception names both. If it did not, a part could end as a dead letter with a false `PostingConflict`, never with a double post.
 - **The AWS check** pays 10 waiting payments late. It sends no day message, so the schedule and the flagging are not checked there.
 - **Not run on AWS.** Cost, speed, the schedule and the limited right to delete are checked there only at the next deployment. AWS documents that the right to delete is judged for each item of a transaction.
