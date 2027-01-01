@@ -1,14 +1,15 @@
 """Builds use cases for the tests, from one fact store and one ledger that play every role.
 
-Without a calendar, no day has started.
+Without a calendar, no day has started. Without a store for notices, they are not kept.
 """
 
 from collections.abc import Callable
 
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
+from adapters.dynamodb.notices import DynamoNotices
 from application.parts import FACTS_PER_PART
-from application.ports import Calendar, MessageQueue, MessageSender
+from application.ports import Calendar, MessageQueue, MessageSender, NoticeRecorder
 from application.use_cases.close_in_parts import CloseInParts
 from application.use_cases.close_window import CloseWindow
 from application.use_cases.deliver_event import DeliverEvent
@@ -21,13 +22,15 @@ from application.use_cases.post_facts import PostFacts
 from application.use_cases.post_part import PostPart
 from application.use_cases.reconcile_payment import ReconcilePayment
 from application.use_cases.record_fact import RecordFact
+from application.use_cases.record_notice import RecordNotice
 from application.use_cases.start_day import StartDay
 from application.use_cases.start_day_in_sections import StartDayInSections
 from application.waiting import WAITING_DAYS
-from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger
+from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger, InMemoryNotices
 
 AnyFactStore = InMemoryFactStore | DynamoFactStore
 AnyLedger = InMemoryLedger | DynamoLedger
+AnyNotices = InMemoryNotices | DynamoNotices
 
 
 def post_facts(
@@ -76,11 +79,14 @@ def deliver_event(
     dead_letters: MessageSender,
     facts_per_part: int = FACTS_PER_PART,
     calendar: Calendar | None = None,
+    notices: NoticeRecorder | None = None,
 ) -> DeliverEvent:
     """For a function with a time limit, which hands on windows and days in parts."""
     close = close_in_parts(facts, parts, facts_per_part)
     in_sections = StartDayInSections(calendar or InMemoryCalendar(), parts)
-    return DeliverEvent(HandleEvent(RecordFact(facts), close, in_sections), events, dead_letters)
+    record_notice = RecordNotice(notices or InMemoryNotices())
+    handle_event = HandleEvent(RecordFact(facts), record_notice, close, in_sections)
+    return DeliverEvent(handle_event, events, dead_letters)
 
 
 def deliver_part(
@@ -106,7 +112,9 @@ def drain_queue(
     # One for both, so that a window sees the days that the same worker has started.
     calendar = calendar or InMemoryCalendar()
     close = close_window(facts, ledger, workers, calendar)
-    handle_event = HandleEvent(RecordFact(facts), close, start_day(ledger, calendar, workers))
+    record_notice = RecordNotice(InMemoryNotices())
+    in_one_go = start_day(ledger, calendar, workers)
+    handle_event = HandleEvent(RecordFact(facts), record_notice, close, in_one_go)
     if hook is None:
         return DrainQueue(queue, handle_event)
     return DrainQueue(queue, handle_event, hook)

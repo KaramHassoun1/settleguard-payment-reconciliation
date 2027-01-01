@@ -14,13 +14,14 @@ from typing import Any
 
 from application.parts import Part
 from application.waiting import Section
-from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import DayStarted, Event, Notice, PaymentCaptured, SettlementRow, WindowClosed
 
 _TYPES: dict[str, type[Event]] = {
     "payment_captured": PaymentCaptured,
     "settlement_row": SettlementRow,
     "window_closed": WindowClosed,
     "day_started": DayStarted,
+    "notice": Notice,
 }
 _NAMES = {cls: name for name, cls in _TYPES.items()}
 _PART = "window_part"
@@ -41,6 +42,8 @@ def from_json(text: str) -> Event:
         fields["window_date"] = _to_date("window_date", fields["window_date"])
     if _TYPES[name] is DayStarted and isinstance(fields.get("day"), str):
         fields["day"] = _to_day("day", fields["day"])
+    if _TYPES[name] is Notice and isinstance(fields.get("notice_date"), str):
+        fields["notice_date"] = _to_date("notice_date", fields["notice_date"])
     return _TYPES[name](**fields)
 
 

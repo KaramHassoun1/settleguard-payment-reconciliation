@@ -20,8 +20,9 @@ from adapters import aws as clients
 from adapters.dynamodb.calendar import DynamoCalendar
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.ledger import DynamoLedger
+from adapters.dynamodb.notices import DynamoNotices
 from application.codec import to_json
-from domain.events import DayStarted, Event, PaymentCaptured, WindowClosed
+from domain.events import DayStarted, Event, Notice, PaymentCaptured, WindowClosed
 from domain.matching import missing_in_settlement
 from domain.refs import make_ref
 from synthetic.generator import generate
@@ -133,9 +134,10 @@ def test_a_window_goes_through_the_three_functions(
     monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
     deployment = Deployment(monkeypatch)
     data = generate(1, 20)
+    notice = Notice("N-12", date(2027, 1, 1), "New fee", "The fee for EUR is 3.1% + 0.30.")
 
     # The close event in a second file, so that it does not have to wait for 30 real seconds.
-    deployment.upload("inbox/the facts.jsonl", list(facts_of(data)))
+    deployment.upload("inbox/the facts.jsonl", [notice, *facts_of(data)])
     deployment.drain("events", "record_events")
     deployment.upload("inbox/the close.jsonl", [data.close])
     deployment.drain("events", "record_events")
@@ -145,6 +147,8 @@ def test_a_window_goes_through_the_three_functions(
     assert close_window(stored(facts_of(data)), expected, workers=1)(data.close)
     assert digest_of(DynamoLedger(client, table_name)) == digest_of(expected)
     assert len(DynamoFactStore(client, table_name).posted_parts("w1")) == 1
+    # Recorded, and not counted as a fact of the window.
+    assert DynamoNotices(client, table_name).notice("N-12") == notice
     assert deployment.receive("events-dead-letters") == []
     assert deployment.receive("parts-dead-letters") == []
 

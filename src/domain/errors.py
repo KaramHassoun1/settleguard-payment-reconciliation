@@ -2,7 +2,7 @@
 
 
 class FactConflict(Exception):
-    """An event ID was reused with different content."""
+    """The ID of an event or a notice was reused with different content."""
 
 
 class LateFact(Exception):

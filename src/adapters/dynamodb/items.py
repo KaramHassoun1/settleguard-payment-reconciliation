@@ -10,7 +10,7 @@ from typing import Any
 
 from adapters.dynamodb.transactions import Item
 from application.waiting import section_of
-from domain.events import Evidence, PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import Evidence, Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry, Line
 from domain.matching import ReasonCode, ReconException
 from domain.payments import Awaiting, Card, Closing
@@ -193,7 +193,7 @@ def to_evidence_list(attribute: Item) -> tuple[Evidence, ...]:
     return tuple(map(_to_evidence, attribute["L"]))
 
 
-def from_fields(event: PaymentCaptured | SettlementRow | WindowClosed) -> Item:
+def from_fields(event: PaymentCaptured | SettlementRow | WindowClosed | Notice) -> Item:
     """Event fields are all text, integers or dates. A date is stored as YYYY-MM-DD."""
     return {name: _attribute(value) for name, value in asdict(event).items()}
 

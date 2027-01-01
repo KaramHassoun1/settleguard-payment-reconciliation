@@ -7,7 +7,7 @@ from enum import StrEnum, auto
 from typing import Protocol
 
 from application.parts import Part
-from domain.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
 from domain.payments import Card, Change, Closing
@@ -129,6 +129,28 @@ class Calendar(Protocol):
 
     def latest(self) -> date | None:
         """The latest day, or None if none has started. Sees every `advance` that has returned."""
+        ...
+
+
+class NoticeRecorder(Protocol):
+    def add(self, notice: Notice) -> bool:
+        """Store the notice. True if it is new, False if it is already there.
+
+        Raises FactConflict if its ID holds other content. A stored notice never changes.
+        """
+        ...
+
+
+class NoticeReader(Protocol):
+    def notice(self, notice_id: str) -> Notice | None:
+        """The notice with this ID, or None if there is none."""
+        ...
+
+    def newest(self, first: date | None, last: date | None, limit: int) -> list[Notice]:
+        """Up to `limit` notices from `first` to `last`, both included. None leaves that end open.
+
+        The limit is at least 1. The newest day comes first, and within a day the lowest ID.
+        """
         ...
 
 

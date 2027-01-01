@@ -1,4 +1,7 @@
-"""The facts a reconciliation window is built from. Amounts are integer minor units."""
+"""What arrives: the facts a reconciliation window is built from, new days and notices.
+
+Amounts are integer minor units.
+"""
 
 import re
 from dataclasses import dataclass
@@ -8,11 +11,13 @@ from domain.refs import is_valid_ref
 
 CURRENCIES = frozenset({"USD", "EUR", "JPY"})
 
-# Well inside DynamoDB's limits, 38 digits for a number and 1,024 bytes for a sort key, so that
-# every event accepted here can be stored.
+# Well inside DynamoDB's limits, 38 digits for a number, 1,024 bytes for a sort key and 400 KB for
+# an item, so that every event accepted here can be stored.
 MAX_AMOUNT_MINOR = 10**15
 MAX_ID_BYTES = 128
 MAX_REF_BYTES = 256
+MAX_SUBJECT_BYTES = 200
+MAX_TEXT_BYTES = 10_000
 
 # So that counting days back from the date of a window can never leave the range of `date`.
 EARLIEST_DATE = date(2000, 1, 1)
@@ -171,4 +176,26 @@ class DayStarted:
         _require_date(day=self.day)
 
 
-Event = PaymentCaptured | SettlementRow | WindowClosed | DayStarted
+@dataclass(frozen=True, slots=True)
+class Notice:
+    """A message from the provider, in plain text. Belongs to no window.
+
+    What it says is data. Nothing in it is an instruction to the system.
+    """
+
+    notice_id: str
+    notice_date: date
+    subject: str
+    text: str
+
+    def __post_init__(self) -> None:
+        _require_text(notice_id=self.notice_id, subject=self.subject, text=self.text)
+        if not self.notice_id or not self.subject or not self.text:
+            raise ValueError("notice_id, subject and text must not be empty")
+        _require_size(MAX_ID_BYTES, notice_id=self.notice_id)
+        _require_size(MAX_SUBJECT_BYTES, subject=self.subject)
+        _require_size(MAX_TEXT_BYTES, text=self.text)
+        _require_date(notice_date=self.notice_date)
+
+
+Event = PaymentCaptured | SettlementRow | WindowClosed | DayStarted | Notice

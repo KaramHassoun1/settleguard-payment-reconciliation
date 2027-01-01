@@ -8,7 +8,10 @@ from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
+    MAX_SUBJECT_BYTES,
+    MAX_TEXT_BYTES,
     DayStarted,
+    Notice,
     PaymentCaptured,
     SettlementRow,
     WindowClosed,
@@ -55,6 +58,16 @@ def close(**changes: Any) -> WindowClosed:
     return WindowClosed(**(fields | changes))
 
 
+def notice(**changes: Any) -> Notice:
+    fields: dict[str, Any] = {
+        "notice_id": "N-12",
+        "notice_date": date(2027, 1, 1),
+        "subject": "New fee",
+        "text": "From 1 January the fee for EUR is 3.1% + 0.30.",
+    }
+    return Notice(**(fields | changes))
+
+
 @pytest.mark.parametrize("bad", [10.0, True, "10", None])
 def test_money_must_be_int(bad: Any) -> None:
     with pytest.raises(TypeError):
@@ -88,6 +101,7 @@ def test_every_amount_and_count_must_be_int(build: Any, field: str, bad: Any) ->
         (row, "payment_ref"),
         (row, "currency"),
         (close, "event_id"),
+        *((notice, field) for field in ("notice_id", "subject", "text")),
     ],
 )
 def test_text_fields_must_be_str(build: Any, field: str) -> None:
@@ -100,6 +114,12 @@ def test_text_fields_must_be_str(build: Any, field: str) -> None:
 def test_ids_must_not_be_empty(build: Any, field: str) -> None:
     with pytest.raises(ValueError):
         build(**{field: ""})
+
+
+@pytest.mark.parametrize("field", ["notice_id", "subject", "text"])
+def test_nothing_in_a_notice_may_be_empty(field: str) -> None:
+    with pytest.raises(ValueError, match="must not be empty"):
+        notice(**{field: ""})
 
 
 @pytest.mark.parametrize(
@@ -153,6 +173,7 @@ def test_close_counts_must_not_be_negative(field: str) -> None:
 
 def test_the_limits_are_the_documented_ones() -> None:
     assert (MAX_AMOUNT_MINOR, MAX_ID_BYTES, MAX_REF_BYTES) == (10**15, 128, 256)
+    assert (MAX_SUBJECT_BYTES, MAX_TEXT_BYTES) == (200, 10_000)
 
 
 def test_capture_amounts_are_limited() -> None:
@@ -178,6 +199,9 @@ def test_row_amounts_are_limited_in_both_directions(field: str, sign: int) -> No
         *((build, "event_id", MAX_ID_BYTES) for build in (capture, row, close)),
         *((build, "window_id", MAX_ID_BYTES) for build in (capture, row, close)),
         (row, "payment_ref", MAX_REF_BYTES),
+        (notice, "notice_id", MAX_ID_BYTES),
+        (notice, "subject", MAX_SUBJECT_BYTES),
+        (notice, "text", MAX_TEXT_BYTES),
     ],
 )
 def test_text_is_limited_in_utf8_bytes(build: Any, field: str, limit: int) -> None:
@@ -195,6 +219,7 @@ def test_text_is_limited_in_utf8_bytes(build: Any, field: str, limit: int) -> No
         *((build, "window_id") for build in (capture, row, close)),
         *((build, "payment_ref") for build in (capture, row)),
         *((build, "currency") for build in (capture, row)),
+        *((notice, field) for field in ("notice_id", "subject", "text")),
     ],
 )
 def test_text_must_be_valid_utf8(build: Any, field: str) -> None:
@@ -216,18 +241,21 @@ def test_empty_window_can_be_closed() -> None:
         (date(1999, 12, 31), ValueError),
     ],
 )
-def test_a_window_and_a_day_need_a_plain_date_from_2000_on(
+def test_a_window_a_day_and_a_notice_need_a_plain_date_from_2000_on(
     value: Any, error: type[Exception]
 ) -> None:
     with pytest.raises(error, match="window_date"):
         close(window_date=value)
     with pytest.raises(error, match=r"^day "):
         DayStarted(value)
+    with pytest.raises(error, match="notice_date"):
+        notice(notice_date=value)
 
 
 def test_the_earliest_date_is_the_first_day_of_2000() -> None:
     assert close(window_date=date(2000, 1, 1)).window_date == date(2000, 1, 1)
     assert DayStarted(date(2000, 1, 1)).day == date(2000, 1, 1)
+    assert notice(notice_date=date(2000, 1, 1)).notice_date == date(2000, 1, 1)
 
 
 @pytest.mark.parametrize("event", [capture(), row(), close()])

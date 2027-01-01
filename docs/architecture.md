@@ -54,14 +54,16 @@ A port is an interface to the outside world that stands for one role. All are in
 | `ExceptionWriter` | Opening and closing an exception | `ReconcilePayment` | `DynamoLedger` |
 | `WaitingList` | Which payments of a section have waited since a date | `FlagSection` | `DynamoLedger` |
 | `Calendar` | The latest day that a day message has brought | `PostFacts`, `StartDay`, `StartDayInSections` | `DynamoCalendar` |
+| `NoticeRecorder` | Adding a notice of the provider | `RecordNotice` | `DynamoNotices` |
+| `NoticeReader` | Reading a notice by its ID, or the newest ones of some days | Tests. No use case yet | `DynamoNotices` |
 | `LedgerReader` | Reading everything back | The benchmark, the AWS check and tests. No use case | `DynamoLedger` |
 | `MessageSender` | Sending messages to one queue | `SplitFile`, `CloseInParts`, `StartDayInSections`, `DeliverEvent`, `DeliverPart` | `SqsSender`, and a list in memory in the benchmark |
 | `FileStore` | Reading a file line by line | `SplitFile` | `S3Files` |
 | `MessageQueue` | Receiving messages and releasing them | `DrainQueue` | `SqliteQueue` |
 
 `tests/fakes.py` holds in-memory versions of all but `FileStore`. The tests in `tests/contract` run
-against each implementation of the fact store, the ledger with its cards, the calendar and the
-queue.
+against each implementation of the fact store, the ledger with its cards, the calendar, the notices
+and the queue.
 
 ## Use cases
 
@@ -70,6 +72,7 @@ Each is a class in a file of its own in `application/use_cases`.
 | Use case | What it does | Calls |
 |---|---|---|
 | `RecordFact` | Stores a fact, and rejects a late one | |
+| `RecordNotice` | Stores a notice, which belongs to no window | |
 | `CloseWindow` | Freezes a window and posts all of it | `PostFacts` |
 | `CloseInParts` | Freezes a window and sends a message for each part that is not posted yet | |
 | `PostPart` | Posts one part of a frozen window | `PostFacts` |
@@ -80,7 +83,7 @@ Each is a class in a file of its own in `application/use_cases`.
 | `StartDay` | Stores the day and flags every section | `FlagSection` |
 | `StartDayInSections` | Stores the day and sends a message for each section | |
 | `SplitFile` | Sends every line of a file that is not blank as a message | |
-| `HandleEvent` | Reads an event and passes it on | `RecordFact`, `CloseWindow` or `CloseInParts`, `StartDay` or `StartDayInSections` |
+| `HandleEvent` | Reads an event and passes it on | `RecordFact`, `RecordNotice`, `CloseWindow` or `CloseInParts`, `StartDay` or `StartDayInSections` |
 | `DeliverEvent` | Decides whether the message of an event is done, waits or is set aside | `HandleEvent` |
 | `DeliverPart` | Decides whether the message of a part or a section is done or is set aside | `PostPart`, `FlagSection` |
 | `DrainQueue` | Takes messages from the local queue until nothing more can be done | `HandleEvent` |
@@ -108,7 +111,9 @@ passes the same object for each role. Adding a fact checks a gate item that clos
 writes, so both have to know these items. A change of a card writes an entry, the waiting list and
 an exception in one transaction, and the reader of the ledger has to understand what the writers
 store. Rejected: one class per port, which would spread the format of the items over several
-classes. `DynamoCalendar` is a class of its own, because its item is in no transaction.
+classes. `DynamoCalendar` is a class of its own, because its item is in no transaction. So is
+`DynamoNotices`, because no other store touches its items. It keeps each notice in two, one to find
+it by its ID and one by its day, and writes them in one transaction.
 
 **Formats of the items in `items.py`.** It says how entries, cards, exceptions, lines of the waiting
 list and kept rows look in the table, and the fields of a capture or a row, which the facts use too.

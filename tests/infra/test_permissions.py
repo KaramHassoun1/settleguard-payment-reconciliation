@@ -1,7 +1,7 @@
 """The roles in the stack against the calls that the handlers make."""
 
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import date, timedelta
 from fnmatch import fnmatchcase
 from typing import Any
 
@@ -13,9 +13,10 @@ from adapters.dynamodb.client import make_client
 from adapters.dynamodb.facts import DynamoFactStore
 from adapters.dynamodb.items import waiting_key
 from adapters.dynamodb.ledger import DynamoLedger
+from adapters.dynamodb.notices import DynamoNotices
 from application.codec import to_json
 from application.waiting import SECTIONS, WAITING_DAYS
-from domain.events import DayStarted, PaymentCaptured, SettlementRow
+from domain.events import DayStarted, Notice, PaymentCaptured, SettlementRow
 from domain.matching import missing_in_settlement
 from domain.refs import make_ref
 from entrypoints.lambdas.batch import SqsEvent
@@ -90,7 +91,14 @@ def test_the_roles_allow_exactly_the_calls_that_the_handlers_make(
     data = generate(1, 20)
     calendar = DynamoCalendar(events_client, table_name)
     calendar_for_parts = DynamoCalendar(parts_client, table_name)
-    record = deliver_event(facts, waiting, parts, dead_letters, calendar=calendar)
+    record = deliver_event(
+        facts,
+        waiting,
+        parts,
+        dead_letters,
+        calendar=calendar,
+        notices=DynamoNotices(events_client, table_name),
+    )
     post = deliver_part(facts_for_parts, ledger, dead_letters, calendar=calendar_for_parts)
 
     # A window with every kind of problem. Then everything again, as SQS may deliver it twice.
@@ -106,6 +114,13 @@ def test_the_roles_allow_exactly_the_calls_that_the_handlers_make(
     assert len(waiting.messages) == 1
     posted = DynamoFactStore(client, table_name).posted_parts(data.close.window_id)
     assert len(posted) == len(parts.messages) == 1
+    assert not dead_letters.messages
+
+    # A notice, which may come twice as well.
+    notice = Notice("N-12", date(2027, 1, 1), "New fee", "The fee for EUR is 3.1% + 0.30.")
+    for _ in range(2):
+        assert handle_events(batch([to_json(notice)]), record) == {"batchItemFailures": []}
+    assert DynamoNotices(client, table_name).newest(None, None, 10) == [notice]
     assert not dead_letters.messages
 
     # Three payments without a row. A later window pays one and has a wrong row for another, and the

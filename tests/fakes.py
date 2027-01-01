@@ -19,6 +19,8 @@ from application.ports import (
     Message,
     MessageQueue,
     MessageSender,
+    NoticeReader,
+    NoticeRecorder,
     OutgoingMessage,
     PartProgress,
     PaymentCards,
@@ -30,7 +32,7 @@ from application.use_cases.record_fact import RecordFact
 from application.waiting import section_of
 from domain.digest import ledger_digest
 from domain.errors import FactConflict
-from domain.events import Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.events import Event, Notice, PaymentCaptured, SettlementRow, WindowClosed
 from domain.journal import Entry
 from domain.matching import ReconException
 from domain.payments import Card, Change, Closing
@@ -215,6 +217,37 @@ class InMemoryCalendar(Calendar):
     def latest(self) -> date | None:
         with self._lock:
             return self._latest
+
+
+class InMemoryNotices(NoticeRecorder, NoticeReader):
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._notices: dict[str, Notice] = {}
+
+    def add(self, notice: Notice) -> bool:
+        with self._lock:
+            stored = self._notices.get(notice.notice_id)
+            if stored is None:
+                self._notices[notice.notice_id] = notice
+                return True
+        if stored != notice:
+            raise FactConflict(f"notice {notice.notice_id} is already recorded with other content")
+        return False
+
+    def notice(self, notice_id: str) -> Notice | None:
+        with self._lock:
+            return self._notices.get(notice_id)
+
+    def newest(self, first: date | None, last: date | None, limit: int) -> list[Notice]:
+        with self._lock:
+            by_id = sorted(self._notices.values(), key=lambda notice: notice.notice_id)
+        found = [
+            notice
+            for notice in by_id
+            if (first is None or first <= notice.notice_date)
+            and (last is None or notice.notice_date <= last)
+        ]
+        return sorted(found, key=lambda notice: notice.notice_date, reverse=True)[:limit]
 
 
 class InMemoryQueue(MessageQueue):

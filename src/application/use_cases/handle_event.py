@@ -5,7 +5,8 @@ from collections.abc import Callable
 from application.codec import from_json
 from application.deliveries import read_body
 from application.use_cases.record_fact import RecordFact
-from domain.events import DayStarted, WindowClosed
+from application.use_cases.record_notice import RecordNotice
+from domain.events import DayStarted, Notice, WindowClosed
 
 
 class HandleEvent:
@@ -18,10 +19,12 @@ class HandleEvent:
     def __init__(
         self,
         record_fact: RecordFact,
+        record_notice: RecordNotice,
         close: Callable[[WindowClosed], bool],
         start_day: Callable[[DayStarted], None],
     ) -> None:
         self._record_fact = record_fact
+        self._record_notice = record_notice
         self._close = close
         self._start_day = start_day
 
@@ -37,6 +40,8 @@ class HandleEvent:
             return self._close(event)
         if isinstance(event, DayStarted):
             self._start_day(event)
+        elif isinstance(event, Notice):
+            self._record_notice(event)
         else:
             self._record_fact(event)
         return True

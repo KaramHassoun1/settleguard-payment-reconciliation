@@ -16,6 +16,7 @@ from application.deliveries import PERMANENT_ERRORS, dead_letter_reason
 from application.use_cases.drain_queue import DrainReport
 from application.use_cases.handle_event import HandleEvent
 from application.use_cases.record_fact import RecordFact
+from application.use_cases.record_notice import RecordNotice
 from domain.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
@@ -36,6 +37,7 @@ from tests.fakes import (
     InMemoryCalendar,
     InMemoryFactStore,
     InMemoryLedger,
+    InMemoryNotices,
     InMemoryQueue,
     RefusingLedger,
     digest_of,
@@ -328,7 +330,12 @@ def test_the_hook_runs_before_each_acknowledgement() -> None:
 
 def test_one_message_can_be_handled_without_the_loop() -> None:
     facts, ledger = InMemoryFactStore(), InMemoryLedger()
-    handle_event = HandleEvent(RecordFact(facts), close_window(facts, ledger), start_day(ledger))
+    handle_event = HandleEvent(
+        RecordFact(facts),
+        RecordNotice(InMemoryNotices()),
+        close_window(facts, ledger),
+        start_day(ledger),
+    )
     capture = to_json(PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30))
     close = to_json(WindowClosed("close", "w1", 1, 0, WINDOW_DATE))
 
