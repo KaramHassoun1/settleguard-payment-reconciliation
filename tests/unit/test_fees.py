@@ -259,13 +259,18 @@ _charges = st.builds(
 ) | st.builds(Charge, _amounts, st.integers(-2, 40))
 
 
-# In some groups one price is so frequent that the others decide about the name.
+# In many groups one price is so frequent that the others decide about the name, and four to eight
+# sales with the same formula often do. As their prices are close to it, one or more formulas stay.
 _one_price = st.builds(
-    lambda count: Counter({Charge(10_000, NEW.fee_of(10_000)): count}), st.sampled_from([0, 200])
+    lambda amounts: charges(NEW, [10_000] * 200 + amounts),
+    st.just([]) | st.lists(st.integers(8_000, 12_000), min_size=4, max_size=8, unique=True),
 )
 
 
-@given(st.dictionaries(_charges, st.integers(1, 12), max_size=8).map(Counter), _one_price)
+@given(
+    st.dictionaries(_charges, st.integers(1, 12), max_size=8).map(Counter),
+    st.just(Counter[Charge]()) | _one_price,
+)
 def test_the_search_finds_what_trying_every_formula_finds(
     some: Counter[Charge], one_price: Counter[Charge]
 ) -> None:
@@ -351,8 +356,8 @@ def test_the_order_of_the_rows_changes_nothing(count: int) -> None:
 
 
 def test_a_large_group_is_searched_in_part_and_counted_in_full() -> None:
-    # At 10%, every percentage is tried on every charge that is searched. On all of them that would
-    # take several times as long as the limit below.
+    # At 10%, every percentage is tried on every charge that is searched. On all of them that takes
+    # about 12 seconds on a laptop, which is more than the limit below.
     highest = FeeFormula(1_000, 30)
     rows = charges(highest, range(10_000, 210_000))
 
@@ -453,6 +458,14 @@ def test_other_prices_name_the_fee_of_a_frequent_one_in_a_large_group_too() -> N
 
     assert find_fit(price + others + unexplained) == Fit(frozenset(price + others), NEW)
     assert find_fit(price + unexplained) == Fit(frozenset(price), None)
+
+
+def test_few_charges_are_judged_exactly_however_many_rows_they_have() -> None:
+    # The formulas that explain only the price of 100.00 miss 2,001 of 20,006 rows, one more than a
+    # tenth. Of every fifth row they would miss 400 of 4,001, which is not too many.
+    rows = charges(NEW, [10_000] * 18_005 + [20_000] * 2_001)
+
+    assert find_fit(rows) == Fit(frozenset(rows), NEW)
 
 
 def test_a_formula_that_explains_only_the_part_is_not_enough() -> None:
