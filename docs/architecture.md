@@ -2,9 +2,10 @@
 
 How the code is divided, and why. What the system does is in the [README](../README.md). The reasons
 behind the matching, the posting and the limits on AWS are in the designs of
-[milestone 1](design/milestone-1-local-core.md) and
-[milestone 2](design/milestone-2-aws-ingestion.md), which keep the names and the structure of their
-time.
+[milestone 1](design/milestone-1-local-core.md),
+[milestone 2](design/milestone-2-aws-ingestion.md) and, for late payments,
+[milestone 3](design/milestone-3-late-payments.md). The first two keep the names and the structure
+of their time.
 
 ## Layers
 
@@ -24,7 +25,7 @@ flowchart TD
         USECASES["Use cases and shared steps"] --> PORTS["Ports"]
     end
     ADAPTERS -->|"inherit"| PORTS
-    APP --> DOMAIN["src/domain: events, matcher, journal rules, errors"]
+    APP --> DOMAIN["src/domain: events, matcher, payment cards, journal rules, errors"]
     ADAPTERS --> DOMAIN
     SYNTHETIC --> DOMAIN
 ```
@@ -48,15 +49,19 @@ A port is an interface to the outside world that stands for one role. All are in
 | `WindowState` | Counting the facts of a window, closing it, and whether it is closed | `CloseWindow`, `CloseInParts`, `PostPart` | `DynamoFactStore` |
 | `FactReader` | Reading the facts of a window or a part | `CloseWindow`, `PostPart` | `DynamoFactStore` |
 | `PartProgress` | Which parts are posted | `CloseInParts`, `PostPart`, the AWS check | `DynamoFactStore` |
-| `JournalWriter` | Posting an entry | `CloseWindow`, `PostPart` | `DynamoLedger` |
-| `ExceptionWriter` | Storing an exception | `CloseWindow`, `PostPart` | `DynamoLedger` |
+| `PaymentCards` | Reading the card of a payment and writing a change of it | `ReconcilePayment`, `FlagPayment` | `DynamoLedger` |
+| `RowKeeper` | Keeping rows that came before their capture | `ReconcilePayment` | `DynamoLedger` |
+| `ExceptionWriter` | Opening and closing an exception | `ReconcilePayment` | `DynamoLedger` |
+| `WaitingList` | Which payments of a section have waited since a date | `FlagSection` | `DynamoLedger` |
+| `Calendar` | The latest day that a day message has brought | `PostFacts`, `StartDay`, `StartDayInSections` | `DynamoCalendar` |
 | `LedgerReader` | Reading everything back | The benchmark, the AWS check and tests. No use case | `DynamoLedger` |
-| `MessageSender` | Sending messages to one queue | `SplitFile`, `CloseInParts`, `DeliverEvent`, `DeliverPart` | `SqsSender`, and a list in memory in the benchmark |
+| `MessageSender` | Sending messages to one queue | `SplitFile`, `CloseInParts`, `StartDayInSections`, `DeliverEvent`, `DeliverPart` | `SqsSender`, and a list in memory in the benchmark |
 | `FileStore` | Reading a file line by line | `SplitFile` | `S3Files` |
 | `MessageQueue` | Receiving messages and releasing them | `DrainQueue` | `SqliteQueue` |
 
 `tests/fakes.py` holds in-memory versions of all but `FileStore`. The tests in `tests/contract` run
-against each implementation of the fact store, the ledger and the queue.
+against each implementation of the fact store, the ledger with its cards, the calendar and the
+queue.
 
 ## Use cases
 
@@ -65,22 +70,28 @@ Each is a class in a file of its own in `application/use_cases`.
 | Use case | What it does | Calls |
 |---|---|---|
 | `RecordFact` | Stores a fact, and rejects a late one | |
-| `CloseWindow` | Freezes a window and posts all of it | |
+| `CloseWindow` | Freezes a window and posts all of it | `PostFacts` |
 | `CloseInParts` | Freezes a window and sends a message for each part that is not posted yet | |
-| `PostPart` | Posts one part of a frozen window | |
+| `PostPart` | Posts one part of a frozen window | `PostFacts` |
+| `PostFacts` | Reconciles every payment that some facts name, then flags those that are overdue already | `ReconcilePayment`, `FlagPayment` |
+| `ReconcilePayment` | Handles everything that one window says about one payment | |
+| `FlagPayment` | Flags a payment if it has waited too long | |
+| `FlagSection` | Flags the overdue payments of one section of the waiting list | `FlagPayment` |
+| `StartDay` | Stores the day and flags every section | `FlagSection` |
+| `StartDayInSections` | Stores the day and sends a message for each section | |
 | `SplitFile` | Sends every line of a file that is not blank as a message | |
-| `HandleEvent` | Reads an event and passes it on | `RecordFact`, and `CloseWindow` or `CloseInParts` |
+| `HandleEvent` | Reads an event and passes it on | `RecordFact`, `CloseWindow` or `CloseInParts`, `StartDay` or `StartDayInSections` |
 | `DeliverEvent` | Decides whether the message of an event is done, waits or is set aside | `HandleEvent` |
-| `DeliverPart` | Decides whether the message of a part is done or is set aside | `PostPart` |
+| `DeliverPart` | Decides whether the message of a part or a section is done or is set aside | `PostPart`, `FlagSection` |
 | `DrainQueue` | Takes messages from the local queue until nothing more can be done | `HandleEvent` |
 
-| Where | Starts with | Closes a window with |
-|---|---|---|
-| `SplitFiles` on AWS | `SplitFile` | |
-| `RecordEvents` on AWS | `DeliverEvent` | `CloseInParts` |
-| `PostParts` on AWS | `DeliverPart` | |
-| Local worker | `DrainQueue` | `CloseWindow` |
-| Benchmark | `RecordFact`, `PostPart` and both ways to close, without a queue | Either |
+| Where | Starts with | Closes a window with | Starts a day with |
+|---|---|---|---|
+| `SplitFiles` on AWS | `SplitFile` | | |
+| `RecordEvents` on AWS | `DeliverEvent` | `CloseInParts` | `StartDayInSections` |
+| `PostParts` on AWS | `DeliverPart` | | |
+| Local worker | `DrainQueue` | `CloseWindow` | `StartDay` |
+| Benchmark | `RecordFact`, `PostPart`, `FlagSection` and both ways to close and to start a day, without a queue | Either | Either |
 
 No command starts the local worker. The tests build it, in `tests/assembly.py` and
 `tests/proofs/crash_worker.py`. The AWS check runs no use case. It uploads files to a deployed stack
@@ -94,9 +105,33 @@ than 2 of the first or 4 of the second.
 
 **One adapter, several roles.** `DynamoFactStore` and `DynamoLedger` are one class each, and wiring
 passes the same object for each role. Adding a fact checks a gate item that closing the window
-writes, so both have to know these items, and the reader of the ledger has to understand what the
-writers store. Rejected: one class per port, which would spread the format of the items over several
-classes.
+writes, so both have to know these items. A change of a card writes an entry, the waiting list and
+an exception in one transaction, and the reader of the ledger has to understand what the writers
+store. Rejected: one class per port, which would spread the format of the items over several
+classes. `DynamoCalendar` is a class of its own, because its item is in no transaction.
+
+**Formats of the items in `items.py`.** It says how entries, cards, exceptions, lines of the waiting
+list and kept rows look in the table, and the fields of a capture or a row, which the facts use too.
+Rejected: formats inside `ledger.py` and `facts.py`, where the stores would have to import them from
+each other and the transactions would be hidden among them.
+
+**One card for each payment, and one `apply`.** Everything that is known of a payment across windows
+is in one item, its card. Every step on it, such as posting, settling or flagging, is a `Change`:
+the card as it was, the card as it will be, and perhaps an entry, an exception to open or one to
+close. `PaymentCards.apply` writes a change in one conditional transaction, or nothing. The card is
+the first action of that transaction. After a refusal the caller reads the card again, and AWS
+documents that while a transaction finishes, some of its items can be read as new and others as old.
+If the entry of another writer refused the change, the card could still be the old one, as if the two
+contradicted each other. With the card first, the write is tried again until the card itself is no
+longer held. Rejected: a method of the port for each step, which would put the rules of each step
+into every adapter. Also rejected: a second step for leftovers, where two places would decide about
+one payment. The design compares [more ways](design/milestone-3-late-payments.md#approaches).
+
+**Changes are made in `domain` and written by the adapter.** The functions in `domain/payments.py`
+take a card and an event and return the `Change`. They refuse a step that the card does not allow.
+The adapter turns the change into writes with their conditions, and decides nothing. So the rules
+are tested without a database, and the adapter in memory does not repeat them. Rejected:
+writes that express the rules as conditions of DynamoDB, which only a database could test.
 
 **Adapters inherit their ports.** The first line of the class says which roles it plays. Strict mypy
 reports a method with the wrong types in the class itself, and a missing method where the adapter is
@@ -109,14 +144,20 @@ and repeats at run time what mypy has checked.
 takes what changes, such as an event, a part or the body of a message. Rejected: functions that take
 every port on each call, so that `HandleEvent` would have to pass on ports that only closing needs.
 
-**Shared steps stay functions.** `freeze` and `post_matches` each serve two use cases, which pass
-them their ports. A class would have nothing to keep between two calls. `match` is one pure
-function, because its result must depend on the set of facts and nothing else.
+**Shared steps stay functions.** `freeze` serves `CloseWindow` and `CloseInParts`, and
+`change_card` serves `ReconcilePayment` and `FlagPayment`, which pass them their ports. A class
+would have nothing to keep between two calls. Posting the facts of a window needs other use cases
+and a setting, so it is a use case itself, `PostFacts`, which `CloseWindow` and `PostPart` are
+given. `decide`, which judges the rows of one window for one payment, is a pure function, because
+its result must depend on those rows and the capture and nothing else. `match` is built on it and
+decides one window by itself. The AWS check and the benchmark use it to work out what to expect.
 
-**Two ways to close a window.** `CloseWindow` posts everything in one go, for a worker without a
-time limit. `CloseInParts` is for a function, which has one. `HandleEvent` calls whichever it was
-given and does not know which, so it needs the ports of neither. This is the only place where one
-use case can stand in for another, and the reason is that time limit.
+**Two ways to close a window, and two to start a day.** `CloseWindow` and `StartDay` do everything
+in one go, for a worker without a time limit. `CloseInParts` and `StartDayInSections` send messages
+for a function, which has one. `HandleEvent` calls whichever it was given and does not know which,
+so it needs the ports of neither. These are the two places where one use case can stand in for
+another, and the reason is that time limit. Rejected: only the way with messages, which would give
+the local worker a queue of parts that it has no other use for.
 
 **The limits of a service live in its adapter.** SQS allows a delay of 900 seconds, and `SqsSender`
 shortens a longer one. `deliver_event.py` also holds 900 seconds, but as a rule of ours: the longest
@@ -132,7 +173,7 @@ setting it aside.
 **Wiring in modules of its own.** The `wiring.py` of each function, `entrypoints/bench/wiring.py`
 and `entrypoints/aws_check/stack.py` are the only modules in `src` that build the adapters of
 `src/adapters`. A function on AWS builds its use case at the first call and keeps it for the life of
-the process. The benchmark builds its use cases itself, in `stages.py`, `measure.py` and `late.py`,
+the process. The benchmark builds its use cases itself, in `stages.py` and `late.py`,
 on the stores that its wiring gives it. It also keeps a sender of its own in `stages.py`, which holds
 the messages in memory in place of a queue. `stack.py` also reads the outputs, the metrics and the
 leftovers of a stack, because that takes AWS clients too. Rejected: a framework for dependency
@@ -167,7 +208,7 @@ module in `infra/cdk/settleguard_infra`:
 | `settleguard-dev-alerts` | The topic for the alerts, with the email address | |
 | `settleguard-dev-storage` | The table | |
 | `settleguard-dev-post-parts` | The function, its role and log group, the parts queue, its dead-letter queue and the alarm | The table and the alert topic |
-| `settleguard-dev-record-events` | The same, with the events queue | The table, the parts queue and the alert topic |
+| `settleguard-dev-record-events` | The same, with the events queue. Also the daily schedule and its role | The table, the parts queue and the alert topic |
 | `settleguard-dev-split-files` | The same, with the files queue. Also the inbox, and the function that empties it when the stack is deleted | The events queue, its dead-letter queue and the alert topic |
 
 A sixth stack, `settleguard-budget`, holds the budget. It is there once for the whole account, and
@@ -200,6 +241,11 @@ table. AWS advises to
 [keep data in a separate stack](https://docs.aws.amazon.com/cdk/v2/guide/best-practices.html#best-practices-apps-separate),
 which can then be protected when the rest is deleted. The alerts are apart because every function
 has an alarm that uses the topic.
+
+The daily schedule is in the stack of `record-events`, with the queue that it writes to. Its role
+may only send to that queue and to its dead-letter queue. Rejected: a stack of its own, which would
+import the queues of another one. Also rejected: the `Schedule` of the CDK, whose role gets more
+than the right to send.
 
 The inbox is not with the table. The bucket names the queue, and the function names the bucket, so
 in two stacks they would wait for each other, which the CDK refuses.

@@ -4,10 +4,14 @@ The stacks ran on AWS on 2026-12-31, in `eu-north-1`, and passed the check with 
 200,000 rows. The [results](benchmarks/milestone-2.md#results-on-aws) show times, conflicts,
 throttling and cost. Costs, times and rates on this page are estimates unless they say otherwise.
 
+Those runs were made before [late payments](#late-payments). The daily schedule, the limited right
+to delete and the late payouts of the check have not run on AWS.
+
 Deploying is the decision of the project owner, and so is every step of the first run. Nothing in
 the tests or in CI deploys.
 
 - [What it creates](#what-it-creates)
+- [Late payments](#late-payments)
 - [What it costs](#what-it-costs)
 - [Before you start](#before-you-start)
 - [First run](#first-run)
@@ -29,6 +33,9 @@ resources that is created and deleted as one. The code is in `infra/cdk`:
 | `settleguard-dev-post-parts`, `settleguard-dev-record-events`, `settleguard-dev-split-files` | One Lambda function each, with its SQS queue, a dead-letter queue, an alarm and a log. The last one also has the S3 bucket for files, and a function of the CDK that empties it when the stack is deleted |
 | `settleguard-budget` | A monthly budget that sends an email when the account spends more than expected. In `eu-north-1` a command makes the budget instead, see [step 2](#2-set-up-the-budget) |
 
+`settleguard-dev-record-events` also holds a schedule, `settleguard-dev-daily-message`, with a role
+that may only send to its events queue and that queue's dead-letter queue.
+
 A dead-letter queue holds messages that could not be processed. The [README](../README.md#on-aws)
 shows how the parts work together, and the page about the
 [architecture](architecture.md#stacks-on-aws) says why they are divided like this.
@@ -36,6 +43,68 @@ shows how the parts work together, and the page about the
 The first five are the system. All names in it start with `settleguard-` and the environment. `dev`
 is the only one so far, and the commands below use it. `"settleguard-dev-*"` stands for all five
 stacks: keep the quotation marks, or the terminal looks for files with such names.
+
+## Late payments
+
+A captured payment without a row waits for it. At 06:00 UTC the schedule sends a day message to the
+events queue. `record-events` stores the date and sends 16 messages to the parts queue, one for each
+section of the waiting list. `post-parts` then flags the payments whose window is dated 7 days or
+more before that day. A row that comes later still settles the payment.
+
+**How long a payment waits** is a setting, from 1 to 365 days. For another number than 7, add
+`-c waiting_days=<days>` to `cdk deploy`, **now and every time you deploy**. A deploy without it goes
+back to 7. A new value applies to every payment that is flagged from then on, and takes back nothing.
+
+**The schedule** keeps the default retries of EventBridge Scheduler, for up to 24 hours. A day
+message that comes late or twice changes nothing, and the next one makes up for a missed day. A
+schedule cannot be tagged, so the search by tag of `leftovers` does not list it. It is deleted with
+its stack.
+
+### The right to delete
+
+A payment leaves the waiting list by a delete, so `post-parts` may delete items whose keys begin
+with `WAITING#`, and no others. This is documented by AWS, and not yet tried there. The
+[page about conditions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html)
+says under `dynamodb:LeadingKeys`: "For `TransactGetItems` and `TransactWriteItems`, DynamoDB
+authorizes each item in the transaction separately. The authorization uses the action for that item
+(...) and the partition key value of that item."
+
+If it does not work, the log of `post-parts` shows `AccessDeniedException` for
+`dynamodb:DeleteItem`, and no transaction that takes a payment off the list writes anything. The
+[check with 1,000 rows](#4-check-it-with-1000-rows) shows it first. Then change the condition in
+`infra/cdk/settleguard_infra/post_parts.py`, deploy again and
+[send the dead letters back](#dead-letters).
+
+### No day message arrives
+
+This shows the latest day that has arrived. It is `None` if there was none:
+
+```sh
+aws dynamodb get-item --table-name settleguard-dev-ledger \
+  --key '{"pk": {"S": "CALENDAR"}, "sk": {"S": "CALENDAR"}}' \
+  --query Item.latest_day.S --output text
+```
+
+If it is more than a day old, look at these:
+
+- The schedule: `aws scheduler get-schedule --name settleguard-dev-daily-message` should show the
+  state `ENABLED`.
+- The [dead letters](#dead-letters) of the events queue. A message that the schedule could not send
+  lands there, with the attributes `ERROR_CODE` and `ERROR_MESSAGE`, as
+  [AWS documents](https://docs.aws.amazon.com/scheduler/latest/UserGuide/configuring-schedule-dlq.html).
+- The logs of `settleguard-dev-record-events` and `settleguard-dev-post-parts`.
+
+### A date far in the future
+
+The stored date never goes back. A day message with a date far in the future, from anyone who can
+write to the inbox, flags every waiting payment. Later windows are flagged too, as soon as they are
+posted. No money changes, and a row still settles each payment. To correct it, delete the item. The
+next day message stores the date again. What was flagged stays flagged until its row comes.
+
+```sh
+aws dynamodb delete-item --table-name settleguard-dev-ledger \
+  --key '{"pk": {"S": "CALENDAR"}, "sk": {"S": "CALENDAR"}}'
+```
 
 ## What it costs
 
@@ -53,6 +122,19 @@ the prices of `us-east-1` in December 2026.
 In `eu-north-1`, writes and reads of the table cost about 7% more, and Lambda, SQS and S3 the same.
 That makes about $2.70 for 200,000 rows. The run of 2026-12-31 came to
 [about $2.57](benchmarks/milestone-2.md#cost-of-the-200000-rows), from its measured use.
+
+Late payments add the following, estimated in the
+[design of milestone 3](design/milestone-3-late-payments.md#cost) for `eu-north-1`:
+
+| For 200,000 payments | Extra cost |
+|---|---|
+| Each paid in its own window | Under $0.01 |
+| All paid in a later window | About $0.55 |
+| All overdue | About $1.10 |
+
+Opening or closing an exception is now a transaction, which costs twice a plain write. For the
+16,026 exceptions of the run above that would be about 1 cent more. The day message and its 16
+sections add next to nothing.
 
 A stack that is deployed but idle costs under $2 a month: checking the queues for messages, three
 alarms and storage. It has no servers, and nothing in it has an hourly price.
@@ -284,8 +366,9 @@ step 5, then this step again.
 
 ### 4. Check it with 1,000 rows
 
-This uploads a generated window, shuffled and with repeats. It waits until the window is posted, and
-compares the ledger with the expected one. In the repository root:
+This uploads a generated window, shuffled and with repeats, and waits until it is posted. Then it
+uploads a second small window that pays 10 of the payments that wait, and waits up to 10 minutes for
+it. Last it compares the ledger with the expected one. In the repository root:
 
 ```sh
 uv run python -m entrypoints.aws_check run --rows 1000 --json ~/settleguard-1000.json
@@ -293,27 +376,30 @@ uv run python -m entrypoints.aws_check run --rows 1000 --json ~/settleguard-1000
 
 Expect a few minutes, of which 3 are a fixed wait for the metrics. Progress is printed on the way.
 After a line that names the window, the report should look like this, with your own values for
-`...`:
+`...`. The counts and the estimate are computed from the generator for the default seed, not taken
+from a run:
 
 ```
 parts posted    ok (1 of 1 after ... s)
 dead letters    ok (none)
-ledger          ok (1,930 entries of 1,930 expected, 91 exceptions of 91)
+late payouts    ok (10 rows in window check-...-late, posted after ... s)
+ledger          ok (1,940 entries of 1,940 expected, 63 exceptions of 63)
 digest          ...
 expected        ...
 trial balance   ok
+waiting list    ok (18 payments of 18 expected)
 
 From CloudWatch, for the whole table during the run:
 conflicts       ...
 throttled       ...
 write units     ..., or $... for writes alone at the price of us-east-1
 
-Estimate, not measured: 15,692 write units, or $0.0098 at the price of us-east-1. The figures of the design, without conflicts.
+Estimate, not measured: 15,848 write units, or $0.0099 at the price of us-east-1. The figures of the design, without conflicts.
 
 Result: passed
 ```
 
-In `eu-north-1` the report uses the price of that Region, and the estimate is $0.0105. It knows no
+In `eu-north-1` the report uses the price of that Region, and the estimate is $0.0106. It knows no
 other prices, so elsewhere it uses that of `us-east-1` and says so.
 
 The two digests must be equal. `echo $?` right after the command shows its exit status:
@@ -321,11 +407,22 @@ The two digests must be equal. `echo $?` right after the command shows its exit 
 | Status | Meaning | Do this |
 |---|---|---|
 | 0 | Passed | Go on |
-| 1 | Failed: a wrong ledger, a dead letter, or not posted before the timeout | Read the line that says `FAILED`. For a dead letter, see [Dead letters](#dead-letters) |
+| 1 | Failed: a wrong ledger or waiting list, a dead letter, or a window not posted in time | Read the line that says `FAILED`. For a dead letter, see [Dead letters](#dead-letters) |
 | 2 | Could not run, or lost AWS on the way | Read the last line. After an upload, the window may still be posted: see [Watch a window](#watch-a-window) |
 
 Run one check at a time on a stack, because the write units are counted for the whole table. The
 check refuses to start while a dead-letter queue is not empty.
+
+**If the late payouts are not posted**, the line says why if it can, and the log of `post-parts` tells
+more. A refused [right to delete](#the-right-to-delete) looks like this. The report may still say
+`dead letters    ok (none)`, which is true at that moment: the message is hidden in the parts queue,
+and reaches the dead letters, with the alarm, after 5 attempts, about 2.5 hours later.
+
+If there are dead letters, the report shows the `reason` of up to 10 messages per queue. Reading them
+needs `sqs:ReceiveMessage` for you, which the administrator rights include.
+
+With `-c waiting_days=1`, a run that goes on past 06:00 UTC of the next day can see its waiting
+payments flagged, and fail.
 
 **If you stop here, also after a failed check, do step 5.** Otherwise the stack stays and keeps
 costing a little.
@@ -378,9 +475,9 @@ Do step 3 again, including the confirmation of the alerts. Then, in the reposito
 uv run python -m entrypoints.aws_check run --rows 200000 --json ~/settleguard-200000.json
 ```
 
-On 2026-12-31 the window was posted after 36 minutes, and the whole check took 43. It can take
-longer even if all is well, so the check waits up to 180 minutes. Change that with
-`--timeout-minutes <minutes>`. Keep the computer awake. If the check stops, the stack still finishes
+On 2026-12-31, before late payments, the window was posted after 36 minutes, and the whole check
+took 43. It can take longer even if all is well, so the check waits up to 180 minutes. Change that
+with `--timeout-minutes <minutes>`. Keep the computer awake. If the check stops, the stack still finishes
 the window.
 
 Then do step 5 again. The results of both runs belong in
@@ -408,7 +505,7 @@ A file holds one event per line. This one is a complete window with one payment.
 ```json
 {"type": "payment_captured", "event_id": "demo-1-capture", "window_id": "demo-1", "payment_ref": "PAY-0000000001-95", "amount_minor": 1250, "currency": "EUR", "expected_fee_minor": 66}
 {"type": "settlement_row", "event_id": "demo-1-row", "window_id": "demo-1", "payment_ref": "PAY-0000000001-95", "gross_minor": 1250, "fee_minor": 66, "net_minor": 1184, "currency": "EUR"}
-{"type": "window_closed", "event_id": "demo-1-close", "window_id": "demo-1", "expected_captures": 1, "expected_rows": 1}
+{"type": "window_closed", "event_id": "demo-1-close", "window_id": "demo-1", "expected_captures": 1, "expected_rows": 1, "window_date": "2027-01-01"}
 ```
 
 In the folder of the file:
@@ -421,6 +518,8 @@ It should say `upload:` and the two names. Rules for files:
 
 - The name starts with `inbox/` and ends with `.jsonl`, in lower case. **Any other file is ignored
   without a message.**
+- The close event gives the date of the window, as `YYYY-MM-DD`. Without it, it goes to the
+  dead letters.
 - **Every file needs a new name.** If a file is replaced before it was read, its old events are
   lost.
 - A window can be split over any number of files, in any order. Repeated events do no harm.
@@ -478,7 +577,8 @@ This shows up to 10 messages and hides them for 30 seconds. There are two kinds:
   with `still waiting for facts`, the window misses events. For any other reason, trying again does
   not help. A line that could not be sent also has the `file` and the `line`.
 - Without `reason`: the function failed 5 times, and SQS moved the message. The cause is in the log
-  of the function.
+  of the function. A message with `ERROR_CODE` is one that the
+  [schedule could not send](#no-day-message-arrives).
 
 **2. Remove the cause.** For a window that misses events, upload them in a new file. For a bad line,
 upload the corrected line in a new file.
@@ -493,8 +593,8 @@ aws sqs start-message-move-task \
   --destination-arn "$(queue_arn EventsQueueUrl)"
 ```
 
-For parts, use `PartsDeadLettersUrl` and `PartsQueueUrl`. Only SQS puts messages in the queue for
-files, so there the destination can be left out:
+For parts and for sections of the waiting list, use `PartsDeadLettersUrl` and `PartsQueueUrl`. Only
+SQS puts messages in the queue for files, so there the destination can be left out:
 
 ```sh
 aws sqs start-message-move-task --source-arn "$(queue_arn FilesDeadLettersUrl)"
@@ -523,8 +623,9 @@ These times follow from the settings of the stack. A window can be healthy and s
 | So a window closes after its last event | Within about 15 minutes |
 | A window that stays incomplete goes to the dead-letter queue | After about 24 hours |
 | A failed event is tried again | After 6 minutes |
-| A failed file or part is tried again | After 30 minutes |
-| A message that keeps failing goes to the dead-letter queue | After 5 attempts: about 30 minutes for events, 2.5 hours for files and parts |
+| A failed file, part or section is tried again | After 30 minutes |
+| A message that keeps failing goes to the dead-letter queue | After 5 attempts: about 30 minutes for events, 2.5 hours for files, parts and sections |
+| A payment without a row is flagged | With the first day message that is 7 days or more after the date of its window |
 
 ## What stays after teardown
 
@@ -568,4 +669,7 @@ and ends with the account number and the Region.
 | `You must wait 60 seconds after deleting a queue` | The stacks were deleted just before, and the new queues have the same names | Wait a minute, and deploy again |
 | `AccessDenied` for a file in the log of `settleguard-dev-split-files` | The file no longer exists. The function may not list the bucket, so S3 does not say that it is missing. | Upload it under a new name |
 | No alarm email, although a dead-letter queue is not empty | The subscription was not confirmed, or an email was already sent for this queue | See step 3 of the [first run](#3-deploy-the-system) |
+| Payments stay waiting for more than 7 days | No day message arrives | See [No day message arrives](#no-day-message-arrives) |
+| New windows are flagged as soon as they are posted | The stored date is far in the future, or the window is dated 7 days back or more | See [A date far in the future](#a-date-far-in-the-future) |
+| `waiting_days must be ...` from a `cdk` command | The number is not from 1 to 365, or not written in digits | Correct `-c waiting_days=` |
 | The check says that a dead-letter queue was not empty | Messages of an earlier run | See [Dead letters](#dead-letters) |

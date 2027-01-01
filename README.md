@@ -4,7 +4,8 @@
 [![Security](https://github.com/KaramHassoun1/settleguard-payment-reconciliation/actions/workflows/security.yml/badge.svg)](https://github.com/KaramHassoun1/settleguard-payment-reconciliation/actions/workflows/security.yml)
 
 SettleGuard reconciles a payment provider's settlement rows against a double-entry ledger. It is
-built so that redelivered, reordered and interrupted processing does not post a payment twice.
+built so that redelivered, reordered and interrupted processing does not post a payment twice. A
+payment can be paid out days after the sale, and is then settled when its row arrives.
 
 The same core runs in two ways: as a worker on one machine, and as a stack on AWS that takes files
 from S3 and posts them with Lambda. On AWS it posted 200,000 rows without a double or missing entry,
@@ -14,15 +15,25 @@ DynamoDB Local. The data is synthetic, and there is no LLM yet.
 ## What it does
 
 A reconciliation window holds two kinds of fact: payments captured in our own books, and settlement
-rows claimed by the provider. A close event says how many of each to expect.
+rows claimed by the provider. A close event gives the date of the window and says how many of each
+to expect.
 
 1. Every capture and row is stored once, as it arrives, in any order.
 2. When the close event finds all of them, the window is frozen.
-3. A pure function matches rows to captures.
-4. Each captured payment with a unique reference gets a journal entry, and each clean match gets a
-   settlement entry.
-5. Everything else becomes an exception with a reason code and the IDs of the events behind it,
-   such as `amount_mismatch`, `duplicate_row` or `garbled_reference`.
+3. A pure function compares the rows with the captures.
+4. Each captured payment with a unique reference gets a journal entry. A row that fits its payment
+   gets a settlement entry, whether the sale is in this window or in another one.
+5. A row or capture that does not fit becomes an exception with a reason code and the IDs of the
+   events behind it, such as `amount_mismatch`, `duplicate_row` or `garbled_reference`.
+
+A provider often pays days after the sale. A payment without a row is not an exception: it waits.
+Take a sale of €100 in the window of 1 January. A row in the window of 3 January settles it. If no
+row has come when the system learns that it is 8 January, the sale becomes a
+`missing_in_settlement` exception. A row after that still settles it and closes the exception. The
+7 days are a setting. The date comes from a daily message, which a schedule sends on AWS.
+
+A row can also come before its sale. It is a `missing_in_ledger` exception until the sale arrives.
+Then the exception is closed and the row is compared with the sale.
 
 Money is integer minor units. A journal entry whose debits and credits differ cannot be
 constructed.
@@ -57,21 +68,28 @@ To deploy the stack on AWS, follow [docs/aws.md](docs/aws.md). It costs money.
 | The templates of the AWS stacks keep the rules on cost, safety and teardown | `uv run pytest tests/infra` |
 | 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000` |
 | 200,000 rows go through the stacks on AWS, reordered and with repeats, and give the expected ledger | `uv run python -m entrypoints.aws_check run --rows 200000`, after [deploying](docs/aws.md). It costs about $2.60 |
+| Windows and days in any order, repeated, give one result, also for late payments | `uv run pytest tests/proofs/test_replay_history.py` |
+| A Lambda handler killed in the middle of a late payment leaves nothing undone | `uv run pytest tests/proofs/test_crash_late_payments.py` |
+| 200,000 late payments are settled, and 200,000 overdue ones are flagged | `uv run python -m entrypoints.bench --post-rows 20 --facts-per-part 10000 --late-payments 200000` |
 
-"Same ledger" means an equal hash over every journal entry, payment status and exception.
+"Same ledger" means an equal hash over every journal entry, payment status and open exception. The
+tests of late payments also compare which payments wait. They name [two
+cases](docs/design/milestone-3-late-payments.md#the-same-result) in which the order can be seen.
 
 **Replay.** Ten shuffles of a 60-row window, each with 30 extra deliveries, go into ten empty
 ledgers and give one hash. Once each window has closed, 30 repeated facts and the close event are
 delivered again, and the hash stays the same. Ten shuffles of two interleaved windows also give one
 hash, and ten replays into a single ledger leave its hash unchanged. Hypothesis also searches
 for two orderings of small, awkward windows that disagree: 300 examples in memory and 25 on DynamoDB
-Local.
+Local. For late payments, ten shuffles of 5 windows and their day messages give one result, which
+equals an answer key, and ten replays into one ledger change nothing. Hypothesis compares small
+histories with a simple model of the rules that shares no code with the system.
 
 **Pipeline.** A 60-row window, with a quarter of its events repeated, goes through the three real
 Lambda handlers as three files. A simulated queue between them reorders, repeats and redelivers
 messages. Ten random runs in memory and three on DynamoDB Local give the hash of a window closed in
 one go. The hash also stays the same if writes to the ledger or messages to a queue fail now and
-then.
+then. Five windows and their day messages go through the handlers too, and give their answer key.
 
 **Crash.** A real worker process is killed with SIGKILL before a ledger write, after a ledger write,
 and before acknowledging a message, at the first, seventh and last occurrence of each, and also
@@ -79,12 +97,16 @@ three times in a row. No exception handler or cleanup runs. After a restart the 
 a run that was never killed. The Lambda handlers are killed in the same way: around ledger writes,
 before a part is recorded as posted, and while a close event is sending its parts. These runs use a
 30-row window and one posting thread, so that the kill lands at the same place every time. The
-database and the queue files stay up: this is a crash of the worker, not of the storage.
+database and the queue files stay up: this is a crash of the worker, not of the storage. For late
+payments, a handler is killed between two writes that belong together, and at points all over a
+history of windows and days.
 
 **Contention.** On AWS, two transactions that touch the same item at the same time conflict, and one
 is cancelled. DynamoDB Local never does that, so the tests put a client in front of it that imitates
 the rule. Twenty threads then record one window, a window closes while its facts are redelivered
-without a pause, and two workers post the same part at once.
+without a pause, and two workers post the same part at once. Two workers also meet at the same
+payments: a sale and its payout at the same moment, two payouts for one sale, and a day message
+while its payments are being settled.
 
 **Benchmark.** See [Measured results](#measured-results).
 
@@ -102,22 +124,27 @@ flowchart TD
     M -->|"captures and clean matches"| T["Conditional transaction"]
     T --> L[("Ledger")]
     M -->|"exceptions"| E[("Exceptions")]
+    W -->|"day message: flag what is overdue"| T
     W -->|"message that can never succeed"| D["Dead-letter list"]
 ```
 
 This is the local worker. [On AWS](#on-aws) the same steps are spread over three functions. Facts,
-ledger and exceptions share one DynamoDB table. The tests feed the worker through the queue. The
-benchmark calls the same use cases directly, without the queue.
+ledger, exceptions and what late payments need share one DynamoDB table. The tests feed the worker
+through the queue. The benchmark calls the same use cases directly, without the queue.
 
 **Record first, match at close.** Matching as events arrive would make the journal depend on their
-order. Here nothing posts until the set of facts is complete and frozen, and the matcher's result
-depends only on that set. Freezing is atomic: storing a fact and closing the window are conditional
+order. Here nothing posts until the set of facts of a window is complete and frozen, and the
+matcher's result for a window depends only on that set. Freezing is atomic: storing a fact and closing the window are conditional
 transactions on the same items, so a fact is either in before the close or rejected.
 
-**Posting.** One transaction writes the journal entry, only if its ID is absent, and moves the
-payment from absent to `CAPTURED`, or from `CAPTURED` to `SETTLED`. Entry IDs are
-`capture:<payment_ref>` and `settle:<payment_ref>`. A retry that finds an identical entry reports
-success. A different entry under the same ID stops with an error. So a close that was interrupted
+**One card for each payment.** It holds what was sold and how far the payment is: `CAPTURED` or
+`SETTLED`, waiting or overdue. Windows that bring the sale and the row of a payment meet at this
+card, in any order and also at the same moment.
+
+**Posting.** One transaction writes the card, only if it is still as it was read, and the journal
+entry, only if its ID is absent. Entry IDs are `capture:<payment_ref>` and `settle:<payment_ref>`,
+so a payment can be settled only once. A retry finds on the card what was done and does not do it
+again. An entry that the card does not know of stops with an error. So a close that was interrupted
 can simply run again.
 
 **Why DynamoDB's request token is not enough.** `TransactWriteItems` accepts a
@@ -136,22 +163,25 @@ flowchart TD
     R -->|"capture or row"| F[("Facts")]
     R -->|"close event, facts missing: wait"| EQ
     R -->|"close event, all facts stored: freeze the window, one message per part"| PQ["Parts queue"]
+    D["Daily schedule"] -->|"day message"| EQ
+    R -->|"day message: one message per section of the waiting list"| PQ
     PQ --> P["PostParts"]
     F --> P
     P -->|"captures and clean matches"| L[("Ledger")]
-    P -->|"everything else"| E[("Exceptions")]
+    P -->|"what does not fit, and what is overdue"| E[("Exceptions")]
 ```
 
 `SplitFiles`, `RecordEvents` and `PostParts` are Lambda functions: code that AWS runs when a message
 arrives. S3 stores the files, and SQS queues carry the messages. No function runs while there is no
-work. Each function has a stack of its own, with its queue. The table has another, and so do the
+work. Once a day a schedule sends the date, so that payments which have waited too long are flagged.
+The waiting payments are on a list in the table, in 16 sections. Each function has a stack of its own, with its queue. The table has another, and so do the
 alerts. All names start with the environment, such as `settleguard-dev-ledger` for the table.
 
 **Posting in parts.** One call of `PostParts` may take 5 minutes, so a window is posted in parts of
-about 10,000 facts. A payment belongs to a part by a hash of its reference. The matcher decides each
-payment from the events with its reference and nothing else, so matching the parts gives the same
-result as matching the window. A part that is interrupted or delivered twice finds its earlier
-entries and continues.
+about 10,000 facts. A payment belongs to a part by a hash of its reference. Each payment is decided
+from the window's events with its reference and from its own card, so posting the parts gives the
+same result as posting the window. A part that is interrupted or delivered twice finds what is done
+and continues.
 
 **Many writers.** Every new fact checks one of 99 gate items of its window, and closing the window
 writes all of them. More gates mean fewer conflicts between facts that arrive together. Conflicts
@@ -162,7 +192,8 @@ succeed or has failed 5 times, and an alarm that sends an email. One bad message
 the others, except that its window waits if a fact is missing.
 
 The reasons behind these choices are in the
-[design of milestone 2](docs/design/milestone-2-aws-ingestion.md), and those for the stacks in
+[design of milestone 2](docs/design/milestone-2-aws-ingestion.md) and, for late payments, in the
+[design of milestone 3](docs/design/milestone-3-late-payments.md), and those for the stacks in
 [docs/architecture.md](docs/architecture.md#stacks-on-aws). For deployment, cost and operation see
 [docs/aws.md](docs/aws.md).
 
@@ -183,10 +214,10 @@ imports `boto3`, `botocore` or `sqlite3`, if a module of `entrypoints` imports a
 being listed for it in `pyproject.toml`, or if one Lambda function imports the code of another.
 
 Each use case is a class that is given the interfaces it needs and no others. They are defined in
-`application/ports.py`, one for each role, such as `JournalWriter` or `FactReader`. Rules such as "a
+`application/ports.py`, one for each role, such as `PaymentCards` or `FactReader`. Rules such as "a
 late fact is rejected" live in the use cases, not in the database code. The tests in
-`tests/contract` run against each implementation of the fact store, the ledger and the queue,
-including the in-memory ones used by fast tests. A replacement adapter has to pass the same tests.
+`tests/contract` run against each implementation of the fact store, the ledger with its cards, the
+calendar and the queue, including the in-memory ones used by fast tests. A replacement adapter has to pass the same tests.
 The SQS and S3 adapters are tested against `moto`, which imitates both inside the test process.
 
 The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
@@ -216,7 +247,7 @@ not run there, because shared machines give unreliable timings.
 ### On AWS
 
 One run with 200,000 rows on 2026-12-31, in `eu-north-1`. The events were uploaded in random order,
-and 5% of them twice.
+and 5% of them twice. It was made before late payments were built, which have not run on AWS.
 
 | | Result |
 |---|---|
@@ -233,8 +264,8 @@ The timeline, the limits and the cost in detail are in
 
 ### On one machine
 
-Not a measure of AWS throughput. One run with 200,000 rows, posted in parts, on an
-Apple M3 Max (14 CPUs), Python 3.13.18, DynamoDB Local 3.3.2:
+Not a measure of AWS throughput. One run with 200,000 rows, posted in parts, before late payments
+were built, on an Apple M3 Max (14 CPUs), Python 3.13.18, DynamoDB Local 3.3.2:
 
 | Stage | Rows | Handled | Seconds | Rate |
 |---|---|---|---|---|
@@ -263,27 +294,33 @@ Late payments are measured in [their own benchmark](docs/benchmarks/milestone-3-
 - **Real conflicts.** DynamoDB Local never raises them. The imitation follows the AWS documentation
   and was not compared with AWS.
 - **Time limits, memory and permissions.** No test runs a handler inside Lambda. The tests check
-  what the role of each function allows, but nothing enforces it.
+  what the role of each function allows, but nothing enforces it. Among these is the limited right to
+  delete, which takes a payment off the waiting list.
+- **The daily schedule.** No test runs it.
 
-`python -m entrypoints.aws_check` sends a window through a deployed stack, compares the
-ledger with the expected one, and reports the time, conflicts, throttling and write units. Its
-results are [above](#on-aws). It is run by hand, because it needs deployed stacks and costs money.
+`python -m entrypoints.aws_check run` sends a window through a deployed stack, then a second small
+one with late payouts. It compares the ledger with the expected one, and reports the time,
+conflicts, throttling and write units. The results [above](#on-aws) are from its first version,
+without late payouts. It is run by hand, because it needs deployed stacks and costs money.
 
 ## Known limits
 
 - **Refunds and chargebacks** are not handled. A negative row is reported as an exception. A refund
-  line that shares the original row's reference makes the two rows differ, so the group becomes one
-  `duplicate_row` and the original payment is not settled.
-- **Cross-window settlement** is not handled. A payment captured in one window and settled in
-  another is an exception in both.
+  line that shares the original row's reference in the same window makes the two rows differ, so the
+  group becomes one `duplicate_row` and the original payment is not settled. In a later window it is
+  an `amount_mismatch`.
+- **Partial payouts** are not added up. Two rows of €50 for a sale of €100 are exceptions, and the
+  payment is not settled.
+- **Late payments have not run on AWS.**
 - **Completion relies on declared counts.** If a close event declares too few facts, whichever
   arrives after the window closes is dead-lettered, so which one is left out depends on arrival
   order. If it declares too many, the window never closes. On AWS its close event is dead-lettered
   after about 24 hours. More stored facts than declared stops the window with nothing posted.
-- **A payment reference reused across windows** for a different payment stops the second window when
-  it tries to post it. Entries already posted for that window stay, its exceptions are not stored,
-  its close event is dead-lettered, and which window wins depends on which closed first. On AWS only
-  the part that holds the payment stops and is dead-lettered. The other parts are posted.
+- **A payment reference reused across windows** for a second sale is a `duplicate_capture`, and the
+  rest of that window is posted. The first sale processed is the one in the ledger, so if the two
+  amounts differ, the ledger depends on the order. Correcting it would need reversing entries, which
+  are not built. Likewise, of two correct rows in different windows, the first processed settles the
+  payment.
 - **Reused event IDs.** The order guarantee covers identical redeliveries. If two different facts
   in one window share an event ID, the first to arrive is kept and the second is dead-lettered.
   Event IDs are not checked across windows.
@@ -300,9 +337,14 @@ results are [above](#on-aws). It is run by hand, because it needs deployed stack
   minutes, estimated at about a million lines.
 - **Window size.** Designed for 200,000 rows, and tested at that size but not beyond. Every
   part reads through the whole window, so reads grow with the square of its size. All events that
-  share a reference are in one part, which must be posted within 5 minutes.
-- **Trust.** Anyone who can write to the inbox can add captures as well as rows.
-- **Exceptions are stored, not resolved.** Nothing acts on them yet.
+  share a reference are in one part, which must be posted within 5 minutes. The rows of one
+  reference are posted one after the other. So thousands of rows for one unknown payment can exceed
+  that time. The part is then dead-lettered with some exceptions missing, and no money is affected.
+- **Trust.** Anyone who can write to the inbox can add captures as well as rows, and day messages. A
+  date far in the future flags the waiting payments, and later windows too, until the stored date is
+  [corrected by hand](docs/aws.md#a-date-far-in-the-future).
+- **Exceptions are stored, not resolved.** The system closes `missing_in_settlement` and
+  `missing_in_ledger` itself when what was missing arrives. Nothing acts on the others yet.
 - **Ledger reads scan the whole table.** They serve tests and checks, not production queries.
 
 ## Milestones
@@ -311,12 +353,13 @@ results are [above](#on-aws). It is run by hand, because it needs deployed stack
 |---|---|---|
 | 1 | Local core: matching, ledger, replay and crash proofs, benchmark | Built |
 | 2 | AWS ingestion and posting with CDK | Built, and run on AWS |
-| 3 | Payments that settle in a later window. Exception handling with Amazon Bedrock, a policy check and human approval | Not built |
+| 3 | Payments that settle in a later window. Exception handling with Amazon Bedrock, a policy check and human approval | Late payments: built, not yet run on AWS. Exception handling: not built |
 | 4 | Settlement reports of Stripe and PayPal, with refunds, tested on sample files in their published formats | Not built |
 | 5 | LLM evaluation, failure drills, dashboards | Not built |
 
-The designs are in [docs/design/milestone-1-local-core.md](docs/design/milestone-1-local-core.md)
-and [docs/design/milestone-2-aws-ingestion.md](docs/design/milestone-2-aws-ingestion.md).
+The designs are in [docs/design/milestone-1-local-core.md](docs/design/milestone-1-local-core.md),
+[docs/design/milestone-2-aws-ingestion.md](docs/design/milestone-2-aws-ingestion.md) and
+[docs/design/milestone-3-late-payments.md](docs/design/milestone-3-late-payments.md).
 
 ## License
 
