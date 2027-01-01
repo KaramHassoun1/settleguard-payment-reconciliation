@@ -1,4 +1,5 @@
 """Files that go through the three real handlers give the ledger that `CloseWindow` gives.
+Those of a history, with its day messages, give its answer key.
 
 The queues between the handlers reorder, repeat and redeliver messages. The seed in a test's name
 decides every random choice. In memory that repeats a run exactly, while on DynamoDB the handlers
@@ -248,7 +249,8 @@ def test_the_files_of_a_history_give_its_answer_key(
     result = result_of(run.ledger, HISTORY.events())
     assert (result.statuses, result.waiting, result.exceptions) == answer_key_of(HISTORY)
     # Else the run would show little: rows came before their sales, and day messages found
-    # payments to flag, because not every window came after every day.
+    # payments to flag, because not every window came after every day. Checked for the seeds in use.
+    # With a few other seeds no day message flags anything, without a fault.
     closed = {closing.exception.reason for closing in run.ledger.closed_exceptions()}
     assert ReasonCode.MISSING_IN_LEDGER in closed
     assert found_overdue
