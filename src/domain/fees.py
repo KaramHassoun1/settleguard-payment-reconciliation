@@ -50,11 +50,8 @@ def find_fit(rows: Mapping[Charge, int]) -> Fit | None:
     A large group is searched in part, but that only chooses one charge. All formulas for that
     charge are then counted on all rows, so those that are equal in the part are told apart.
     """
-    searched = sorted(rows)
-    if len(searched) > MAX_SEARCHED:
-        step = -(-len(searched) // MAX_SEARCHED)  # rounded up
-        searched = searched[::step]
-    likely = _search({charge: rows[charge] for charge in searched})
+    searched = rows if len(rows) <= MAX_SEARCHED else _take_part(rows)
+    likely = _search(searched)
     if likely is None:
         return None
     # The most frequent one, as a rare one could fit by chance.
@@ -69,6 +66,21 @@ def find_fit(rows: Mapping[Charge, int]) -> Fit | None:
     # The counts are equal, so a rival that explains all of these charges explains no others.
     has_equal = any(all(_explains(rival, charge) for charge in charges) for rival in rivals)
     return Fit(charges, None if has_equal else formula)
+
+
+def _take_part(rows: Mapping[Charge, int]) -> dict[Charge, int]:
+    """Take every n-th row, sorted by charge, and count how often each charge was taken.
+
+    Every n-th charge would be wrong: it could leave out a price that most of the rows have.
+    """
+    step = -(-sum(rows.values()) // MAX_SEARCHED)  # rounded up
+    part = {}
+    passed = 0  # rows since the last one that was taken
+    for charge in sorted(rows):
+        taken, passed = divmod(passed + rows[charge], step)
+        if taken:
+            part[charge] = taken
+    return part
 
 
 def _search(rows: Mapping[Charge, int]) -> FeeFormula | None:

@@ -160,45 +160,68 @@ def test_the_order_of_the_rows_changes_nothing(count: int) -> None:
 
 
 def test_a_large_group_is_searched_in_part_and_counted_in_full() -> None:
-    rows = charges(NEW, AMOUNTS)
+    # At 10%, every percentage is tried on every charge that is searched. On all of them that would
+    # take several times as long as the limit below.
+    highest = FeeFormula(1_000, 30)
+    rows = charges(highest, range(10_000, 210_000))
 
     started = time.process_time()  # of this process alone, as other tests run at the same time
     fit = find_fit(rows)
     seconds = time.process_time() - started
 
-    assert fit == Fit(frozenset(rows), NEW)
-    assert len(fit.charges) == 20_000
-    assert seconds < 2
+    assert fit == Fit(frozenset(rows), highest)
+    assert len(fit.charges) == 200_000
+    assert seconds < 4
 
 
-# With this many charges every third is searched, sorted by amount and starting with the first.
+# More different charges than are searched, so every n-th row is taken, sorted by amount.
 MANY_AMOUNTS = range(10_000, 10_000 + 2 * MAX_SEARCHED + 1)
 
 
+def test_a_frequent_price_is_found_among_many_different_charges() -> None:
+    # It is one charge of 10,003, but a third of the rows. Every third charge would leave it out.
+    price = charges(NEW, [200] * MAX_SEARCHED)
+    others = Counter(Charge(amount, -1) for amount in [100, *MANY_AMOUNTS])
+
+    assert find_fit(price + others) == Fit(frozenset(price), None)
+
+
+@pytest.mark.parametrize("frequent", [3_000, 9_000])
+def test_rows_decide_between_a_frequent_price_and_many_different_sales(frequent: int) -> None:
+    # A price of 90.00 with a fee of 10.00. No formula explains both it and one of the 6,000 others,
+    # as their fees are lower although their amounts are higher.
+    price = Counter({Charge(9_000, 1_000): frequent})
+    others = charges(NEW, MANY_AMOUNTS[:6_000])
+
+    fit = find_fit(price + others)
+
+    assert fit == (Fit(frozenset(price), None) if frequent > 6_000 else Fit(frozenset(others), NEW))
+
+
 def test_formulas_that_are_hard_to_tell_apart_in_the_part_are_compared_on_all_rows() -> None:
-    # Of what the part holds, only two charges can be explained: a price of 1.00, which every
-    # percentage explains, and one sale that fits it by chance, with a fixed fee of 0.33.
-    rows = Counter({Charge(100, NEW.fee_of(100)): 5})
-    for place, amount in enumerate(MANY_AMOUNTS, start=1):
-        unexplained = 33 if place == 3 else -1
-        rows[Charge(amount, NEW.fee_of(amount) if place % 3 else unexplained)] = 1
+    # Every third row is taken. Only two of those can be explained: one at a price of 1.00, which
+    # every percentage explains, and one that fits it by chance, with a fixed fee of 0.33.
+    rows = charges(NEW, [100] * 5)
+    for number, amount in enumerate(MANY_AMOUNTS, start=6):
+        unexplained = 33 if number == 6 else -1
+        rows[Charge(amount, NEW.fee_of(amount) if number % 3 else unexplained)] += 1
 
     assert find_fit(rows) == Fit(explained(NEW, rows), NEW)
 
 
 def test_formulas_that_are_equal_on_all_rows_name_none() -> None:
-    prices = charges(NEW, [100, 200] * MAX_SEARCHED)
-    rows = prices + Counter({Charge(amount, -1): 1 for amount in MANY_AMOUNTS})
+    # Every fourth row is taken. That leaves out the one of 2.00, without which more are equal.
+    prices = charges(NEW, [100] * MAX_SEARCHED + [200])
+    rows = prices + Counter(Charge(amount, -1) for amount in MANY_AMOUNTS)
 
     assert find_fit(rows) == Fit(frozenset(prices), None)
 
 
 def test_a_formula_that_explains_only_the_part_is_not_enough() -> None:
-    rows: Counter[Charge] = Counter()
-    for place, amount in enumerate(MANY_AMOUNTS):
-        if place % 3:
-            rows[Charge(amount, -1)] = 3
-        else:
-            rows[Charge(amount, NEW.fee_of(amount))] = 1
+    # Every sixth row is taken, and the formula explains exactly those.
+    rows = Counter(
+        Charge(amount, -1 if number % 6 else NEW.fee_of(amount))
+        for number, amount in enumerate(range(10_000, 10_000 + 5 * MAX_SEARCHED + 1), start=1)
+    )
 
-    assert find_fit(rows) is None  # it explains a seventh of all rows
+    assert find_fit(rows) is None  # a sixth of all rows, and a fifth is needed
