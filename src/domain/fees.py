@@ -3,17 +3,39 @@
 Integer arithmetic only, rounding down.
 """
 
-from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import NamedTuple
 
 # A formula that explains less than this could be there by chance.
 MIN_ROWS = 10
 MIN_SHARE = 5  # a fifth of all rows
 
+# A formula that misses at most this share of the rows of the best one is close to it. That leaves
+# out the few rows which make one of many equal formulas the best by chance.
+MAX_MISSED = 10  # a tenth
+
+# At least this share of the close formulas explain a charge of a group without a name. If one were
+# enough, charges of other formulas would come along. If all had to, low prices would lose some of
+# their own.
+MIN_AGREED = 4  # a quarter
+
+# The charges on which the close formulas differ tell which of them is the real one, if it explains
+# so many. Up to three of ten random errors fitted one formula by chance, and where the fees of two
+# formulas are mixed, a wrong one between them explains some of both.
+MIN_DECIDING = 4
+MIN_DECIDING_SHARE = 2  # a half
+
 # Each percentage is tried on each charge that is searched, so this limits the time of a search.
 MAX_SEARCHED = 5_000
+
+# The formula with the most rows in the part that is searched can have too few of all rows, and the
+# next one enough. Of formulas for different sales, no more than five can have a fifth each. One
+# that does has more than a tenth of the part too, whatever chance does.
+MAX_TRIES = 5
+MIN_LIKELY = 10  # a tenth of the rows in the part
 
 _MAX_BASIS_POINTS = 1_000
 _WHOLE = 10_000  # 100% in basis points
@@ -37,35 +59,106 @@ class Charge(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class Fit:
-    charges: frozenset[Charge]  # those it explains
-    formula: FeeFormula | None  # None if several formulas explain the same charges
+    charges: frozenset[Charge]
+    formula: FeeFormula | None  # None if other formulas explain nearly as much
 
 
 def find_fit(rows: Mapping[Charge, int]) -> Fit | None:
     """Find the formula that explains the most rows. `rows` holds how many rows each charge has.
 
-    With equal counts the lowest percentage wins, then the lowest fixed part. None if the best
-    formula explains fewer than 10 rows or less than a fifth of them.
+    With equal counts the lowest percentage is the best, then the lowest fixed part. None if the
+    best formula explains fewer than 10 rows or less than a fifth of them.
 
-    A large group is searched in part, but that only chooses one charge. All formulas for that
-    charge are then counted on all rows, so those that are equal in the part are told apart.
+    Another formula is close to the best one if it explains at least nine tenths of the same rows.
+    If none is close, the best one has a name, and the charges are those it explains.
+
+    Otherwise the charges decide on which the close formulas differ, which are those that not all of
+    them explain. If one formula explains at least 4 of them and half, only the formulas that
+    explain nine tenths as many stay close. Different charges count here, not rows, as many sales at
+    one other price say no more than one. If a single formula stays, it has a name, and the charges
+    are those it explains. If several do, there is no name, and the charges are those that at least
+    a quarter of them explain.
+
+    All of this is exact for up to 5,000 different charges. Of a larger group, only a part is
+    searched, and then two things can differ. Another formula than the best one can be chosen, one
+    that explains more rows in the part, or none at all if the fees follow a pattern that the part
+    happens to miss. And if the chosen one explains more than 5,000 charges, a part of them decides
+    which formulas are close. The 10 rows, the fifth and the charges in the result are always judged
+    on all rows, and the order of `rows` never matters.
     """
-    searched = rows if len(rows) <= MAX_SEARCHED else _take_part(rows)
-    likely = _search(searched)
-    if likely is None:
+    best = _find_best(rows)
+    if best is None:
         return None
-    # The most frequent one, as a rare one could fit by chance.
-    shared = max(_explained(likely, searched), key=lambda charge: (rows[charge], charge))
+    own = {charge: rows[charge] for charge in _explained(best, rows)}
+    near, close = _find_close(best, own if len(own) <= MAX_SEARCHED else _take_part(own))
+    if len(close) == 1:
+        return Fit(frozenset(own), best)
+    agreeing = _count_agreeing(close, near, rows)
+    differing = [charge for charge in rows if agreeing[charge] < len(close)]
+    left = _told_apart(close, near, differing)
+    if len(left) < len(close):
+        agreeing = _count_agreeing(left, near, rows)
+    charges = (charge for charge, count in agreeing.items() if count * MIN_AGREED >= len(left))
+    return Fit(frozenset(charges), left[0] if len(left) == 1 else None)
 
-    counts = _count_formulas_for(shared, rows)
-    best = max(counts.values())
-    if best < MIN_ROWS or best * MIN_SHARE < sum(rows.values()):
-        return None
-    formula, *rivals = sorted(formula for formula, count in counts.items() if count == best)
-    charges = frozenset(_explained(formula, rows))
-    # The counts are equal, so a rival that explains all of these charges explains no others.
-    has_equal = any(all(_explains(rival, charge) for charge in charges) for rival in rivals)
-    return Fit(charges, None if has_equal else formula)
+
+def _find_best(rows: Mapping[Charge, int]) -> FeeFormula | None:
+    """None if it explains too few rows."""
+    total = sum(rows.values())
+    searched = rows if len(rows) <= MAX_SEARCHED else _take_part(rows)
+    tried: list[Charge] = []
+    for likely in _ranked(_search(searched, -(-sum(searched.values()) // MIN_LIKELY))):
+        if any(_explains(likely, charge) for charge in tried):
+            continue  # it was counted with that charge
+        if len(tried) == MAX_TRIES:
+            break
+        # The most frequent one, as a rare one could fit by chance.
+        shared = max(_explained(likely, searched), key=lambda charge: (rows[charge], charge))
+        tried.append(shared)
+        counts: Counter[FeeFormula] = Counter()
+        for charge, formula in _explanations(_formulas_for(shared), shared.amount_minor, rows):
+            counts[formula] += rows[charge]
+        best = _ranked(counts)[0]
+        if counts[best] >= MIN_ROWS and counts[best] * MIN_SHARE >= total:
+            return best
+    return None
+
+
+def _find_close(best: FeeFormula, own: Mapping[Charge, int]) -> tuple[int, list[FeeFormula]]:
+    """Find the formulas that are close to the best one, itself included, and where they agree.
+
+    `own` holds charges that the best one explains. All close ones give about the same fee for the
+    amount in the result.
+    """
+    total = sum(own.values())
+    may_miss = total // MAX_MISSED
+    near, far = _amounts_without_ends(own, may_miss)
+    # So a close formula gives the same fee as the best one for an amount up to `near`, and for one
+    # from `far` on. Rounding changes each of these four fees by less than 1, so over that distance
+    # the two percentages differ by less than 2 minor units. That leaves few percentages to try.
+    reach = 2 * _WHOLE // (far - near) if far > near else _MAX_BASIS_POINTS
+    percentages = range(
+        max(best.basis_points - reach, 0), min(best.basis_points + reach, _MAX_BASIS_POINTS) + 1
+    )
+    return near, list(_search(own, total - may_miss, percentages))
+
+
+def _count_agreeing(
+    close: Collection[FeeFormula], near: int, charges: Iterable[Charge]
+) -> Counter[Charge]:
+    """Count how many of the formulas explain each charge."""
+    return Counter(charge for charge, _ in _explanations(close, near, charges))
+
+
+def _told_apart(
+    close: list[FeeFormula], near: int, differing: Collection[Charge]
+) -> list[FeeFormula]:
+    """Keep the formulas that explain the most of the charges, or all if even these are too few."""
+    counts = Counter(formula for _, formula in _explanations(close, near, differing))
+    most = max(counts.values(), default=0)
+    if most < MIN_DECIDING or most * MIN_DECIDING_SHARE < len(differing):
+        return close
+    return [formula for formula in close if (most - counts[formula]) * MAX_MISSED <= most]
 
 
 def _take_part(rows: Mapping[Charge, int]) -> dict[Charge, int]:
@@ -83,8 +176,12 @@ def _take_part(rows: Mapping[Charge, int]) -> dict[Charge, int]:
     return part
 
 
-def _search(rows: Mapping[Charge, int]) -> FeeFormula | None:
-    """Try every percentage on every charge. None if all fees are negative."""
+def _search(
+    rows: Mapping[Charge, int],
+    enough: int,
+    percentages: Iterable[int] = range(_MAX_BASIS_POINTS + 1),
+) -> dict[FeeFormula, int]:
+    """Find the formulas that explain at least `enough` rows, and how many each explains."""
     # The charges that allow the highest percentages come first, so the others can be dropped from
     # the end. Real fees are far below 10%, and this saves most of the work.
     left = sorted(
@@ -92,52 +189,82 @@ def _search(rows: Mapping[Charge, int]) -> FeeFormula | None:
         reverse=True,
     )
     rows_left = sum(rows.values())
-    best, most = None, 0
-    for basis_points in range(_MAX_BASIS_POINTS + 1):
+    found: dict[FeeFormula, int] = {}
+    for basis_points in percentages:
         while left and left[-1][0] < basis_points:
             rows_left -= left.pop()[-1]
-        if rows_left <= most:
-            break  # no higher percentage can explain more
+        if not left or rows_left < enough:
+            break  # a higher percentage leaves even fewer
         counts: defaultdict[int, int] = defaultdict(int)  # by fixed part
         for _, amount, fee, count in left:
             counts[fee - amount * basis_points // _WHOLE] += count
-        top = max(counts.values())
-        if top > most:
-            most = top
-            best = FeeFormula(basis_points, min(f for f, count in counts.items() if count == top))
-    return best
+        if max(counts.values()) >= enough:  # much faster than looking at each
+            for fixed, count in counts.items():
+                if count >= enough:
+                    found[FeeFormula(basis_points, fixed)] = count
+    return found
 
 
-def _count_formulas_for(shared: Charge, rows: Mapping[Charge, int]) -> dict[FeeFormula, int]:
-    """Count the rows that each formula explains, for all formulas that explain `shared`.
+def _ranked(counts: Mapping[FeeFormula, int]) -> list[FeeFormula]:
+    """Most rows first, then the lowest percentage, then the lowest fixed part."""
+    return sorted(counts, key=lambda formula: (-counts[formula], formula))
 
-    There is one for each percentage. For another amount, only a few percentages give the
-    difference between the two fees, so a charge is compared with those alone.
-    """
-    fixed_parts = [
-        shared.fee_minor - shared.amount_minor * basis_points // _WHOLE
-        for basis_points in range(_highest_percentage(shared) + 1)
+
+def _formulas_for(charge: Charge) -> list[FeeFormula]:
+    """All formulas that explain the charge, which is one for each percentage."""
+    amount, fee = charge
+    return [
+        FeeFormula(basis_points, fee - amount * basis_points // _WHOLE)
+        for basis_points in range(_highest_percentage(charge) + 1)
     ]
-    counts = [rows[shared]] * len(fixed_parts)
-    for (amount, fee), count in rows.items():
-        gap = amount - shared.amount_minor
-        if gap == 0:
-            continue  # `shared` itself, or another fee for its amount, which none of them gives
-        # Rounding moves the difference between the two fees by less than 1, up or down.
-        extra = fee - shared.fee_minor
-        first, last = sorted(((extra - 1) * _WHOLE // gap, (extra + 1) * _WHOLE // gap))
-        for basis_points in range(max(first, 0), min(last + 1, len(fixed_parts))):
-            if fee - amount * basis_points // _WHOLE == fixed_parts[basis_points]:
-                counts[basis_points] += count
-    return {
-        FeeFormula(basis_points, fixed): count
-        for basis_points, (fixed, count) in enumerate(zip(fixed_parts, counts, strict=True))
-    }
+
+
+def _explanations(
+    formulas: Collection[FeeFormula], near: int, charges: Iterable[Charge]
+) -> Iterator[tuple[Charge, FeeFormula]]:
+    """Give each charge with each of the formulas that explains it.
+
+    No two formulas may have the same percentage. They should give about the same fee for the
+    amount `near`. Then only a few of them can give the fee of another amount, and the charge is
+    compared with those alone.
+    """
+    by_percentage = {formula.basis_points: formula for formula in formulas}
+    lowest, highest = min(by_percentage), max(by_percentage)
+    fees_near = [formula.fee_of(near) for formula in formulas]
+    least, most = min(fees_near), max(fees_near)
+    for charge in charges:
+        amount, fee = charge
+        first, last = lowest, highest
+        if gap := amount - near:
+            # Rounding moves the difference between two fees by less than 1, up or down.
+            ends = ((fee - most - 1) * _WHOLE // gap, (fee - least + 1) * _WHOLE // gap)
+            first, last = max(min(ends), lowest), min(max(ends), highest)
+        elif not least <= fee <= most:
+            continue
+        for basis_points in range(first, last + 1):
+            formula = by_percentage.get(basis_points)
+            if formula and amount * basis_points // _WHOLE + formula.fixed_minor == fee:
+                yield charge, formula
 
 
 def _highest_percentage(charge: Charge) -> int:
     """The highest one that leaves a fixed part of 0 or more. Negative if the fee is."""
     return min(((charge.fee_minor + 1) * _WHOLE - 1) // charge.amount_minor, _MAX_BASIS_POINTS)
+
+
+def _amounts_without_ends(rows: Mapping[Charge, int], left_out: int) -> tuple[int, int]:
+    """The lowest and the highest amount, once that many rows are left out at each end."""
+
+    def first(charges: Sequence[Charge]) -> int:
+        passed = accumulate(rows[charge] for charge in charges)
+        return next(
+            charge.amount_minor
+            for charge, count in zip(charges, passed, strict=True)
+            if count > left_out
+        )
+
+    in_order = sorted(rows)
+    return first(in_order), first(in_order[::-1])
 
 
 def _explained(formula: FeeFormula, charges: Iterable[Charge]) -> list[Charge]:

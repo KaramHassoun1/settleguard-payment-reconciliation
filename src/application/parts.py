@@ -61,9 +61,13 @@ def split(event: WindowClosed, facts_per_part: int = FACTS_PER_PART) -> list[Par
 def all_posted(parts: Collection[Part]) -> bool:
     """Whether these parts of one window are all of it.
 
-    They can be of several splits, if the size of a part was changed in between. The parts of one
-    split do not complete another.
+    Expects the parts of a single window, as `posted_parts` returns them, and raises ValueError for
+    those of more. They can be of several splits, if the size of a part was changed in between. The
+    parts of one split do not complete another.
     """
+    windows = {part.window_id for part in parts}
+    if len(windows) > 1:
+        raise ValueError(f"parts of more than one window: {', '.join(sorted(windows))}")
     found = Counter(part.count for part in set(parts))
     return any(number == count for count, number in found.items())
 

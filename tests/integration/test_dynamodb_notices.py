@@ -39,6 +39,21 @@ def test_notices_are_read_consistently_and_no_more_than_asked_for(table_name: st
     assert reads == [("GetItem", True, None), ("Query", True, 2), ("Query", True, 2)]
 
 
+def test_the_item_with_the_id_is_written_first(table_name: str) -> None:
+    # A repeat is recognised by it. A conflict on the other item could hide that, which DynamoDB
+    # Local never reports, so the request is checked instead.
+    written: list[list[str]] = []
+
+    def record(params: dict[str, Any], **_: Any) -> None:
+        written.append([action["Put"]["Item"]["pk"]["S"] for action in params["TransactItems"]])
+
+    client = make_client()
+    client.meta.events.register("before-parameter-build.dynamodb.TransactWriteItems", record)
+    DynamoNotices(client, table_name).add(NOTICES[0])
+
+    assert written == [["NOTICE#N-0", "NOTICES"]]
+
+
 def test_a_notice_is_not_taken_for_a_part_of_the_ledger(
     client: DynamoDBClient, table_name: str
 ) -> None:
