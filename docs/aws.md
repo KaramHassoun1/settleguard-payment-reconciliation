@@ -358,8 +358,10 @@ If the deployment asks whether the environment has been bootstrapped, do step 1 
 the deployment fails for another reason, it names the resource and the cause. Delete what was
 created with step 5, and try again once the cause is fixed.
 
-**Check the schedule.** After the first deployment, look at `latest_day` once after 06:00 UTC, with
-the command under [No day message arrives](#no-day-message-arrives). It should show that day.
+**Check the schedule.** The first day message comes at the first 06:00 UTC after the deployment. Look
+at `latest_day` once after that, with the command under
+[No day message arrives](#no-day-message-arrives). It should show that day. If you delete the stacks
+before, there is nothing to check.
 
 **Confirm the alerts.** AWS sends a second email, to confirm the subscription to the alarms. Without
 that, no alarm reaches you. This is needed after every new deploy, and within 48 hours. To check:
@@ -591,12 +593,12 @@ This shows up to 10 messages and hides them for 30 seconds. There are two kinds:
 **2. Remove the cause.** For a window that misses events, upload them in a new file. For a bad line,
 upload the corrected line in a new file.
 
-**3. Send them back**, except a message with `ERROR_CODE`, which comes from the schedule. In the
-[example of AWS](https://docs.aws.amazon.com/scheduler/latest/UserGuide/configuring-schedule-dlq.html)
+**3. Send them back.** A message with `ERROR_CODE` comes from the schedule and need not be sent back,
+because the next day message makes up for it. If the command moves it anyway, it ends up here again:
+in the [example of AWS](https://docs.aws.amazon.com/scheduler/latest/UserGuide/configuring-schedule-dlq.html)
 its body is a wrapper with `MessageBody` and `QueueUrl`, and not the day message, and our handler
-sets such a body aside again. The next day message makes up for it. It may stay until it expires
-after the 14 days that the queue keeps messages, but until the queue is empty the alarm sends no
-further email.
+sets such a body aside. It may stay until it expires after the 14 days that the queue keeps messages,
+but until the queue is empty the alarm sends no further email.
 
 The command below moves every message of the queue. Those that can never succeed, such as one from
 the schedule, end up in the dead-letter queue again. SQS does not know where a message came from if
