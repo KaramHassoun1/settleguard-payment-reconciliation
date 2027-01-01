@@ -85,6 +85,57 @@ def test_equal_counts_leave_a_name_if_the_sales_differ() -> None:
     assert find_fit(lower | higher) == Fit(frozenset(lower), FeeFormula(250, 90))
 
 
+@pytest.mark.parametrize("others", [1, 10])
+def test_random_errors_give_one_price_no_name(others: int) -> None:
+    # The first of the others fits "2.94% + 0.46", so that explains one more row than the rest do.
+    price = charges(NEW, [10_000] * 400)
+    chance = charges(FeeFormula(294, 46), [5_723])
+
+    assert find_fit(price + chance + random_errors(others - 1)) == Fit(frozenset(price), None)
+
+
+def test_sales_without_a_name_do_not_take_those_of_another_formula_along() -> None:
+    price = charges(NEW, [10_000] * 400)
+    others = charges(OTHER, AMOUNTS[:300])
+
+    assert find_fit(price + others) == Fit(frozenset(price), None)
+    assert find_fit(others) == Fit(frozenset(others), OTHER)
+
+
+@pytest.mark.parametrize("dearest", [200, 500])
+def test_low_prices_have_no_name_and_stay_together(dearest: int) -> None:
+    # Few of these fees change if the percentage does by 0.01, and no formula close to the best one
+    # explains all of them.
+    rows = charges(NEW, random.Random(4).choices(range(100, dearest + 1), k=400))
+
+    assert find_fit(rows) == Fit(frozenset(rows), None)
+
+
+@pytest.mark.parametrize(("frequent", "is_close"), [(90, True), (89, False)])
+def test_a_formula_is_close_from_nine_tenths_of_the_rows_on(frequent: int, is_close: bool) -> None:
+    # 341 formulas explain the sales of 100.00. Only one of them explains those of 200.00 too.
+    price = charges(NEW, [10_000] * frequent)
+    both = price + charges(NEW, [20_000] * (100 - frequent))
+
+    assert find_fit(both) == (
+        Fit(frozenset(price), None) if is_close else Fit(frozenset(both), NEW)
+    )
+
+
+@pytest.mark.parametrize(("fee", "is_kept"), [(399, True), (400, False)])
+def test_a_sale_belongs_to_a_group_without_a_name_from_a_quarter_on(
+    fee: int, is_kept: bool
+) -> None:
+    # Each percentage up to the fee explains the sales of 100.00, which makes 400 or 401 formulas.
+    # The 100 below 1% give the same fee for 101.00.
+    price = Charge(10_000, fee)
+    dearer = Charge(10_100, fee)
+
+    fit = find_fit({price: 400, dearer: 1})
+
+    assert fit == Fit(frozenset([price, dearer] if is_kept else [price]), None)
+
+
 def test_a_high_percentage_is_found_although_few_fees_reach_it() -> None:
     high = charges(FeeFormula(900, 0), AMOUNTS[:30])
 
@@ -131,6 +182,35 @@ def test_the_search_finds_what_trying_every_formula_finds(rows: Counter[Charge])
     assert find_fit(rows) == by_definition(rows)
 
 
+@pytest.mark.parametrize("seed", range(12))
+def test_groups_of_a_shop_get_what_trying_every_formula_gives_them(seed: int) -> None:
+    rng = random.Random(seed)
+    dearest = rng.choice([200, 500, 2_000, 10_000])
+    prices = rng.choices(range(100, dearest), k=rng.choice([1, 3, 20]))
+    rows = charges(NEW, rng.choices(prices, k=100)) + charges(
+        rng.choice([OTHER, FeeFormula(309, 30)]), rng.choices(range(100, dearest), k=10)
+    )
+    rows += Counter(Charge(rng.randint(100, dearest), rng.randint(0, 60)) for _ in range(5))
+
+    assert find_fit(rows) == by_definition(rows)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        {(250, 36): 10, (383, 40): 10, (60, 31): 1},
+        {(2_518, 84): 20, (1_370, 51): 2, (117, 14): 1},
+        {(274, 37): 2, (33, 30): 1, (328, 39): 20},
+        {(103, 12): 10, (100, 11): 1, (7, 10): 1},
+    ],
+)
+def test_rounding_is_exact_where_it_decides(rows: dict[tuple[int, int], int]) -> None:
+    # In each group, leaving out some formulas that rounding just allows changes the result.
+    counts = Counter({Charge(*charge): count for charge, count in rows.items()})
+
+    assert find_fit(counts) == by_definition(counts)
+
+
 def by_definition(rows: Counter[Charge]) -> Fit | None:
     formulas = {
         FeeFormula(basis_points, fixed)
@@ -139,12 +219,21 @@ def by_definition(rows: Counter[Charge]) -> Fit | None:
         if (fixed := fee - amount * basis_points // 10_000) >= 0
     }
     fits = {formula: explained(formula, rows) for formula in formulas}
-    counts = {formula: sum(rows[charge] for charge in fit) for formula, fit in fits.items()}
-    best = min(formulas, key=lambda formula: (-counts[formula], formula), default=None)
-    if best is None or counts[best] < MIN_ROWS or counts[best] * MIN_SHARE < rows.total():
+
+    def count(charges: Iterable[Charge]) -> int:
+        return sum(rows[charge] for charge in charges)
+
+    best = min(formulas, key=lambda formula: (-count(fits[formula]), formula), default=None)
+    if best is None:
         return None
-    same = [formula for formula, fit in fits.items() if fit == fits[best]]
-    return Fit(fits[best], best if same == [best] else None)
+    own = fits[best]
+    if count(own) < MIN_ROWS or count(own) * MIN_SHARE < rows.total():
+        return None
+    close = [fit for fit in fits.values() if count(fit & own) * 10 >= count(own) * 9]
+    if len(close) == 1:
+        return Fit(own, best)
+    explained_by = Counter(charge for fit in close for charge in fit)
+    return Fit(frozenset(c for c in rows if explained_by[c] * 4 >= len(close)), None)
 
 
 @pytest.mark.parametrize("count", [200, MAX_SEARCHED + 1_000])
@@ -210,11 +299,19 @@ def test_formulas_that_are_hard_to_tell_apart_in_the_part_are_compared_on_all_ro
 
 
 def test_formulas_that_are_equal_on_all_rows_name_none() -> None:
-    # Every fourth row is taken. That leaves out the one of 2.00, without which more are equal.
-    prices = charges(NEW, [100] * MAX_SEARCHED + [200])
+    prices = charges(NEW, [100, 200] * MAX_SEARCHED)
     rows = prices + Counter(Charge(amount, -1) for amount in MANY_AMOUNTS)
 
     assert find_fit(rows) == Fit(frozenset(prices), None)
+
+
+def test_a_name_is_lost_to_close_formulas_in_a_large_group_too() -> None:
+    # The best formula explains all sales, but nine tenths of them have one price.
+    price = charges(NEW, [10_000] * 10 * MAX_SEARCHED)
+    others = charges(NEW, range(20_000, 20_000 + MAX_SEARCHED))
+
+    assert find_fit(price + others) == Fit(frozenset(price), None)
+    assert find_fit(others) == Fit(frozenset(others), NEW)
 
 
 def test_a_formula_that_explains_only_the_part_is_not_enough() -> None:
