@@ -111,6 +111,63 @@ def test_low_prices_have_no_name_and_stay_together(dearest: int) -> None:
     assert find_fit(rows) == Fit(frozenset(rows), None)
 
 
+@pytest.mark.parametrize("errors", [0, 10])
+def test_a_few_sales_at_other_prices_name_the_fee_of_a_frequent_one(errors: int) -> None:
+    rows = charges(NEW, [10_000] * 400 + AMOUNTS[:9])
+
+    assert find_fit(rows + random_errors(errors)) == Fit(frozenset(rows), NEW)
+
+
+@pytest.mark.parametrize(
+    ("others", "errors", "is_named"),
+    [
+        pytest.param(4, 0, True, id="four"),
+        pytest.param(3, 0, False, id="three"),
+        pytest.param(4, 16, True, id="a-fifth"),
+        pytest.param(4, 17, False, id="less-than-a-fifth"),
+    ],
+)
+def test_four_other_sales_and_a_fifth_of_them_are_needed(
+    others: int, errors: int, is_named: bool
+) -> None:
+    price = charges(NEW, [10_000] * 400)
+    same_fee = price + charges(NEW, AMOUNTS[:others])
+    unexplained = Counter(Charge(amount, -1) for amount in AMOUNTS[others : others + errors])
+
+    expected = Fit(frozenset(same_fee), NEW) if is_named else Fit(frozenset(price), None)
+    assert find_fit(same_fee + unexplained) == expected
+
+
+def test_many_sales_at_a_single_other_price_do_not_decide() -> None:
+    # "2.1% + 1.30" explains both prices, as two points always fit a line. But the fees are two.
+    price = charges(NEW, [10_000] * 400)
+    other_fee = charges(OTHER, [30_000] * 20)
+    same_fee = charges(NEW, AMOUNTS[:4])
+
+    assert find_fit(price + other_fee) == Fit(frozenset(price), None)
+    assert find_fit(price + other_fee + same_fee) == Fit(frozenset(price + same_fee), NEW)
+
+
+@pytest.mark.parametrize(("shared", "is_named"), [(9, False), (8, True)])
+def test_a_formula_with_nine_tenths_of_the_other_sales_stays_close(
+    shared: int, is_named: bool
+) -> None:
+    # "3.09% + 0.31" gives the same fee as NEW at 100.00 and at each price in the list, but not at
+    # the ones above 100.00.
+    prices = [4_000, 4_100, 4_200, 4_300, 4_400, 4_550, 4_650, 4_750, 4_850][:shared]
+    dearer = [20_000, 25_000][: 10 - shared]
+    rows = charges(NEW, [10_000] * 400 + prices + dearer)
+
+    assert find_fit(rows) == Fit(frozenset(rows), NEW if is_named else None)
+
+
+def test_other_sales_that_several_formulas_explain_name_none_but_stay() -> None:
+    # Of the 341 formulas for the price, the ten from 3.01% to 3.10% explain the other four too.
+    rows = charges(NEW, [10_000] * 400 + [9_000, 9_100, 9_200, 9_300])
+
+    assert find_fit(rows) == Fit(frozenset(rows), None)
+
+
 @pytest.mark.parametrize(("frequent", "is_close"), [(90, True), (89, False)])
 def test_a_formula_is_close_from_nine_tenths_of_the_rows_on(frequent: int, is_close: bool) -> None:
     # 341 formulas explain the sales of 100.00. Only one of them explains those of 200.00 too.
@@ -177,18 +234,29 @@ _charges = st.builds(
 ) | st.builds(Charge, _amounts, st.integers(-2, 40))
 
 
-@given(st.dictionaries(_charges, st.integers(1, 12), max_size=8).map(Counter))
-def test_the_search_finds_what_trying_every_formula_finds(rows: Counter[Charge]) -> None:
+# In some groups one price is so frequent that the others decide about the name.
+_one_price = st.builds(
+    lambda count: Counter({Charge(10_000, NEW.fee_of(10_000)): count}), st.sampled_from([0, 200])
+)
+
+
+@given(st.dictionaries(_charges, st.integers(1, 12), max_size=8).map(Counter), _one_price)
+def test_the_search_finds_what_trying_every_formula_finds(
+    some: Counter[Charge], one_price: Counter[Charge]
+) -> None:
+    rows = some + one_price
+
     assert find_fit(rows) == by_definition(rows)
 
 
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", range(20))
 def test_groups_of_a_shop_get_what_trying_every_formula_gives_them(seed: int) -> None:
     rng = random.Random(seed)
     dearest = rng.choice([200, 500, 2_000, 10_000])
-    prices = rng.choices(range(100, dearest), k=rng.choice([1, 3, 20]))
-    rows = charges(NEW, rng.choices(prices, k=100)) + charges(
-        rng.choice([OTHER, FeeFormula(309, 30)]), rng.choices(range(100, dearest), k=10)
+    prices = rng.choices(range(100, dearest), k=rng.choice([1, 1, 3, 20]))
+    other_fee = rng.choice([NEW, OTHER, FeeFormula(309, 30)])
+    rows = charges(NEW, rng.choices(prices, k=120)) + charges(
+        other_fee, rng.choices(range(100, dearest), k=10)
     )
     rows += Counter(Charge(rng.randint(100, dearest), rng.randint(0, 60)) for _ in range(5))
 
@@ -229,11 +297,20 @@ def by_definition(rows: Counter[Charge]) -> Fit | None:
     own = fits[best]
     if count(own) < MIN_ROWS or count(own) * MIN_SHARE < rows.total():
         return None
-    close = [fit for fit in fits.values() if count(fit & own) * 10 >= count(own) * 9]
-    if len(close) == 1:
+    close = [f for f, fit in fits.items() if count(fit & own) * 10 >= count(own) * 9]
+    if close == [best]:
         return Fit(own, best)
-    explained_by = Counter(charge for fit in close for charge in fit)
-    return Fit(frozenset(c for c in rows if explained_by[c] * 4 >= len(close)), None)
+
+    def group(formulas: list[FeeFormula]) -> frozenset[Charge]:
+        explained_by = Counter(charge for formula in formulas for charge in fits[formula])
+        return frozenset(c for c in rows if explained_by[c] * 4 >= len(formulas))
+
+    left_out = rows.keys() - group(close)
+    others = {formula: len(fits[formula] & left_out) for formula in close}
+    most = max(others.values())
+    if most >= 4 and most * 5 >= len(left_out):
+        close = [formula for formula in close if others[formula] * 10 >= most * 9]
+    return Fit(group(close), close[0] if len(close) == 1 else None)
 
 
 @pytest.mark.parametrize("count", [200, MAX_SEARCHED + 1_000])
@@ -343,13 +420,14 @@ def test_no_more_charges_are_searched_than_the_limit() -> None:
     assert find_fit(rows) is None
 
 
-def test_a_name_is_lost_to_close_formulas_in_a_large_group_too() -> None:
-    # The best formula explains all sales, but more than nine tenths of them have one price.
+def test_other_prices_name_the_fee_of_a_frequent_one_in_a_large_group_too() -> None:
+    # More than nine tenths of the sales have one price, so hundreds of formulas are close.
     price = charges(NEW, [10_000] * 10 * MAX_SEARCHED)
     others = charges(NEW, range(20_000, 20_000 + MAX_SEARCHED))
+    unexplained = Counter(Charge(amount, -1) for amount in MANY_AMOUNTS)
 
-    assert find_fit(price + others) == Fit(frozenset(price), None)
-    assert find_fit(others) == Fit(frozenset(others), NEW)
+    assert find_fit(price + others + unexplained) == Fit(frozenset(price + others), NEW)
+    assert find_fit(price + unexplained) == Fit(frozenset(price), None)
 
 
 def test_a_formula_that_explains_only_the_part_is_not_enough() -> None:
