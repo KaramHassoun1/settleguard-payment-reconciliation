@@ -40,10 +40,10 @@ from domain.events import (
 from domain.journal import Entry
 from domain.matching import ReasonCode, ReconException
 from domain.refs import is_valid_ref, make_ref
-from entrypoints.aws_check import checks, measure
+from entrypoints.aws_check import checks, measure, watching
 from entrypoints.aws_check import command as command_line
 from entrypoints.aws_check import stack as deployed_stack
-from synthetic.generator import generate
+from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, AnyLedger
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of
 from tests.simulated_aws import Pipeline
@@ -102,6 +102,10 @@ def refusal(code: str, status: int = 400) -> ClientError:
         },
         "Read",
     )
+
+
+def is_late(name: str) -> bool:
+    return name.endswith("-late.jsonl")
 
 
 class Announced:
@@ -256,14 +260,34 @@ class ImitatedStack:
             ("PartsDeadLettersUrl", self.pipeline.parts_dead_letters),
         ):
             for message in queue.receive(len(queue)):
-                self.set_aside(message.body, output)
+                self.set_aside(message.body, output, message.attributes)
 
-    def set_aside(self, body: str, output: str = "EventsDeadLettersUrl") -> None:
+    def set_aside(
+        self,
+        body: str,
+        output: str = "EventsDeadLettersUrl",
+        attributes: Mapping[str, str] | None = None,
+    ) -> None:
         """Put a message in a dead-letter queue."""
-        self.sqs.send_message(QueueUrl=self.urls[output], MessageBody=body)
+        self.sqs.send_message(
+            QueueUrl=self.urls[output],
+            MessageBody=body,
+            MessageAttributes={
+                name: {"DataType": "String", "StringValue": value}
+                for name, value in (attributes or {}).items()
+            },
+        )
+
+    def window_files(self) -> list[list[WindowEvent]]:
+        """The files of the generated windows, without those of late payouts."""
+        return [events for name, events in self.files.items() if not is_late(name)]
 
     def uploaded(self) -> list[WindowEvent]:
-        return [event for events in self.files.values() for event in events]
+        return [event for events in self.window_files() for event in events]
+
+    def late(self) -> list[WindowEvent]:
+        """What was uploaded as late payouts."""
+        return [event for name, events in self.files.items() if is_late(name) for event in events]
 
     def _expect_metrics(
         self, measured: Mapping[str, list[float]], codes: Mapping[str, tuple[str, str]]
@@ -362,7 +386,15 @@ def test_a_correct_pipeline_passes(
     assert report["ledger"]["exceptions"] == len(ledger.exceptions()) > 0
     # The table holds nothing else, so every line of its list is of this window.
     assert report["ledger"]["waiting"] == report["ledger"]["expected_waiting"]
-    assert report["ledger"]["waiting"] == len(ledger.waiting()) > 0
+    assert report["ledger"]["waiting"] == len(ledger.waiting())
+    assert report["late"]["window_id"] == f"{report['window_id']}-late"
+    assert report["late"]["posted"] is True
+    assert report["late"]["rows"] > 0
+    # Taken off the list, which the rows of the first window never do.
+    assert len(unpaid(stack.uploaded())) == report["late"]["rows"] + len(ledger.waiting())
+    statuses = ledger.payment_statuses()
+    paid = [event.payment_ref for event in stack.late() if isinstance(event, SettlementRow)]
+    assert {statuses[ref] for ref in paid} == {"SETTLED"}
     printed = capsys.readouterr().out
     assert report["window_id"] in printed
     assert printed.splitlines()[-1] == "Result: passed"
@@ -371,14 +403,14 @@ def test_a_correct_pipeline_passes(
 def test_the_events_go_up_shuffled_and_repeated_in_new_files(stack: ImitatedStack) -> None:
     assert stack.check() == 0
 
-    assert len(stack.files) == 4
+    assert len(stack.window_files()) == 4
     assert all(name.startswith("inbox/") and name.endswith(".jsonl") for name in stack.files)
     events = stack.uploaded()
     different = set(events)
     assert len(events) == stack.report["uploaded_events"] == len(different) * 105 // 100
     assert {event.window_id for event in events} == {stack.report["window_id"]}
     # Captures and rows are mixed in every file, not one kind after the other.
-    for file in stack.files.values():
+    for file in stack.window_files():
         kinds = [type(event) for event in file]
         assert sum(one is not other for one, other in pairwise(kinds)) > 5
 
@@ -411,13 +443,13 @@ def test_two_runs_on_one_stack_both_pass(stack: ImitatedStack) -> None:
     first = stack.report
     assert stack.check() == 0
 
-    assert len(stack.files) == 8
+    assert len(stack.window_files()) == 8
     assert stack.report["window_id"] != first["window_id"]
     # The ledger holds both windows now, and each run counts its own.
     assert stack.report["ledger"]["entries"] == first["ledger"]["entries"]
     refs = [
         {event.payment_ref for event in file if isinstance(event, PaymentCaptured)}
-        for file in stack.files.values()
+        for file in stack.window_files()
     ]
     assert set.union(*refs[:4]).isdisjoint(set.union(*refs[4:]))
 
@@ -472,7 +504,7 @@ def test_the_time_runs_from_the_start_of_the_run_to_the_last_part(stack: Imitate
     assert 100 <= stack.report["seconds"] <= 140
     assert stack.report["seconds_at_least"] == stack.report["seconds"] - 2
     # The metrics arrive late, so the check gives them three more minutes.
-    assert stack.seconds == stack.report["seconds"] + 180
+    assert stack.seconds == stack.report["seconds"] + stack.report["late"]["seconds"] + 180
 
 
 def test_the_last_part_can_be_posted_while_the_check_still_looks(stack: ImitatedStack) -> None:
@@ -484,8 +516,12 @@ def test_the_last_part_can_be_posted_while_the_check_still_looks(stack: Imitated
     looks: list[float] = []
 
     def sleep(seconds: float) -> None:
+        # Only the sleeps between looks at the first window.
         ImitatedStack.sleep(stack, seconds)
-        looks.append(stack.seconds)
+        # The stack sees a new file when somebody sleeps, so this also leaves out the first sleep
+        # after the late upload.
+        if not any(map(is_late, stack.files)):
+            looks.append(stack.seconds)
 
     stack.before_read = before_read
     stack.sleep = sleep  # type: ignore[method-assign]
@@ -493,7 +529,7 @@ def test_the_last_part_can_be_posted_while_the_check_still_looks(stack: Imitated
     assert stack.check() == 0
 
     # When the last look without the part began, and the one with it. The last sleep is another.
-    *_, without, with_it, _ = looks
+    *_, without, with_it = looks
     assert stack.report["seconds_at_least"] == without
     assert stack.report["seconds"] == with_it + 4
 
@@ -501,7 +537,7 @@ def test_the_last_part_can_be_posted_while_the_check_still_looks(stack: Imitated
 def test_by_default_the_wait_ends_after_three_hours(
     stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(measure, "POLL_SECONDS", 600)
+    monkeypatch.setattr(watching, "POLL_SECONDS", 600)
     stack.longest_seconds = 24 * 60 * 60
     stack.works = False
 
@@ -620,12 +656,13 @@ def unpaid(uploaded: Sequence[Event]) -> set[str]:
 def test_the_report_counts_the_payments_that_wait(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert stack.check() == 0
+    assert stack.check(rows=None) == 0
 
     expected = len(unpaid(stack.uploaded()))
     ledger = stack.report["ledger"]
-    assert (ledger["expected_waiting"], ledger["waiting"]) == (expected, expected)
+    expected -= stack.report["late"]["rows"]
     assert expected > 0
+    assert (ledger["expected_waiting"], ledger["waiting"]) == (expected, expected)
     line = f"waiting list    ok ({expected} payments of {expected} expected)"
     assert line in capsys.readouterr().out.splitlines()
 
@@ -634,7 +671,8 @@ type Lines = set[tuple[date, str]]
 
 
 def without_a_line(lines: Lines, uploaded: Sequence[Event]) -> Lines:
-    gone = min(unpaid(uploaded))
+    # The last one, which gets no late payout.
+    gone = max(unpaid(uploaded))
     return {(day, ref) for day, ref in lines if ref != gone}
 
 
@@ -663,7 +701,7 @@ def test_a_wrong_waiting_list_fails_the_check(
     correct = ledger.waiting
     monkeypatch.setattr(ledger, "waiting", lambda: change(correct(), stack.uploaded()))
 
-    assert stack.check() == 1
+    assert stack.check(rows=None) == 1
 
     assert stack.report["passed"] is False
     # Nothing else is wrong.
@@ -693,6 +731,240 @@ def test_the_window_has_the_date_of_the_run_in_utc() -> None:
     assert window.data.close.window_date == date(2026, 12, 28)
 
 
+def test_the_late_payouts_pay_the_first_ten_waiting_payments_in_a_file_of_their_own(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert stack.check(rows=None) == 0
+
+    [name] = [name for name in stack.files if is_late(name)]
+    window_id = stack.report["window_id"]
+    assert name == f"inbox/{window_id}-late.jsonl"
+    assert {event.window_id for event in stack.late()} == {f"{window_id}-late"}
+    *rows, close = stack.late()
+    first_ten = sorted(unpaid(stack.uploaded()))[:10]
+    assert len(unpaid(stack.uploaded())) > len(first_ten) == 10
+    captures = {e.payment_ref: e for e in stack.uploaded() if isinstance(e, PaymentCaptured)}
+    paid = {}
+    for row in rows:
+        assert isinstance(row, SettlementRow)
+        paid[row.payment_ref] = (row.gross_minor, row.fee_minor, row.currency)
+    assert paid == {
+        ref: (captures[ref].amount_minor, captures[ref].expected_fee_minor, captures[ref].currency)
+        for ref in first_ten
+    }
+    assert isinstance(close, WindowClosed)
+    assert close == WindowClosed(close.event_id, close.window_id, 0, 10, START.date())
+    late = stack.report["late"]
+    assert (late["rows"], late["posted"]) == (10, True)
+    line = f"late payouts    ok (10 rows in window {window_id}-late, posted after 2 s)"
+    assert line in capsys.readouterr().out.splitlines()
+
+
+def refusing_deletes(params: Mapping[str, Any], **_: object) -> None:
+    """What AWS answers if the right to take a line off the waiting list does not work."""
+    if any("Delete" in action for action in params["TransactItems"]):
+        raise refusal("AccessDeniedException")
+
+
+@pytest.mark.db
+def test_a_refused_delete_fails_the_check_after_ten_minutes(
+    client: DynamoDBClient,
+    table_name: str,
+    aws: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
+    stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, ledger, table_name)
+    # As SQS does, for 6 times the time limit of the function.
+    stack.pipeline.parts.hides_failed_for = 30 * 60
+    event = "provide-client-params.dynamodb.TransactWriteItems"
+    client.meta.events.register(event, refusing_deletes)
+    try:
+        status = stack.check()
+    finally:
+        client.meta.events.unregister(event, refusing_deletes)
+
+    assert status == 1
+    report = stack.report
+    assert report["passed"] is False
+    assert report["dead_letters"] == {}
+    assert (report["late"]["posted"], report["late"]["seconds"]) == (False, 600)
+    # Far from the three hours of the run.
+    assert stack.seconds < 900
+    assert report["ledger"]["waiting"] > report["ledger"]["expected_waiting"]
+    printed = capsys.readouterr().out
+    assert "\nlate payouts    FAILED (" in printed
+    assert "not posted after 600 s)" in printed
+    assert "The log of the function post-parts tells why" in printed
+    assert "dynamodb:DeleteItem" in printed
+    assert printed.splitlines()[-1] == "Result: FAILED"
+
+
+def test_a_late_payment_that_still_waits_fails_the_check(
+    make_stack: MakeStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger = InMemoryLedger()
+    stack = make_stack(ledger)
+    correct = ledger.waiting
+
+    def waiting() -> Lines:
+        late = [event for event in stack.late() if isinstance(event, SettlementRow)]
+        return correct() | {(START.date(), late[0].payment_ref)}
+
+    monkeypatch.setattr(ledger, "waiting", waiting)
+
+    assert stack.check() == 1
+
+    assert stack.report["late"]["posted"] is True
+    assert "\nwaiting list    FAILED (" in capsys.readouterr().out
+
+
+def test_late_payouts_that_are_not_posted_fail_the_check_although_the_ledger_is_right(
+    aws: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    facts = InMemoryFactStore()
+    correct = facts.posted_parts
+    # Its entries are written, but not the record that its part is done.
+    monkeypatch.setattr(
+        facts, "posted_parts", lambda id: set() if id.endswith("-late") else correct(id)
+    )
+    stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, InMemoryLedger())
+
+    assert stack.check() == 1
+
+    report = stack.report
+    assert report["ledger"]["digest"] == report["ledger"]["expected_digest"]
+    assert report["dead_letters"] == {}
+    assert (report["passed"], report["late"]["posted"]) == (False, False)
+    assert capsys.readouterr().out.splitlines()[-1] == "Result: FAILED"
+
+
+def late_file_goes_wrong(stack: ImitatedStack) -> None:
+    """The first line of the late payouts loses its end on the way."""
+    stack.damage = lambda content: (
+        content.replace(b"}", b"", 1) if b'-late"' in content else content
+    )
+
+
+def test_a_dead_letter_during_the_second_wait_fails_the_check(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    late_file_goes_wrong(stack)
+
+    assert stack.check() == 1
+
+    report = stack.report
+    assert report["dead_letters"] == {"events-dead-letters": 1}
+    assert report["late"]["posted"] is False
+    # The dead letter ends the wait.
+    assert report["late"]["seconds"] < 60
+    printed = capsys.readouterr().out
+    assert "\nlate payouts    FAILED (" in printed
+    [reason] = report["dead_letter_reasons"]["events-dead-letters"]
+    assert f"\nreason          events-dead-letters: {reason}\n" in printed
+
+
+def test_the_report_shows_why_the_dead_letters_are_there(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    why = "PostingConflict: PAY-1 cannot be changed,\nalthough its card has not moved"
+    stack.set_aside("a part", "PartsDeadLettersUrl", {"reason": why})
+    # Moved there by SQS, which gives no reason.
+    stack.set_aside("another", "PartsDeadLettersUrl")
+
+    assert stack.check(measured=None) == 1
+
+    assert stack.report["dead_letter_reasons"] == {"parts-dead-letters": [why]}
+    line = "reason          parts-dead-letters: " + " ".join(why.split())
+    assert line in capsys.readouterr().out.splitlines()
+    # Reading them does not hide them from whoever looks next.
+    url = stack.urls["PartsDeadLettersUrl"]
+    seen = stack.sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10)["Messages"]
+    assert len(seen) == 2
+
+
+def test_dead_letters_that_cannot_be_read_are_still_counted(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stack.set_aside("from an earlier run")
+    stack.sqs.meta.events.register(
+        "provide-client-params.sqs.ReceiveMessage", lambda **_: stack.before_read("Receive")
+    )
+    out_of_order(stack, refusal("AccessDenied", 403), 0, 9999, "Receive")
+
+    assert stack.check(measured=None) == 1
+
+    assert stack.report["dead_letters"] == {"events-dead-letters": 1}
+    assert stack.report["dead_letter_reasons"] == {}
+    assert "AccessDenied" in capsys.readouterr().err
+
+
+def test_a_window_without_a_waiting_payment_passes_and_says_so(
+    stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def nothing_waits(*arguments: Any) -> Dataset:
+        data = generate(*arguments)
+        captures = tuple(c for c in data.captures if c not in data.waiting)
+        close = replace(data.close, expected_captures=len(captures))
+        return replace(data, captures=captures, close=close, waiting=frozenset())
+
+    monkeypatch.setattr(measure, "generate", nothing_waits)
+
+    assert stack.check() == 0
+
+    assert stack.report["late"] is None
+    assert len(stack.files) == 4
+    printed = capsys.readouterr().out
+    assert "\nlate payouts    not tried, because no payment of the window waits\n" in printed
+
+
+def test_the_wait_for_late_payouts_ends_with_the_timeout_of_the_run(stack: ImitatedStack) -> None:
+    def before_read(name: str) -> None:
+        if name == "PutObject" and stack.seconds > 0:
+            stack.works = False
+
+    stack.before_read = before_read
+
+    assert stack.check("--timeout-minutes", "2") == 1
+
+    assert stack.report["late"]["posted"] is False
+    # Both waits together, then the metrics.
+    assert 300 <= stack.seconds < 310
+
+
+def test_a_dropout_during_the_wait_for_late_payouts_does_not_end_the_run(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def before_read(name: str) -> None:
+        if name == "posted_parts" and stack.seconds > 32 and stack.seconds < 60:
+            raise OUT_OF_REACH
+
+    stack.before_read = before_read
+
+    assert stack.check() == 0
+
+    assert stack.report["late"]["posted"] is True
+    assert "trying again" in capsys.readouterr().err
+
+
+def test_late_payouts_out_of_sight_until_their_time_is_up_end_the_run(
+    stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_of_order(stack, OUT_OF_REACH, 33, 9999, "posted_parts")
+
+    assert stack.check(measured=None) == 2
+
+    assert 630 <= stack.seconds < 650
+    last = capsys.readouterr().err.splitlines()[-1]
+    [window_id] = {event.window_id for event in stack.late()}
+    assert f"how window {window_id} ended" in last
+
+
 def test_a_trial_balance_that_is_not_zero_fails_the_check(
     stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -717,8 +989,10 @@ def test_a_dead_letter_stops_the_wait(
     report = stack.report
     assert report["dead_letters"] == {"events-dead-letters": 4}
     assert (report["passed"], report["posted_parts"]) == (False, 0)
-    assert (report["ledger"], report["writes"]) == (None, None)
-    assert "\ndead letters    FAILED (4 in events-dead-letters)" in capsys.readouterr().out
+    assert (report["ledger"], report["writes"], report["late"]) == (None, None, None)
+    printed = capsys.readouterr().out
+    assert "\ndead letters    FAILED (4 in events-dead-letters)" in printed
+    assert "\nlate payouts    not tried, because the window was given up\n" in printed
 
 
 def test_a_dead_letter_that_shows_late_fails_the_check(stack: ImitatedStack) -> None:
@@ -802,11 +1076,12 @@ def test_a_dropout_during_the_wait_does_not_end_the_run(
 def test_a_dropout_after_the_wait_does_not_end_the_run(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str], read: str
 ) -> None:
-    out_of_order(stack, OUT_OF_REACH, 200, 230, read)
+    # Both windows are posted by then, and the wait for the metrics is still on.
+    out_of_order(stack, OUT_OF_REACH, 230, 260, read)
 
     assert stack.check() == 0
 
-    assert stack.seconds == 230
+    assert stack.seconds == 260
     assert stack.report["writes"]["units"] == 341
     assert "trying again" in capsys.readouterr().err
 
@@ -842,8 +1117,9 @@ def test_a_dropout_during_the_upload_sends_the_whole_file_again(
 
     assert stack.check() == 0
 
-    assert [name[-8:] for name in sorted(stack.files)] == [f"-{n}.jsonl" for n in range(1, 5)]
-    assert [len(events) for events in stack.files.values()] == [21] * 4
+    names = sorted(name for name in stack.files if not is_late(name))
+    assert [name[-8:] for name in names] == [f"-{n}.jsonl" for n in range(1, 5)]
+    assert [len(events) for events in stack.window_files()] == [21] * 4
     assert stack.report["uploaded_events"] == 84
     lines = capsys.readouterr().err.splitlines()
     assert len([line for line in lines if "trying again" in line and str(error) in line]) == 2
@@ -953,7 +1229,10 @@ def test_the_verdict_is_said_before_the_metrics_are_asked_for(
     elif wrong == "trial balance":
         monkeypatch.setattr(checks, "balances_to_zero", lambda entries: False)
     elif wrong == "waiting list":
-        monkeypatch.setattr(ledger, "waiting", set)
+        correct = ledger.waiting
+        monkeypatch.setattr(
+            ledger, "waiting", lambda: with_a_settled_payment(correct(), stack.uploaded())
+        )
 
     def sleep(seconds: float) -> None:
         ImitatedStack.sleep(stack, seconds)
@@ -993,7 +1272,7 @@ def test_only_an_answer_that_passes_with_time_is_temporary(code: str, temporary:
 
 
 @pytest.mark.parametrize("code", ["ExpiredTokenException", "AccessDeniedException"])
-@pytest.mark.parametrize(("read", "start"), [("posted_parts", 10), ("entries", 200)])
+@pytest.mark.parametrize(("read", "start"), [("posted_parts", 10), ("entries", 230)])
 def test_a_refusal_ends_the_run_at_once(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str], code: str, read: str, start: int
 ) -> None:
@@ -1028,8 +1307,12 @@ def test_the_cost_comes_from_the_consumed_units(
     writes, ledger = stack.report["writes"], stack.report["ledger"]
     assert (writes["conflicts"], writes["throttled"]) == (7, 2)
     assert (writes["units"], writes["cost_microdollars"]) == (1_600_000, 1_000_000)
-    facts = {event for event in stack.uploaded() if not event.event_id.endswith("-close")}
-    estimate = 4 * len(facts) + 4 * ledger["expected_entries"]
+    events = [*stack.uploaded(), *stack.late()]
+    facts = {event for event in events if not event.event_id.endswith("-close")}
+    # Each waiting payment was put on the list, and each late row takes one off.
+    lines = len(unpaid(stack.uploaded())) + stack.report["late"]["rows"]
+    assert lines > 0
+    estimate = 4 * len(facts) + 4 * ledger["expected_entries"] + 2 * lines
     assert writes["estimated_units"] == estimate
     assert writes["estimated_cost_microdollars"] == estimate * 625 // 1000
     printed = capsys.readouterr().out.splitlines()

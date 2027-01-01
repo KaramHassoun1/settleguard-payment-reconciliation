@@ -1,4 +1,4 @@
-"""Compares what the ledger holds of a window with what the matcher gives for its data."""
+"""Compares what the ledger holds of the windows of a check with what their data says."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from typing import NamedTuple
 from application.ports import Fact, LedgerReader
 from domain.digest import ledger_digest
 from domain.journal import STATUS_CHANGES, Entry, capture_entry, settlement_entry
-from domain.matching import ReconException, match
+from domain.matching import Match, ReconException, match
+from entrypoints.aws_check.late import LatePayouts
 from entrypoints.aws_check.report import LedgerResult
 from entrypoints.reports import balances_to_zero
 from synthetic.generator import Dataset
@@ -27,8 +28,11 @@ class _Contents(NamedTuple):
         return ledger_digest(self.entries, self.statuses, self.exceptions)
 
 
-def check_ledger(ledger: LedgerReader, data: Dataset) -> LedgerResult:
-    expected, stored = _expected(data), _stored(ledger, data)
+def check_ledger(
+    ledger: LedgerReader, data: Dataset, late: LatePayouts | None = None
+) -> LedgerResult:
+    """`late` is the second window, if one was sent."""
+    expected, stored = _expected(data, late), _stored(ledger, data, late)
     return LedgerResult(
         expected_digest=expected.digest(),
         digest=stored.digest(),
@@ -43,26 +47,29 @@ def check_ledger(ledger: LedgerReader, data: Dataset) -> LedgerResult:
     )
 
 
-def _expected(data: Dataset) -> _Contents:
+def _expected(data: Dataset, late: LatePayouts | None) -> _Contents:
     """From the generated data alone, so that the expectation does not come from the store."""
     result = match(data.captures, data.rows)
+    # A late row is correct, so it settles the payment that it names.
+    waiting = {capture.payment_ref: capture for capture in data.waiting}
+    paid = [Match(waiting.pop(row.payment_ref), row) for row in (late.rows if late else ())]
     entries = [
         *map(capture_entry, result.postable_captures),
-        *map(settlement_entry, result.matches),
+        *map(settlement_entry, (*result.matches, *paid)),
     ]
     # Settlements come last, so a payment ends with the status that its last entry leaves.
     statuses = {entry.payment_ref: STATUS_CHANGES[entry.kind][1] for entry in entries}
-    waiting = {capture.payment_ref for capture in data.waiting}
-    return _Contents(entries, statuses, result.exceptions, waiting)
+    return _Contents(entries, statuses, result.exceptions, set(waiting))
 
 
-def _stored(ledger: LedgerReader, data: Dataset) -> _Contents:
-    """Everything that belongs to the window, whether or not it should be there.
+def _stored(ledger: LedgerReader, data: Dataset, late: LatePayouts | None) -> _Contents:
+    """Everything that belongs to the windows, whether or not it should be there.
 
     An entry does not name its window. It is found by its payment or by an event behind it, also
     those that should have no entry.
     """
-    facts: list[Fact] = [*data.captures, *data.rows]
+    facts: list[Fact] = [*data.captures, *data.rows, *(late.rows if late else ())]
+    windows = {fact.window_id for fact in facts}
     refs = {fact.payment_ref for fact in facts}
     evidence = {fact.evidence for fact in facts}
     return _Contents(
@@ -72,7 +79,7 @@ def _stored(ledger: LedgerReader, data: Dataset) -> _Contents:
             if entry.payment_ref in refs or not evidence.isdisjoint(entry.evidence)
         ],
         {ref: status for ref, status in ledger.payment_statuses().items() if ref in refs},
-        [e for e in ledger.exceptions() if e.window_id == data.close.window_id],
+        [e for e in ledger.exceptions() if e.window_id in windows],
         # The list holds the payments of other windows too.
         {ref for _, ref in ledger.waiting() if ref in refs},
     )

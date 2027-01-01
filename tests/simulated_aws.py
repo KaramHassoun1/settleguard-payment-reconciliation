@@ -116,7 +116,8 @@ class StandardQueue(MessageSender):
     - a batch is settled before the next one is received, so no message is with two functions at
       once,
     - a message is repeated only once, and never within the batch that holds it,
-    - a failed message is back at once and not after the visibility timeout,
+    - a failed message is back at once and not after the visibility timeout, unless
+      `hides_failed_for` says how long that is,
     - time moves only when nothing can be received, so a delayed message comes after all others,
     - the names of attributes are not checked.
     """
@@ -145,6 +146,8 @@ class StandardQueue(MessageSender):
         self._sends = 0
         # How many of them have failed so far.
         self.failed_sends = 0
+        # The visibility timeout of a failed message, in seconds.
+        self.hides_failed_for = 0
 
     def __len__(self) -> int:
         """How many messages it holds, delayed ones included."""
@@ -190,6 +193,8 @@ class StandardQueue(MessageSender):
                 if message.repeated or self._rng.random() >= self._repeats:
                     continue
                 message.repeated = True
+            else:
+                message.visible_at = self._clock.now + self.hides_failed_for
             if message.receives >= MAX_RECEIVES and self._dead_letters is not None:
                 # SQS moves it by itself, so this is not a send that could fail.
                 self._dead_letters._accept(_outgoing(message))

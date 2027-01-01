@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class LedgerResult:
-    """The window in the ledger, next to what the matcher gives for the generated data."""
+    """The windows in the ledger, next to what the generated data says they should hold."""
 
     expected_digest: str
     digest: str
@@ -52,13 +52,24 @@ class Writes:
 
 
 @dataclass(frozen=True)
+class LateResult:
+    """The second window, which pays payments that the first one left waiting."""
+
+    window_id: str
+    rows: int
+    posted: bool
+    # From shortly before its upload until it was seen as posted, or until the wait was given up.
+    seconds: float
+
+
+@dataclass(frozen=True)
 class CheckReport:
     # With the next three, all that it takes to generate the window again. Its date is in the ID.
     window_id: str
     rows: int
     seed: int
     first_ref: int
-    # Repeats included. 0 if a dead-letter queue was not empty before the run.
+    # Of the first window, repeats included. 0 if a dead-letter queue was not empty before.
     uploaded_events: int
     parts: int
     posted_parts: int
@@ -69,6 +80,10 @@ class CheckReport:
     seconds_at_least: float
     # By the name of the queue.
     dead_letters: dict[str, int]
+    # Why some of them were set aside, by the name of the queue. Not all of them say.
+    dead_letter_reasons: dict[str, list[str]]
+    # None if the first window was given up, or if no payment of it waits.
+    late: LateResult | None
     # Both None if the wait was given up.
     ledger: LedgerResult | None
     writes: Writes | None
@@ -81,8 +96,10 @@ class CheckReport:
     def passed(self) -> bool:
         balanced = self.ledger is not None and self.ledger.trial_balance_ok
         waiting = self.ledger is not None and self.ledger.waiting_ok
+        late = self.late is None or self.late.posted
         return (
             self.posted_parts == self.parts
+            and late
             and not self.dead_letters
             and self.ledger_ok
             and balanced
@@ -112,6 +129,12 @@ def render(report: CheckReport, files: int) -> str:
         f"parts posted    {verdict(parts_ok)} "
         f"({report.posted_parts} of {report.parts} after {seconds} s)",
         f"dead letters    {verdict(not report.dead_letters)} ({queues or 'none'})",
+        *(
+            f"reason          {name}: {' '.join(reason.split())}"
+            for name, reasons in report.dead_letter_reasons.items()
+            for reason in reasons
+        ),
+        *_render_late(report),
     ]
     if report.ledger is not None:
         ledger = report.ledger
@@ -128,6 +151,27 @@ def render(report: CheckReport, files: int) -> str:
     if report.writes is not None:
         lines += ["", *_render_writes(report.writes)]
     return "\n".join([*lines, "", f"Result: {'passed' if report.passed else 'FAILED'}"])
+
+
+def _render_late(report: CheckReport) -> list[str]:
+    late = report.late
+    if late is None:
+        if report.ledger is None:
+            why = "the window was given up"
+        else:
+            why = "no payment of the window waits"
+        return [f"late payouts    not tried, because {why}"]
+    posted = "posted" if late.posted else "not posted"
+    lines = [
+        f"late payouts    {verdict(late.posted)} "
+        f"({late.rows:,} rows in window {late.window_id}, {posted} after {late.seconds:.0f} s)"
+    ]
+    if not late.posted:
+        lines.append(
+            "                The log of the function post-parts tells why. Look for a refused "
+            "dynamodb:DeleteItem, the right to take a line off the waiting list."
+        )
+    return lines
 
 
 def _render_writes(writes: Writes) -> list[str]:

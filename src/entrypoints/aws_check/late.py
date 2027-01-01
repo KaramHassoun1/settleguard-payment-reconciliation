@@ -1,0 +1,80 @@
+"""A second window, which pays some of the payments that the first one left waiting.
+
+Paying one takes its line off the waiting list. A single window never does that, and only AWS can
+show that the limited right to delete allows it.
+"""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from functools import partial
+
+from application.codec import to_json
+from application.parts import split
+from domain.events import Event, SettlementRow, WindowClosed
+from entrypoints.aws_check.report import LateResult, say
+from entrypoints.aws_check.stack import Deployment
+from entrypoints.aws_check.watching import Look, Patience, look_at, wait_for_parts
+from synthetic.generator import Dataset, make_rows
+
+LATE_PAYOUTS = 10
+# A few rows take seconds. A refused right would otherwise hold the run for hours, because the queue
+# shows a failed message again only after 30 minutes.
+LATE_TIMEOUT = timedelta(minutes=10)
+
+
+@dataclass(frozen=True)
+class LatePayouts:
+    """The window of late payouts: a correct row for each payment it pays, and its close event."""
+
+    rows: tuple[SettlementRow, ...]
+    close: WindowClosed
+
+
+def late_payouts(data: Dataset, seed: int) -> LatePayouts | None:
+    """For the first payments that wait, dated like their window. None if none waits."""
+    waiting = sorted(data.waiting, key=lambda capture: capture.payment_ref)[:LATE_PAYOUTS]
+    if not waiting:
+        return None
+    window_id = f"{data.close.window_id}-late"
+    rng = random.Random(seed)  # noqa: S311 - not a secret
+    rows = tuple(
+        row for capture in waiting for row in make_rows(rng, capture, window_id, scenario=None)
+    )
+    close = WindowClosed(f"{window_id}-close", window_id, 0, len(rows), data.close.window_date)
+    return LatePayouts(rows, close)
+
+
+def send_late_payouts(
+    deployment: Deployment,
+    payouts: LatePayouts,
+    run_deadline: datetime,
+    now: Callable[[], datetime],
+    sleep: Callable[[float], None],
+) -> LateResult:
+    """Upload the window in one file, and wait until it is posted."""
+    window_id = payouts.close.window_id
+    parts = set(split(payouts.close))
+    started = now()
+    timeout = min(LATE_TIMEOUT, run_deadline - started)
+    patience = Patience(window_id, started + timeout, now, sleep)
+
+    def put() -> None:
+        # The lines are made anew for every attempt, because an attempt uses them up.
+        events: tuple[Event, ...] = (*payouts.rows, payouts.close)
+        lines = map(to_json, events)
+        deployment.put(f"inbox/{window_id}.jsonl", lines)
+
+    say(f"uploading {len(payouts.rows)} late payouts as window {window_id}")
+    patience.ask(put, f"with the file of window {window_id} perhaps not uploaded")
+    look = partial(look_at, deployment, window_id, parts, now)
+    wait = wait_for_parts(look, Look(started, {}, 0), len(parts), started, timeout, patience)
+    return LateResult(
+        window_id=window_id,
+        rows=len(payouts.rows),
+        posted=wait.last.posted == len(parts),
+        seconds=wait.waited.total_seconds(),
+    )
