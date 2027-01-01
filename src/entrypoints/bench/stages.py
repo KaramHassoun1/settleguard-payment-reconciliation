@@ -130,7 +130,7 @@ def close(stores: Stores, event: WindowClosed, facts_per_part: int | None) -> Ti
     post_part = PostPart(windows=facts, facts=facts, progress=facts, post_facts=post_facts)
     seconds = []
     for message in outbox.messages:
-        # Decoded from the message, as the function that posts a part gets it.
+        # Decoded from the message, so that the part is posted with only what the message carries.
         part = part_from_json(message.body)
         start = time.perf_counter()
         post_part(part)

@@ -94,6 +94,11 @@ If it is more than a day old, look at these:
   [AWS documents](https://docs.aws.amazon.com/scheduler/latest/UserGuide/configuring-schedule-dlq.html).
 - The logs of `settleguard-dev-record-events` and `settleguard-dev-post-parts`.
 
+The same role sends the day message and, if that fails, puts it in the dead-letter queue. If the role
+is wrong, neither arrives and no alarm fires. The metrics `TargetErrorCount` and
+`InvocationsFailedToBeSentToDeadLetterCount` in the namespace `AWS/Scheduler` show it
+([AWS](https://docs.aws.amazon.com/scheduler/latest/UserGuide/monitoring-cloudwatch.html)).
+
 ### A date far in the future
 
 The stored date never goes back. A day message with a date far in the future, from anyone who can
@@ -353,6 +358,9 @@ If the deployment asks whether the environment has been bootstrapped, do step 1 
 the deployment fails for another reason, it names the resource and the cause. Delete what was
 created with step 5, and try again once the cause is fixed.
 
+**Check the schedule.** After the first deployment, look at `latest_day` once after 06:00 UTC, with
+the command under [No day message arrives](#no-day-message-arrives). It should show that day.
+
 **Confirm the alerts.** AWS sends a second email, to confirm the subscription to the alarms. Without
 that, no alarm reaches you. This is needed after every new deploy, and within 48 hours. To check:
 
@@ -583,9 +591,16 @@ This shows up to 10 messages and hides them for 30 seconds. There are two kinds:
 **2. Remove the cause.** For a window that misses events, upload them in a new file. For a bad line,
 upload the corrected line in a new file.
 
-**3. Send them back.** This moves every message of the queue. Those that can never succeed end up in
-the dead-letter queue again. SQS does not know where a message came from if our code put it there,
-so name the destination:
+**3. Send them back**, except a message with `ERROR_CODE`, which comes from the schedule. In the
+[example of AWS](https://docs.aws.amazon.com/scheduler/latest/UserGuide/configuring-schedule-dlq.html)
+its body is a wrapper with `MessageBody` and `QueueUrl`, and not the day message, and our handler
+sets such a body aside again. The next day message makes up for it. It may stay until it expires
+after the 14 days that the queue keeps messages, but until the queue is empty the alarm sends no
+further email.
+
+The command below moves every message of the queue. Those that can never succeed, such as one from
+the schedule, end up in the dead-letter queue again. SQS does not know where a message came from if
+our code put it there, so name the destination:
 
 ```sh
 aws sqs start-message-move-task \
@@ -625,7 +640,7 @@ These times follow from the settings of the stack. A window can be healthy and s
 | A failed event is tried again | After 6 minutes |
 | A failed file, part or section is tried again | After 30 minutes |
 | A message that keeps failing goes to the dead-letter queue | After 5 attempts: about 30 minutes for events, 2.5 hours for files, parts and sections |
-| A payment without a row is flagged | With the first day message that is the waiting days, 7 unless set otherwise, or more after the date of its window. In a window posted after that message, they are flagged as it is posted |
+| A payment without a row is flagged | With the first day message dated at least 7 days (the waiting days) after its window. If the window is posted later than that message, as soon as it is posted |
 
 ## What stays after teardown
 
@@ -669,7 +684,7 @@ and ends with the account number and the Region.
 | `You must wait 60 seconds after deleting a queue` | The stacks were deleted just before, and the new queues have the same names | Wait a minute, and deploy again |
 | `AccessDenied` for a file in the log of `settleguard-dev-split-files` | The file no longer exists. The function may not list the bucket, so S3 does not say that it is missing. | Upload it under a new name |
 | No alarm email, although a dead-letter queue is not empty | The subscription was not confirmed, or an email was already sent for this queue | See step 3 of the [first run](#3-deploy-the-system) |
-| Payments stay waiting for more than 7 days | No day message arrives, `waiting_days` is larger than 7, or a contradiction in the ledger stops their section of the waiting list | See [No day message arrives](#no-day-message-arrives). Check the `-c waiting_days` of the last deploy, and look for `PostingConflict` in the [dead letters](#dead-letters) of the parts queue |
+| Payments stay waiting for more than 7 days | No day message arrives, `waiting_days` is larger than 7, a contradiction in the ledger stops their section of the waiting list, or their window was closed with a date in the future | See [No day message arrives](#no-day-message-arrives). Check the `-c waiting_days` of the last deploy, and look for `PostingConflict` in the [dead letters](#dead-letters) of the parts queue. Check `window_date` in the close event: once the window is closed, a corrected close event is refused, and only a row settles such a payment |
 | New windows are flagged as soon as they are posted | The stored date is far in the future. Or the window is dated the waiting days back or more, and then this is as intended | See [A date far in the future](#a-date-far-in-the-future) |
 | `waiting_days must be ...` from a `cdk` command | The number is not from 1 to 365, or not written in digits | Correct `-c waiting_days=` |
 | The check says that a dead-letter queue was not empty | Messages of an earlier run | See [Dead letters](#dead-letters) |

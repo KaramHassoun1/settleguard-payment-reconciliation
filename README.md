@@ -343,8 +343,15 @@ without late payouts. It is run by hand, because it needs deployed stacks and co
   part reads through the whole window, so reads grow with the square of its size. All events that
   share a reference are in one part, which must be posted within 5 minutes. The rows of one
   reference are posted one after the other. So thousands of rows for one unknown payment, or
-  thousands of identical rows for a captured one, which then stays unsettled, can exceed that time.
-  The part is then dead-lettered with some exceptions missing, and no money is posted wrongly.
+  thousands of identical rows for a captured one, can exceed that time. Such a payment is posted
+  last in its part, so all others of the part are posted. Those of them that are overdue already are
+  flagged by the next daily message. The part is then dead-lettered, with some exceptions of the
+  large payment missing, and with identical rows that payment stays unsettled. Sending the part again
+  starts from the first row, so it does not help. Nothing is posted wrongly or twice.
+- **A window dated far in the future**, such as 2072-01-01 in place of 2027-01-01, is accepted. Its
+  payments without a row are not flagged until 7 days, the waiting days, after that date. Once the
+  window is closed, a corrected close event is refused, because the first date is stored. No money is
+  wrong, and a row still settles each payment.
 - **Trust.** Anyone who can write to the inbox can add captures as well as rows, and day messages. A
   date far in the future flags the waiting payments, and later windows too, until the stored date is
   [corrected by hand](docs/aws.md#a-date-far-in-the-future).

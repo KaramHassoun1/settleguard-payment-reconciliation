@@ -73,7 +73,11 @@ class MatchResult:
 
 
 def match(captures: Iterable[PaymentCaptured], rows: Iterable[SettlementRow]) -> MatchResult:
-    """Match one window by itself. The result depends on the set of inputs, never on their order."""
+    """Match one window by itself. The result depends on the set of inputs, never on their order.
+
+    It gives the expected result for the benchmark, the AWS check and the tests. Posting goes
+    through `ReconcilePayment`, and both use `decide`.
+    """
     captures, rows = list(captures), list(rows)
     _require_one_window(chain(captures, rows))
 
