@@ -5,15 +5,21 @@ from typing import NamedTuple
 
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from application.codec import to_json
-from application.ports import Calendar
-from application.use_cases.drain_queue import DrainReport
-from domain.events import Event
-from tests.assembly import AnyFactStore, AnyLedger, drain_queue
-from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger, Queue, digest_of
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from domain.models.events import Event
+from domain.models.message_codec import event_to_json
+from domain.ports.calendar_port import CalendarPort
+from domain.services.queue_draining_service import QueueDrainReport
+from tests.assembly import AnyFactStore, AnyLedger, build_queue_draining_service
+from tests.fakes import (
+    CalendarInMemoryAdapter,
+    FactInMemoryAdapter,
+    LedgerInMemoryAdapter,
+    Queue,
+    digest_of,
+)
 
 
 class Books(NamedTuple):
@@ -21,25 +27,29 @@ class Books(NamedTuple):
 
     facts: AnyFactStore
     ledger: AnyLedger
-    calendar: Calendar
+    calendar: CalendarPort
 
 
 type Run = Callable[[Books, Sequence[Event]], str]
 
 
 def memory_books() -> Books:
-    return Books(InMemoryFactStore(), InMemoryLedger(), InMemoryCalendar())
+    return Books(FactInMemoryAdapter(), LedgerInMemoryAdapter(), CalendarInMemoryAdapter())
 
 
 def dynamo_books(client: DynamoDBClient, table: str) -> Books:
     return Books(
-        DynamoFactStore(client, table), DynamoLedger(client, table), DynamoCalendar(client, table)
+        FactDynamoDbAdapter(client, table),
+        LedgerDynamoDbAdapter(client, table),
+        CalendarDynamoDbAdapter(client, table),
     )
 
 
 def deliver(books: Books, queue: Queue, events: Sequence[Event]) -> str:
     """Send the events through the worker and return the digest of the ledger."""
-    queue.send(map(to_json, events))
-    report = drain_queue(queue, books.facts, books.ledger, calendar=books.calendar)()
-    assert report == DrainReport(processed=len(events), dead_lettered=0, waiting=0)
+    queue.send(map(event_to_json, events))
+    report = build_queue_draining_service(
+        queue, books.facts, books.ledger, calendar=books.calendar
+    ).drain_queue()
+    assert report == QueueDrainReport(processed=len(events), dead_lettered=0, waiting=0)
     return digest_of(books.ledger)

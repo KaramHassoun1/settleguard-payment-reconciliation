@@ -7,10 +7,10 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.client import make_client
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.dynamodb.notices import DynamoNotices
-from domain.events import Notice
+from adapters.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.dynamodb.notice_dynamodb_adapter import NoticeDynamoDbAdapter
+from domain.models.events import Notice
 from tests.fakes import contents
 
 pytestmark = pytest.mark.db
@@ -26,14 +26,14 @@ def test_notices_are_read_consistently_and_no_more_than_asked_for(table_name: st
         if model.name != "TransactWriteItems":
             reads.append((model.name, params.get("ConsistentRead", False), params.get("Limit")))
 
-    client = make_client()
+    client = build_local_dynamodb_client()
     client.meta.events.register("before-parameter-build.dynamodb", record)
-    store = DynamoNotices(client, table_name)
+    store = NoticeDynamoDbAdapter(client, table_name)
     for notice in NOTICES:
-        store.add(notice)
+        store.add_notice(notice)
 
-    assert store.notice("N-1") == NOTICES[1]
-    assert store.newest(None, None, 2) == NOTICES[:2]
+    assert store.find_notice("N-1") == NOTICES[1]
+    assert store.list_newest_notices(None, None, 2) == NOTICES[:2]
 
     # Backwards, and then the day that the limit cut.
     assert reads == [("GetItem", True, None), ("Query", True, 2), ("Query", True, 2)]
@@ -47,9 +47,9 @@ def test_the_item_with_the_id_is_written_first(table_name: str) -> None:
     def record(params: dict[str, Any], **_: Any) -> None:
         written.append([action["Put"]["Item"]["pk"]["S"] for action in params["TransactItems"]])
 
-    client = make_client()
+    client = build_local_dynamodb_client()
     client.meta.events.register("before-parameter-build.dynamodb.TransactWriteItems", record)
-    DynamoNotices(client, table_name).add(NOTICES[0])
+    NoticeDynamoDbAdapter(client, table_name).add_notice(NOTICES[0])
 
     assert written == [["NOTICE#N-0", "NOTICES"]]
 
@@ -57,5 +57,5 @@ def test_the_item_with_the_id_is_written_first(table_name: str) -> None:
 def test_a_notice_is_not_taken_for_a_part_of_the_ledger(
     client: DynamoDBClient, table_name: str
 ) -> None:
-    DynamoNotices(client, table_name).add(NOTICES[0])
-    assert not any(contents(DynamoLedger(client, table_name)))
+    NoticeDynamoDbAdapter(client, table_name).add_notice(NOTICES[0])
+    assert not any(contents(LedgerDynamoDbAdapter(client, table_name)))

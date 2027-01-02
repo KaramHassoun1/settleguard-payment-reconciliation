@@ -7,11 +7,11 @@ import pytest
 from hypothesis import given, settings
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from domain.events import Event
-from domain.matching import ReconException
+from domain.models.events import Event
+from domain.models.payment_match import ReconciliationException
 from synthetic.generator import Dataset, generate
 from tests.conftest import temporary_table
-from tests.fakes import InMemoryQueue, facts_of
+from tests.fakes import MessageQueueInMemoryAdapter, facts_of
 from tests.proofs.books import Books, Run, deliver, dynamo_books, memory_books
 from tests.strategies import deliveries
 
@@ -35,20 +35,22 @@ def replay(books: Books, run: Run, *windows: Dataset, seed: int) -> set[str]:
     digests = {run(books, shuffled(*windows, seed=seed))}
     # Every window has closed, so what follows reaches the worker after a successful close.
     for window in windows:
-        assert books.facts.closed_window(window.close.window_id) == window.close
+        assert books.facts.find_window_closed_event(window.close.window_id) == window.close
     facts = [fact for window in windows for fact in facts_of(window)]
     late = random.Random(seed).choices(facts, k=30)
     digests.add(run(books, [*late, *(window.close for window in windows)]))
 
-    expected = frozenset[ReconException]().union(*(window.answer_key for window in windows))
-    assert set(books.ledger.exceptions()) == expected
+    expected = frozenset[ReconciliationException]().union(
+        *(window.answer_key for window in windows)
+    )
+    assert set(books.ledger.list_open_exceptions()) == expected
     return digests
 
 
 def digest_in_order(*windows: Dataset) -> str:
     """Of the ledger after every event once, window after window, from a worker in memory."""
     events = [event for window in windows for event in window.events()]
-    return deliver(memory_books(), InMemoryQueue(), events)
+    return deliver(memory_books(), MessageQueueInMemoryAdapter(), events)
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -87,9 +89,9 @@ def test_any_order_gives_the_ledger_of_the_sorted_order(
 ) -> None:
     ordered, shuffled = deliveries
 
-    expected = deliver(memory_books(), InMemoryQueue(), ordered)
+    expected = deliver(memory_books(), MessageQueueInMemoryAdapter(), ordered)
 
-    assert deliver(memory_books(), InMemoryQueue(), shuffled) == expected
+    assert deliver(memory_books(), MessageQueueInMemoryAdapter(), shuffled) == expected
 
 
 @pytest.mark.db
@@ -101,6 +103,8 @@ def test_any_order_gives_the_ledger_of_the_sorted_order_on_dynamodb(
     digests = []
     for events in deliveries:
         with temporary_table(client) as table:
-            digests.append(deliver(dynamo_books(client, table), InMemoryQueue(), events))
+            digests.append(
+                deliver(dynamo_books(client, table), MessageQueueInMemoryAdapter(), events)
+            )
 
     assert digests[0] == digests[1]

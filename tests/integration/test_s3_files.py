@@ -6,10 +6,10 @@ from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from mypy_boto3_s3 import S3Client
 
-from adapters.aws import s3_client
-from adapters.s3.files import S3Files, created_names
-from application.use_cases.split_file import SplitFile, SplitReport
-from tests.fakes import RecordingSender
+from adapters.aws.client import build_s3_client
+from adapters.s3.file_s3_adapter import FileS3Adapter, list_created_file_names
+from domain.services.file_splitting_service import FileSplitReport, FileSplittingService
+from tests.fakes import MessageInMemoryAdapter
 from tests.simulated_aws import S3_TEST_MESSAGE, notification
 
 BUCKET = "inbox-bucket"
@@ -19,7 +19,7 @@ KEYS = ["inbox/a b.jsonl", "inbox/a+b.jsonl", "inbox/été.jsonl", "inbox/100%.j
 
 @pytest.fixture
 def client(aws: None) -> S3Client:
-    client = s3_client()
+    client = build_s3_client()
     client.create_bucket(Bucket=BUCKET)
     return client
 
@@ -28,18 +28,18 @@ def client(aws: None) -> S3Client:
 def test_names_in_a_notification_are_decoded(client: S3Client, key: str) -> None:
     client.put_object(Bucket=BUCKET, Key=key, Body=b"{a}\n")
 
-    [name] = created_names(notification(key))
+    [name] = list_created_file_names(notification(key))
 
     assert name == key
-    assert list(S3Files(client, BUCKET).lines(name)) == [b"{a}"]
+    assert list(FileS3Adapter(client, BUCKET).list_file_lines(name)) == [b"{a}"]
 
 
 def test_a_notification_can_name_several_files() -> None:
-    assert created_names(notification(*KEYS)) == KEYS
+    assert list_created_file_names(notification(*KEYS)) == KEYS
 
 
 def test_the_test_message_of_s3_names_no_file() -> None:
-    assert created_names(S3_TEST_MESSAGE) == []
+    assert list_created_file_names(S3_TEST_MESSAGE) == []
 
 
 @pytest.mark.parametrize(
@@ -59,7 +59,7 @@ def test_the_test_message_of_s3_names_no_file() -> None:
 )
 def test_anything_else_is_not_a_notification(text: str) -> None:
     with pytest.raises(ValueError, match="not a notification"):
-        created_names(text)
+        list_created_file_names(text)
 
 
 @pytest.mark.parametrize(
@@ -75,7 +75,7 @@ def test_anything_else_is_not_a_notification(text: str) -> None:
 def test_lines_end_at_a_newline_only(client: S3Client, content: bytes, lines: list[bytes]) -> None:
     client.put_object(Bucket=BUCKET, Key="inbox/f.jsonl", Body=content)
 
-    assert list(S3Files(client, BUCKET).lines("inbox/f.jsonl")) == lines
+    assert list(FileS3Adapter(client, BUCKET).list_file_lines("inbox/f.jsonl")) == lines
 
 
 def test_a_long_line_is_joined_across_chunks(client: S3Client) -> None:
@@ -85,7 +85,7 @@ def test_a_long_line_is_joined_across_chunks(client: S3Client) -> None:
     assert len(content) > 3_000_000
     client.put_object(Bucket=BUCKET, Key="inbox/f.jsonl", Body=content)
 
-    assert list(S3Files(client, BUCKET).lines("inbox/f.jsonl")) == lines
+    assert list(FileS3Adapter(client, BUCKET).list_file_lines("inbox/f.jsonl")) == lines
 
 
 def test_a_download_that_breaks_off_does_not_pass_for_a_whole_file(client: S3Client) -> None:
@@ -94,7 +94,7 @@ def test_a_download_that_breaks_off_does_not_pass_for_a_whole_file(client: S3Cli
     body = StreamingBody(BytesIO(content), content_length=len(content) + 1)
     with Stubber(client) as stub:
         stub.add_response("get_object", {"Body": body}, {"Bucket": BUCKET, "Key": "inbox/f.jsonl"})
-        lines = S3Files(client, BUCKET).lines("inbox/f.jsonl")
+        lines = FileS3Adapter(client, BUCKET).list_file_lines("inbox/f.jsonl")
 
         assert [next(lines), next(lines)] == [b"{a}", b"{b}"]
         with pytest.raises(IncompleteReadError):
@@ -103,19 +103,21 @@ def test_a_download_that_breaks_off_does_not_pass_for_a_whole_file(client: S3Cli
 
 def test_a_file_from_windows_in_the_bucket_is_read_whole(client: S3Client) -> None:
     client.put_object(Bucket=BUCKET, Key="inbox/f.jsonl", Body=b"\xef\xbb\xbf{a}\r\n{b}")
-    events, dead_letters = RecordingSender(), RecordingSender()
+    events, dead_letters = MessageInMemoryAdapter(), MessageInMemoryAdapter()
 
-    report = SplitFile(S3Files(client, BUCKET), events, dead_letters)("inbox/f.jsonl")
+    report = FileSplittingService(FileS3Adapter(client, BUCKET), events, dead_letters).split_file(
+        "inbox/f.jsonl"
+    )
 
-    assert report == SplitReport(sent=2, refused=0)
+    assert report == FileSplitReport(sent=2, refused=0)
     assert [message.body for message in events.messages] == ["{a}", "{b}"]
 
 
 def test_a_file_that_was_put_is_read_back(client: S3Client) -> None:
-    files = S3Files(client, BUCKET)
+    files = FileS3Adapter(client, BUCKET)
 
-    files.put("inbox/a b.jsonl", (line for line in ["{a}", "{é}"]))
+    files.save_file("inbox/a b.jsonl", (line for line in ["{a}", "{é}"]))
 
     stored = client.get_object(Bucket=BUCKET, Key="inbox/a b.jsonl")["Body"].read()
     assert stored == "{a}\n{é}\n".encode()
-    assert list(files.lines("inbox/a b.jsonl")) == [b"{a}", "{é}".encode()]
+    assert list(files.list_file_lines("inbox/a b.jsonl")) == [b"{a}", "{é}".encode()]

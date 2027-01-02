@@ -11,19 +11,25 @@ from itertools import chain, permutations
 
 import pytest
 
-from application.ports import Fact
-from domain.events import DayStarted, Event, Evidence, PaymentCaptured, SettlementRow
-from domain.journal import Entry, Line
-from domain.matching import ReasonCode, ReconException
-from domain.payments import Awaiting, Change, Closing
-from domain.refs import make_ref
-from tests.assembly import post_facts
+from domain.models.events import (
+    DayStartedEvent,
+    Event,
+    Evidence,
+    PaymentCapturedEvent,
+    SettlementRow,
+)
+from domain.models.fact import Fact
+from domain.models.journal_entry import JournalEntry, JournalLine
+from domain.models.payment_card import ExceptionClosing, PaymentChange, WaitingStatus
+from domain.models.payment_match import ExceptionReason, ReconciliationException
+from domain.models.payment_ref import make_ref
+from tests.assembly import build_fact_posting_service
 from tests.comparing import check_accounts, result_of
-from tests.fakes import InMemoryLedger, window_of
+from tests.fakes import LedgerInMemoryAdapter, window_of
 from tests.model import SWAPPED, Reported, expected_result
 
 REF = make_ref(1)
-C1 = PaymentCaptured("c1", "w1", REF, 1000, "USD", 30)
+C1 = PaymentCapturedEvent("c1", "w1", REF, 1000, "USD", 30)
 R1 = SettlementRow("r1", "w1", REF, 1000, 30, 970, "USD")
 R2 = replace(R1, window_id="w2")
 R3 = replace(R1, window_id="w3")
@@ -36,10 +42,10 @@ def events_of(*facts: Fact, day: int | None = None) -> list[Event]:
         window_of(window_id, window_date, [fact for fact in facts if fact.window_id == window_id])
         for window_id, window_date in DATES.items()
     ]
-    return [*chain(*windows), *([] if day is None else [DayStarted(date(2027, 1, day))])]
+    return [*chain(*windows), *([] if day is None else [DayStartedEvent(date(2027, 1, day))])]
 
 
-def reported(window_id: str, reason: ReasonCode, *events: Fact) -> Reported:
+def reported(window_id: str, reason: ExceptionReason, *events: Fact) -> Reported:
     return window_id, reason, tuple(event.evidence for event in events)
 
 
@@ -50,9 +56,9 @@ def wrong(row: SettlementRow, by: int = 100) -> SettlementRow:
     return replace(row, gross_minor=row.gross_minor + by, net_minor=row.net_minor + by)
 
 
-UNKNOWN = ReasonCode.MISSING_IN_LEDGER
-REPEATED = ReasonCode.DUPLICATE_ROW
-AMOUNT = ReasonCode.AMOUNT_MISMATCH
+UNKNOWN = ExceptionReason.MISSING_IN_LEDGER
+REPEATED = ExceptionReason.DUPLICATE_ROW
+AMOUNT = ExceptionReason.AMOUNT_MISMATCH
 R2_AGAIN = replace(R2, event_id="r2")
 C1_AGAIN = replace(C1, event_id="c2")
 GARBLED = replace(R2, payment_ref="PAY-1")
@@ -76,13 +82,13 @@ GARBLED = replace(R2, payment_ref="PAY-1")
         pytest.param(
             [C1, replace(R2, fee_minor=40, net_minor=960)],
             "CAPTURED",
-            [reported("w2", ReasonCode.FEE_MISMATCH, C1, R2)],
+            [reported("w2", ExceptionReason.FEE_MISMATCH, C1, R2)],
             id="wrong fee",
         ),
         pytest.param(
             [C1, replace(wrong(R2), currency="EUR")],
             "CAPTURED",
-            [reported("w2", ReasonCode.CURRENCY_MISMATCH, C1, R2)],
+            [reported("w2", ExceptionReason.CURRENCY_MISMATCH, C1, R2)],
             id="wrong currency comes before a wrong amount",
         ),
         pytest.param(
@@ -111,7 +117,7 @@ GARBLED = replace(R2, payment_ref="PAY-1")
             [C1, C1_AGAIN, R1, R2],
             None,
             [
-                reported("w1", ReasonCode.DUPLICATE_CAPTURE, C1, C1_AGAIN, R1),
+                reported("w1", ExceptionReason.DUPLICATE_CAPTURE, C1, C1_AGAIN, R1),
                 reported("w2", UNKNOWN, R2),
             ],
             id="two captures in one window",
@@ -140,8 +146,8 @@ def test_the_model_flags_an_unpaid_payment_from_the_seventh_day_on(
 
     assert result.statuses == {REF: "CAPTURED"}
     assert result.waiting == (frozenset() if overdue else {REF})
-    flagged = [reported("w1", ReasonCode.MISSING_IN_SETTLEMENT, C1)] * overdue
-    set_aside = [reported("w2", ReasonCode.GARBLED_REFERENCE, row) for row in garbled]
+    flagged = [reported("w1", ExceptionReason.MISSING_IN_SETTLEMENT, C1)] * overdue
+    set_aside = [reported("w2", ExceptionReason.GARBLED_REFERENCE, row) for row in garbled]
     assert result.exceptions == Counter([*flagged, *set_aside])
 
 
@@ -155,13 +161,13 @@ def test_the_model_knows_the_lines_of_each_entry() -> None:
     entries = expected_result(events_of(C1, R2)).entries
 
     assert entries[f"capture:{REF}"].lines == (
-        Line("provider_receivable", "D", 1000, "USD"),
-        Line("merchant_payable", "C", 1000, "USD"),
+        JournalLine("provider_receivable", "D", 1000, "USD"),
+        JournalLine("merchant_payable", "C", 1000, "USD"),
     )
     assert entries[f"settle:{REF}"].lines == (
-        Line("cash_in_transit", "D", 970, "USD"),
-        Line("provider_fees", "D", 30, "USD"),
-        Line("provider_receivable", "C", 1000, "USD"),
+        JournalLine("cash_in_transit", "D", 970, "USD"),
+        JournalLine("provider_fees", "D", 30, "USD"),
+        JournalLine("provider_receivable", "C", 1000, "USD"),
     )
     assert entries[f"settle:{REF}"].evidence == (C1.evidence, R2.evidence)
 
@@ -179,18 +185,20 @@ def test_the_model_refuses_what_depends_on_the_order() -> None:
 # The comparison
 
 
-def posted(*facts: Fact, order: Sequence[str] = ("w1", "w2", "w3")) -> InMemoryLedger:
-    ledger = InMemoryLedger()
+def posted(*facts: Fact, order: Sequence[str] = ("w1", "w2", "w3")) -> LedgerInMemoryAdapter:
+    ledger = LedgerInMemoryAdapter()
     post_windows(ledger, facts, order)
     return ledger
 
 
-def post_windows(ledger: InMemoryLedger, facts: Sequence[Fact], order: Sequence[str]) -> None:
+def post_windows(
+    ledger: LedgerInMemoryAdapter, facts: Sequence[Fact], order: Sequence[str]
+) -> None:
     for window_id in order:
         of_window = [fact for fact in facts if fact.window_id == window_id]
-        captures = [fact for fact in of_window if isinstance(fact, PaymentCaptured)]
+        captures = [fact for fact in of_window if isinstance(fact, PaymentCapturedEvent)]
         rows = [fact for fact in of_window if isinstance(fact, SettlementRow)]
-        post_facts(ledger, workers=1)(captures, rows, DATES[window_id])
+        build_fact_posting_service(ledger, workers=1).post_facts(captures, rows, DATES[window_id])
 
 
 @pytest.mark.parametrize("order", list(permutations(DATES)))
@@ -240,7 +248,9 @@ def test_a_duplicate_that_names_the_wrong_rows_makes_a_difference(
     The exception for the row of `w3` is wrong.
     """
     ledger = posted(C1, R1, R2)
-    ledger.open(ReconException(window_id, REPEATED, tuple(row.evidence for row in rows)))
+    ledger.open_exception(
+        ReconciliationException(window_id, REPEATED, tuple(row.evidence for row in rows))
+    )
 
     events = events_of(C1, R1, R2, R3)
     assert result_of(ledger, events) != result_of(posted(C1, R1, R2, R3), events)
@@ -249,27 +259,32 @@ def test_a_duplicate_that_names_the_wrong_rows_makes_a_difference(
 # The check of the accounts
 
 
-def change_card(ledger: InMemoryLedger, entry: Entry | None = None, **fields: object) -> None:
+def change_card(
+    ledger: LedgerInMemoryAdapter, entry: JournalEntry | None = None, **fields: object
+) -> None:
     """Write what no step of the domain would."""
-    card = ledger.card(REF)
+    card = ledger.get_payment_card(REF)
     after = replace(card, revision=card.revision + 1, **fields)  # type: ignore[arg-type]
-    assert ledger.apply(Change(card, after, entry))
+    assert ledger.apply_payment_change(PaymentChange(card, after, entry))
 
 
-def flag_without_the_card(ledger: InMemoryLedger) -> None:
+def flag_without_the_card(ledger: LedgerInMemoryAdapter) -> None:
     change_card(ledger, awaiting=None)
-    ledger.open(FLAGGED)
+    ledger.open_exception(FLAGGED)
 
 
 def payout(
     entry_id: str, amount: int, ref: str = REF, account: str = "provider_receivable"
-) -> Entry:
-    lines = (Line("cash_in_transit", "D", amount, "USD"), Line(account, "C", amount, "USD"))
-    return Entry(entry_id, ref, "settlement", (C1.evidence, R2.evidence), lines)
+) -> JournalEntry:
+    lines = (
+        JournalLine("cash_in_transit", "D", amount, "USD"),
+        JournalLine(account, "C", amount, "USD"),
+    )
+    return JournalEntry(entry_id, ref, "settlement", (C1.evidence, R2.evidence), lines)
 
 
-FLAGGED = ReconException("w1", ReasonCode.MISSING_IN_SETTLEMENT, (C1.evidence,))
-CLOSED = Closing(FLAGGED, closed_by=Evidence("w2", "r1"))
+FLAGGED = ReconciliationException("w1", ExceptionReason.MISSING_IN_SETTLEMENT, (C1.evidence,))
+CLOSED = ExceptionClosing(FLAGGED, closed_by=Evidence("w2", "r1"))
 
 
 @pytest.mark.parametrize(
@@ -278,15 +293,19 @@ CLOSED = Closing(FLAGGED, closed_by=Evidence("w2", "r1"))
         pytest.param([C1], lambda ledger: change_card(ledger, awaiting=None), id="unexplained"),
         pytest.param(
             [C1],
-            lambda ledger: change_card(ledger, awaiting=Awaiting.OVERDUE),
+            lambda ledger: change_card(ledger, awaiting=WaitingStatus.OVERDUE),
             id="overdue without an exception",
         ),
-        pytest.param([C1], lambda ledger: ledger.open(FLAGGED), id="flagged, but waits"),
-        pytest.param([C1], lambda ledger: ledger.close(CLOSED), id="not flagged any more, waits"),
-        pytest.param([C1, R1], lambda ledger: ledger.open(FLAGGED), id="settled, but flagged"),
+        pytest.param([C1], lambda ledger: ledger.open_exception(FLAGGED), id="flagged, but waits"),
+        pytest.param(
+            [C1], lambda ledger: ledger.close_exception(CLOSED), id="not flagged any more, waits"
+        ),
+        pytest.param(
+            [C1, R1], lambda ledger: ledger.open_exception(FLAGGED), id="settled, but flagged"
+        ),
         pytest.param(
             [C1, R1],
-            lambda ledger: change_card(ledger, awaiting=Awaiting.WAITING),
+            lambda ledger: change_card(ledger, awaiting=WaitingStatus.WAITING),
             id="settled, but waits",
         ),
         pytest.param(
@@ -303,7 +322,7 @@ CLOSED = Closing(FLAGGED, closed_by=Evidence("w2", "r1"))
         ),
         pytest.param(
             [C1, wrong(R2)],
-            lambda ledger: change_card(ledger, awaiting=Awaiting.WAITING),
+            lambda ledger: change_card(ledger, awaiting=WaitingStatus.WAITING),
             id="paid wrongly, but waits",
         ),
         pytest.param([C1], flag_without_the_card, id="flagged, but its card is not"),
@@ -332,7 +351,7 @@ CLOSED = Closing(FLAGGED, closed_by=Evidence("w2", "r1"))
     ],
 )
 def test_the_accounts_are_refused(
-    facts: Sequence[Fact], damage: Callable[[InMemoryLedger], None]
+    facts: Sequence[Fact], damage: Callable[[LedgerInMemoryAdapter], None]
 ) -> None:
     ledger = posted(*facts)
     check_accounts(ledger)
@@ -343,12 +362,12 @@ def test_the_accounts_are_refused(
         check_accounts(ledger)
 
 
-class AltersTheList(InMemoryLedger):
+class AltersTheList(LedgerInMemoryAdapter):
     def __init__(self, lines: set[tuple[date, str]]) -> None:
         super().__init__()
         self._lines = lines
 
-    def waiting(self) -> set[tuple[date, str]]:
+    def list_waiting_payments(self) -> set[tuple[date, str]]:
         return self._lines
 
 

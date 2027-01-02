@@ -110,5 +110,5 @@ jobs:
         run: |
           uv run --isolated --no-project --with dist/*.whl \
             python -c "import entrypoints.aws_check.command, entrypoints.bench.command, \
-              entrypoints.lambdas.split_files.handler, entrypoints.lambdas.record_events.handler, \
-              entrypoints.lambdas.post_parts.handler"
+              entrypoints.lambdas.split_files.split_files, entrypoints.lambdas.record_events.record_events, \
+              entrypoints.lambdas.post_parts.post_parts"

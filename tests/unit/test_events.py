@@ -4,25 +4,25 @@ from typing import Any
 
 import pytest
 
-from domain.events import (
+from domain.models.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
     MAX_SUBJECT_BYTES,
     MAX_TEXT_BYTES,
-    DayStarted,
+    DayStartedEvent,
     Notice,
-    PaymentCaptured,
+    PaymentCapturedEvent,
     SettlementRow,
-    WindowClosed,
+    WindowClosedEvent,
 )
-from domain.refs import make_ref
+from domain.models.payment_ref import make_ref
 from tests.fakes import WINDOW_DATE
 
 REF = make_ref(1)
 
 
-def capture(**changes: Any) -> PaymentCaptured:
+def capture(**changes: Any) -> PaymentCapturedEvent:
     fields: dict[str, Any] = {
         "event_id": "c1",
         "window_id": "w1",
@@ -31,7 +31,7 @@ def capture(**changes: Any) -> PaymentCaptured:
         "currency": "USD",
         "expected_fee_minor": 30,
     }
-    return PaymentCaptured(**(fields | changes))
+    return PaymentCapturedEvent(**(fields | changes))
 
 
 def row(**changes: Any) -> SettlementRow:
@@ -47,7 +47,7 @@ def row(**changes: Any) -> SettlementRow:
     return SettlementRow(**(fields | changes))
 
 
-def close(**changes: Any) -> WindowClosed:
+def close(**changes: Any) -> WindowClosedEvent:
     fields: dict[str, Any] = {
         "event_id": "x1",
         "window_id": "w1",
@@ -55,7 +55,7 @@ def close(**changes: Any) -> WindowClosed:
         "expected_rows": 1,
         "window_date": WINDOW_DATE,
     }
-    return WindowClosed(**(fields | changes))
+    return WindowClosedEvent(**(fields | changes))
 
 
 def notice(**changes: Any) -> Notice:
@@ -71,7 +71,7 @@ def notice(**changes: Any) -> Notice:
 @pytest.mark.parametrize("bad", [10.0, True, "10", None])
 def test_money_must_be_int(bad: Any) -> None:
     with pytest.raises(TypeError):
-        PaymentCaptured("c1", "w1", make_ref(1), bad, "USD", 0)
+        PaymentCapturedEvent("c1", "w1", make_ref(1), bad, "USD", 0)
 
 
 @pytest.mark.parametrize("bad", [10.0, True, "10", None])
@@ -247,18 +247,20 @@ def test_a_window_a_day_and_a_notice_need_a_plain_date_from_2000_on(
     with pytest.raises(error, match="window_date"):
         close(window_date=value)
     with pytest.raises(error, match=r"^day "):
-        DayStarted(value)
+        DayStartedEvent(value)
     with pytest.raises(error, match="notice_date"):
         notice(notice_date=value)
 
 
 def test_the_earliest_date_is_the_first_day_of_2000() -> None:
     assert close(window_date=date(2000, 1, 1)).window_date == date(2000, 1, 1)
-    assert DayStarted(date(2000, 1, 1)).day == date(2000, 1, 1)
+    assert DayStartedEvent(date(2000, 1, 1)).day == date(2000, 1, 1)
     assert notice(notice_date=date(2000, 1, 1)).notice_date == date(2000, 1, 1)
 
 
 @pytest.mark.parametrize("event", [capture(), row(), close()])
-def test_events_are_immutable(event: PaymentCaptured | SettlementRow | WindowClosed) -> None:
+def test_events_are_immutable(
+    event: PaymentCapturedEvent | SettlementRow | WindowClosedEvent,
+) -> None:
     with pytest.raises(FrozenInstanceError):
         event.event_id = "other"  # type: ignore[misc]

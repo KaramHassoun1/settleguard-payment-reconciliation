@@ -16,18 +16,24 @@ from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
 import entrypoints
-from adapters import aws as clients
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.dynamodb.notices import DynamoNotices
-from application.codec import to_json
-from domain.events import DayStarted, Event, Notice, PaymentCaptured, WindowClosed
-from domain.matching import missing_in_settlement
-from domain.refs import make_ref
+from adapters.aws import client as clients
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.dynamodb.notice_dynamodb_adapter import NoticeDynamoDbAdapter
+from domain.models.events import (
+    DayStartedEvent,
+    Event,
+    Notice,
+    PaymentCapturedEvent,
+    WindowClosedEvent,
+)
+from domain.models.message_codec import event_to_json
+from domain.models.payment_match import build_missing_in_settlement_exception
+from domain.models.payment_ref import make_ref
 from synthetic.generator import generate
-from tests.assembly import close_window
-from tests.fakes import InMemoryLedger, digest_of, facts_of, stored
+from tests.assembly import build_window_closing_service
+from tests.fakes import LedgerInMemoryAdapter, digest_of, facts_of, stored
 from tests.simulated_aws import notification, sqs_record
 
 LAMBDAS = "entrypoints.lambdas"
@@ -56,8 +62,8 @@ class Deployment:
     """A bucket and queues in moto, and the functions as a new process imports them."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.s3: S3Client = clients.s3_client()
-        self.sqs: SQSClient = clients.sqs_client()
+        self.s3: S3Client = clients.build_s3_client()
+        self.sqs: SQSClient = clients.build_sqs_client()
         self.s3.create_bucket(Bucket=BUCKET)
         self.urls = {
             name: self.sqs.create_queue(QueueName=name)["QueueUrl"] for name in QUEUES.values()
@@ -69,7 +75,7 @@ class Deployment:
 
         # How often the functions made each client.
         self.built: Counter[str] = Counter()
-        for name in ("s3_client", "sqs_client", "dynamodb_client"):
+        for name in ("build_s3_client", "build_sqs_client", "build_dynamodb_client"):
             monkeypatch.setattr(clients, name, self._counted(name, getattr(clients, name)))
 
         # All of them, as the wiring keeps what it has built. `entrypoints` also holds `lambdas` as
@@ -78,7 +84,7 @@ class Deployment:
             monkeypatch.delitem(sys.modules, module)
         monkeypatch.delattr(entrypoints, "lambdas", raising=False)
         self.handlers: dict[str, Callable[[Any, object], Any]] = {
-            name: getattr(importlib.import_module(f"{LAMBDAS}.{name}.handler"), name)
+            name: getattr(importlib.import_module(f"{LAMBDAS}.{name}.{name}"), name)
             for name in NEEDED
         }
 
@@ -95,7 +101,7 @@ class Deployment:
         assert response == {"batchItemFailures": []}
 
     def upload(self, name: str, events: list[Event]) -> None:
-        body = "\n".join(map(to_json, events)).encode()
+        body = "\n".join(map(event_to_json, events)).encode()
         self.s3.put_object(Bucket=BUCKET, Key=name, Body=body)
         self.call("split_files", sqs_record("m0", notification(name)))
 
@@ -131,7 +137,7 @@ def test_a_window_goes_through_the_three_functions(
     client: DynamoDBClient, table_name: str, aws: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TABLE_NAME", table_name)
-    monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
+    monkeypatch.setattr(clients, "build_dynamodb_client", lambda: client)
     deployment = Deployment(monkeypatch)
     data = generate(1, 20)
     notice = Notice("N-12", date(2027, 1, 1), "New fee", "The fee for EUR is 3.1% + 0.30.")
@@ -143,12 +149,14 @@ def test_a_window_goes_through_the_three_functions(
     deployment.drain("events", "record_events")
     deployment.drain("parts", "post_parts")
 
-    expected = InMemoryLedger()
-    assert close_window(stored(facts_of(data)), expected, workers=1)(data.close)
-    assert digest_of(DynamoLedger(client, table_name)) == digest_of(expected)
-    assert len(DynamoFactStore(client, table_name).posted_parts("w1")) == 1
+    expected = LedgerInMemoryAdapter()
+    assert build_window_closing_service(stored(facts_of(data)), expected, workers=1).close_window(
+        data.close
+    )
+    assert digest_of(LedgerDynamoDbAdapter(client, table_name)) == digest_of(expected)
+    assert len(FactDynamoDbAdapter(client, table_name).list_posted_parts("w1")) == 1
     # Recorded, and not counted as a fact of the window.
-    assert DynamoNotices(client, table_name).notice("N-12") == notice
+    assert NoticeDynamoDbAdapter(client, table_name).find_notice("N-12") == notice
     assert deployment.receive("events-dead-letters") == []
     assert deployment.receive("parts-dead-letters") == []
 
@@ -158,13 +166,15 @@ def test_a_day_goes_to_the_calendar_and_to_every_section(
     client: DynamoDBClient, table_name: str, aws: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TABLE_NAME", table_name)
-    monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
+    monkeypatch.setattr(clients, "build_dynamodb_client", lambda: client)
     deployment = Deployment(monkeypatch)
-    day = to_json(DayStarted(date(2027, 1, 8))).replace("2027-01-08", "2027-01-08T06:00:00Z")
+    day = event_to_json(DayStartedEvent(date(2027, 1, 8))).replace(
+        "2027-01-08", "2027-01-08T06:00:00Z"
+    )
 
     deployment.call("record_events", sqs_record("m0", day))
 
-    assert DynamoCalendar(client, table_name).latest() == date(2027, 1, 8)
+    assert CalendarDynamoDbAdapter(client, table_name).find_latest_day() == date(2027, 1, 8)
     sections = []
     while messages := deployment.receive("parts"):
         sections += [json.loads(message["body"]) for message in messages]
@@ -174,15 +184,15 @@ def test_a_day_goes_to_the_calendar_and_to_every_section(
     }
 
     # A window that is posted after it finds the day in the table.
-    sale = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
-    deployment.call("record_events", sqs_record("m1", to_json(sale)))
-    close = WindowClosed("close", "w1", 1, 0, date(2027, 1, 1))
-    deployment.call("record_events", sqs_record("m2", to_json(close)))
+    sale = PaymentCapturedEvent("c1", "w1", make_ref(1), 1000, "USD", 30)
+    deployment.call("record_events", sqs_record("m1", event_to_json(sale)))
+    close = WindowClosedEvent("close", "w1", 1, 0, date(2027, 1, 1))
+    deployment.call("record_events", sqs_record("m2", event_to_json(close)))
     deployment.drain("parts", "post_parts")
 
-    ledger = DynamoLedger(client, table_name)
-    assert ledger.exceptions() == [missing_in_settlement(sale)]
-    assert ledger.waiting() == set()
+    ledger = LedgerDynamoDbAdapter(client, table_name)
+    assert ledger.list_open_exceptions() == [build_missing_in_settlement_exception(sale)]
+    assert ledger.list_waiting_payments() == set()
     assert deployment.receive("events-dead-letters") == []
     assert deployment.receive("parts-dead-letters") == []
 
@@ -192,30 +202,33 @@ def test_the_setting_of_the_waiting_days_reaches_late_windows_and_sections(
     client: DynamoDBClient, table_name: str, aws: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TABLE_NAME", table_name)
-    monkeypatch.setattr(clients, "dynamodb_client", lambda: client)
+    monkeypatch.setattr(clients, "build_dynamodb_client", lambda: client)
     deployment = Deployment(monkeypatch)
     monkeypatch.setenv("WAITING_DAYS", "3")
     # Both windows are 3 days old on 8 January, which is not overdue with the usual 7.
-    first = PaymentCaptured("c1", "w1", make_ref(1), 1000, "USD", 30)
-    late = PaymentCaptured("c2", "w2", make_ref(2), 1000, "USD", 30)
+    first = PaymentCapturedEvent("c1", "w1", make_ref(1), 1000, "USD", 30)
+    late = PaymentCapturedEvent("c2", "w2", make_ref(2), 1000, "USD", 30)
 
-    def post_window(sale: PaymentCaptured) -> None:
-        close = WindowClosed("close", sale.window_id, 1, 0, date(2027, 1, 5))
+    def post_window(sale: PaymentCapturedEvent) -> None:
+        close = WindowClosedEvent("close", sale.window_id, 1, 0, date(2027, 1, 5))
         for event in (sale, close):
-            deployment.call("record_events", sqs_record("m0", to_json(event)))
+            deployment.call("record_events", sqs_record("m0", event_to_json(event)))
         deployment.drain("parts", "post_parts")
 
     post_window(first)
-    day = to_json(DayStarted(date(2027, 1, 8)))
+    day = event_to_json(DayStartedEvent(date(2027, 1, 8)))
     deployment.call("record_events", sqs_record("m1", day))
     deployment.drain("parts", "post_parts")
-    ledger = DynamoLedger(client, table_name)
-    assert ledger.exceptions() == [missing_in_settlement(first)]
+    ledger = LedgerDynamoDbAdapter(client, table_name)
+    assert ledger.list_open_exceptions() == [build_missing_in_settlement_exception(first)]
 
     post_window(late)
 
-    expected = [missing_in_settlement(first), missing_in_settlement(late)]
-    assert Counter(ledger.exceptions()) == Counter(expected)
+    expected = [
+        build_missing_in_settlement_exception(first),
+        build_missing_in_settlement_exception(late),
+    ]
+    assert Counter(ledger.list_open_exceptions()) == Counter(expected)
     assert deployment.receive("parts-dead-letters") == []
 
 

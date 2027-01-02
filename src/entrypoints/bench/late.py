@@ -8,35 +8,35 @@ from __future__ import annotations
 
 import time
 
-from application.codec import work_from_json
-from application.use_cases.flag_payment import FlagPayment
-from application.use_cases.flag_section import FlagSection
-from application.use_cases.start_day import StartDay
-from application.use_cases.start_day_in_sections import StartDayInSections
-from application.waiting import Section
-from domain.events import DayStarted
+from domain.models.events import DayStartedEvent
+from domain.models.message_codec import work_from_json
+from domain.models.waiting_section import WaitingSection
+from domain.services.day_start_in_sections_service import DayStartInSectionsService
+from domain.services.day_start_service import DayStartService
+from domain.services.overdue_payment_service import OverduePaymentService
+from domain.services.overdue_section_service import OverdueSectionService
 from entrypoints.bench.checks import check_flagged, check_paid
-from entrypoints.bench.report import LateResult, StageResult
-from entrypoints.bench.stages import WORKERS, Outbox, Tally, close, record, stage
-from entrypoints.bench.wiring import Stores, temporary_stores
+from entrypoints.bench.report import LatePaymentResult, StageResult
+from entrypoints.bench.stages import WORKERS, MessageOutbox, ProgressCounter, close, record, stage
+from entrypoints.bench.wiring import BenchStores, temporary_stores
 from synthetic.history import LateWindow, late_windows
 
 
 def measure_late(
     payments: int, seed: int, facts_per_part: int | None
-) -> tuple[dict[str, StageResult], LateResult]:
+) -> tuple[dict[str, StageResult], LatePaymentResult]:
     """Time the four stages with `payments` payments each, and check what they leave.
 
     With `facts_per_part`, the windows are closed in parts and the day is handled in sections.
     """
     windows = late_windows(seed, payments, first_ref=1)
-    posted, flagged = Tally(), Tally()
+    posted, flagged = ProgressCounter(), ProgressCounter()
     stages: dict[str, StageResult] = {}
     closes: list[float] = []
     parts: list[float] = []
     sections: list[float] = []
 
-    def post(stores: Stores, name: str, window: LateWindow) -> None:
+    def post(stores: BenchStores, name: str, window: LateWindow) -> None:
         record(stores.facts, window.close.window_id, window.facts)
         posted.value = 0
         with stage(name, posted, payments) as timer:
@@ -61,7 +61,7 @@ def measure_late(
         with stage("check the flags"):
             overdue = check_flagged(stores.ledger, windows)
 
-    return stages, LateResult(
+    return stages, LatePaymentResult(
         payments=payments,
         parts=len(parts),
         slowest_close_seconds=max(closes),
@@ -80,22 +80,26 @@ def measure_late(
     )
 
 
-def _start_day(stores: Stores, event: DayStarted, facts_per_part: int | None) -> list[float]:
+def _start_day(
+    stores: BenchStores, event: DayStartedEvent, facts_per_part: int | None
+) -> list[float]:
     """Handle the day message, and return what each section took, if it went in sections."""
     _, ledger, calendar = stores
-    flag_section = FlagSection(ledger, FlagPayment(cards=ledger), workers=WORKERS)
+    overdue_section_service = OverdueSectionService(
+        ledger, OverduePaymentService(payment_card_port=ledger), workers=WORKERS
+    )
     if facts_per_part is None:
-        StartDay(calendar, flag_section)(event)
+        DayStartService(calendar, overdue_section_service).start_day(event)
         return []
-    outbox = Outbox()
-    StartDayInSections(calendar, sections=outbox)(event)
+    outbox = MessageOutbox()
+    DayStartInSectionsService(calendar, section_sender_port=outbox).start_day(event)
     seconds = []
     for message in outbox.messages:
         # Decoded from the message, as the function that flags a section gets it.
         section = work_from_json(message.body)
-        if not isinstance(section, Section):
+        if not isinstance(section, WaitingSection):
             raise RuntimeError(f"not a section of the waiting list: {section}")
         start = time.perf_counter()
-        flag_section(section)
+        overdue_section_service.flag_section(section)
         seconds.append(time.perf_counter() - start)
     return seconds

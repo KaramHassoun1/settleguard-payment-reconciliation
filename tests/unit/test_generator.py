@@ -5,13 +5,13 @@ from datetime import date
 
 import pytest
 
-from domain.events import PaymentCaptured, SettlementRow
-from domain.matching import ReasonCode, match
-from domain.refs import is_valid_ref, make_ref
+from domain.models.events import PaymentCapturedEvent, SettlementRow
+from domain.models.payment_match import ExceptionReason, match_window
+from domain.models.payment_ref import is_valid_ref, make_ref
 from synthetic.generator import Dataset, generate
 
 
-def facts(data: Dataset) -> list[PaymentCaptured | SettlementRow]:
+def facts(data: Dataset) -> list[PaymentCapturedEvent | SettlementRow]:
     return [*data.captures, *data.rows]
 
 
@@ -42,20 +42,20 @@ def test_matcher_agrees_with_answer_key(seed: int) -> None:
     data = generate(seed, 500)
     assert len(data.rows) == 500
 
-    result = match(data.captures, data.rows)
+    result = match_window(data.captures, data.rows)
 
     assert frozenset(result.exceptions) == data.answer_key
     assert frozenset(result.waiting) == data.waiting
     # A payment without a row is an exception only days later, never within its window.
-    assert {e.reason for e in data.answer_key} == set(ReasonCode) - {
-        ReasonCode.DUPLICATE_CAPTURE,
-        ReasonCode.MISSING_IN_SETTLEMENT,
+    assert {e.reason for e in data.answer_key} == set(ExceptionReason) - {
+        ExceptionReason.DUPLICATE_CAPTURE,
+        ExceptionReason.MISSING_IN_SETTLEMENT,
     }
 
 
 def test_the_payments_behind_garbled_rows_wait_like_those_without_a_row() -> None:
     data = generate(1, 500)
-    garbled = [e for e in data.answer_key if e.reason is ReasonCode.GARBLED_REFERENCE]
+    garbled = [e for e in data.answer_key if e.reason is ExceptionReason.GARBLED_REFERENCE]
 
     assert 0 < len(garbled) < len(data.waiting)
     assert data.waiting <= set(data.captures)
@@ -66,7 +66,7 @@ def test_the_payments_behind_garbled_rows_wait_like_those_without_a_row() -> Non
 def test_smallest_window_has_exactly_the_rows_asked_for(seed: int) -> None:
     data = generate(seed, 20)
 
-    result = match(data.captures, data.rows)
+    result = match_window(data.captures, data.rows)
     assert len(data.rows) == 20
     assert frozenset(result.exceptions) == data.answer_key
     assert frozenset(result.waiting) == data.waiting

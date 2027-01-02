@@ -11,18 +11,18 @@ ENDPOINT_PORT = 18000
 
 
 @dataclass(frozen=True)
-class Environment:
+class BenchEnvironment:
     python: str
     machine: str
     cpu_count: int | None
     dynamodb_local: str
 
 
-def environment() -> Environment:
+def environment() -> BenchEnvironment:
     cpu = _output("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor()
     # The server does not report its version, so ask Docker which image holds the port.
     image = _output("docker", "ps", "--filter", f"publish={ENDPOINT_PORT}", "--format={{.Image}}")
-    return Environment(
+    return BenchEnvironment(
         python=platform.python_version(),
         machine=f"{cpu}, {platform.system()} {platform.release()} {platform.machine()}",
         cpu_count=os.cpu_count(),

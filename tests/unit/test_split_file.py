@@ -2,13 +2,14 @@ from collections.abc import Iterable, Iterator
 
 import pytest
 
-from application.messages import can_carry
-from application.ports import FileStore, MessageSender, OutgoingMessage
-from application.use_cases.split_file import SplitFile, SplitReport
-from tests.fakes import RecordingSender
+from domain.models.message import OutgoingMessage, can_carry
+from domain.ports.file_reader_port import FileReaderPort
+from domain.ports.message_sender_port import MessageSenderPort
+from domain.services.file_splitting_service import FileSplitReport, FileSplittingService
+from tests.fakes import MessageInMemoryAdapter
 
 
-class Files(FileStore):
+class Files(FileReaderPort):
     """Holds one file, counting the lines that were read."""
 
     def __init__(self, content: bytes) -> None:
@@ -17,32 +18,34 @@ class Files(FileStore):
         if self._lines[-1] == b"":
             del self._lines[-1]
 
-    def lines(self, name: str) -> Iterator[bytes]:
+    def list_file_lines(self, name: str) -> Iterator[bytes]:
         for line in self._lines:
             self.read += 1
             yield line
 
 
-def split(content: bytes) -> tuple[SplitReport, list[str], list[OutgoingMessage]]:
-    events, dead_letters = RecordingSender(), RecordingSender()
-    report = SplitFile(Files(content), events, dead_letters)("inbox/day.jsonl")
+def split(content: bytes) -> tuple[FileSplitReport, list[str], list[OutgoingMessage]]:
+    events, dead_letters = MessageInMemoryAdapter(), MessageInMemoryAdapter()
+    report = FileSplittingService(Files(content), events, dead_letters).split_file(
+        "inbox/day.jsonl"
+    )
     return report, [message.body for message in events.messages], dead_letters.messages
 
 
 def test_a_file_written_on_windows_is_read_whole() -> None:
     report, bodies, dead = split(b"\xef\xbb\xbf{a}\r\n\r\n{b}")
 
-    assert report == SplitReport(sent=2, refused=0)
+    assert report == FileSplitReport(sent=2, refused=0)
     assert bodies == ["{a}", "{b}"]
     assert dead == []
 
 
 def test_an_empty_file_sends_nothing() -> None:
-    assert split(b"") == (SplitReport(0, 0), [], [])
+    assert split(b"") == (FileSplitReport(0, 0), [], [])
 
 
 def test_blank_lines_are_skipped() -> None:
-    assert split(b"\n  \n\t\r\n{a}\n\n") == (SplitReport(1, 0), ["{a}"], [])
+    assert split(b"\n  \n\t\r\n{a}\n\n") == (FileSplitReport(1, 0), ["{a}"], [])
 
 
 def test_only_the_first_line_loses_a_byte_order_mark() -> None:
@@ -65,7 +68,7 @@ def test_only_the_first_line_loses_a_byte_order_mark() -> None:
 def test_a_bad_line_is_set_aside_with_its_file_and_line_number(line: bytes, reason: str) -> None:
     report, bodies, dead = split(b"{a}\n\n" + line + b"\r\n{b}\n")
 
-    assert report == SplitReport(sent=2, refused=1)
+    assert report == FileSplitReport(sent=2, refused=1)
     assert bodies == ["{a}", "{b}"]
     [letter] = dead
     assert letter.attributes == {"reason": reason, "file": "inbox/day.jsonl", "line": "3"}
@@ -76,7 +79,7 @@ def test_a_bad_line_is_set_aside_with_its_file_and_line_number(line: bytes, reas
 def test_a_line_of_exactly_the_longest_length_is_sent() -> None:
     report, _, _ = split(b"x" * 1_000_000 + b"\r\n")
 
-    assert report == SplitReport(sent=1, refused=0)
+    assert report == FileSplitReport(sent=1, refused=0)
 
 
 def test_a_file_of_2_500_lines_is_sent_in_groups() -> None:
@@ -84,14 +87,16 @@ def test_a_file_of_2_500_lines_is_sent_in_groups() -> None:
     ahead: list[int] = []
     bodies: list[str] = []
 
-    class Watching(MessageSender):
-        def send(self, messages: Iterable[OutgoingMessage]) -> None:
+    class Watching(MessageSenderPort):
+        def send_messages(self, messages: Iterable[OutgoingMessage]) -> None:
             ahead.append(files.read - len(bodies))
             bodies.extend(message.body for message in messages)
 
-    report = SplitFile(files, Watching(), RecordingSender())("inbox/day.jsonl")
+    report = FileSplittingService(files, Watching(), MessageInMemoryAdapter()).split_file(
+        "inbox/day.jsonl"
+    )
 
-    assert report == SplitReport(sent=2500, refused=0)
+    assert report == FileSplitReport(sent=2500, refused=0)
     assert bodies == [str(number) for number in range(2500)]
     assert ahead == [1000, 1000, 500]
 
@@ -99,11 +104,13 @@ def test_a_file_of_2_500_lines_is_sent_in_groups() -> None:
 def test_a_failed_send_stops_the_file() -> None:
     files = Files(b"{a}\n" * 2500)
 
-    class Failing(MessageSender):
-        def send(self, messages: Iterable[OutgoingMessage]) -> None:
+    class Failing(MessageSenderPort):
+        def send_messages(self, messages: Iterable[OutgoingMessage]) -> None:
             raise ConnectionError("queue unreachable")
 
     with pytest.raises(ConnectionError):
-        SplitFile(files, Failing(), RecordingSender())("inbox/day.jsonl")
+        FileSplittingService(files, Failing(), MessageInMemoryAdapter()).split_file(
+            "inbox/day.jsonl"
+        )
 
     assert files.read == 1000

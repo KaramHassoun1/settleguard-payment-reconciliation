@@ -4,8 +4,8 @@ from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_sns as sns
 from constructs import Construct
 
-from entrypoints.lambdas import settings
-from entrypoints.lambdas.post_parts.handler import post_parts
+from config import settings
+from entrypoints.lambdas.post_parts.post_parts import post_parts
 from settleguard_infra.part import PartStack
 from settleguard_infra.worker import Worker, add_function, add_queues, allow
 

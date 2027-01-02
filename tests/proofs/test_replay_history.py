@@ -15,18 +15,25 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from application.ports import Fact, LedgerReader
-from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
-from domain.matching import ReasonCode
-from domain.refs import make_ref
+from domain.models.events import (
+    DayStartedEvent,
+    Event,
+    PaymentCapturedEvent,
+    SettlementRow,
+    WindowClosedEvent,
+)
+from domain.models.fact import Fact
+from domain.models.payment_match import ExceptionReason
+from domain.models.payment_ref import make_ref
+from domain.ports.ledger_reader_port import LedgerReaderPort
 from synthetic.history import generate_history
-from tests.assembly import post_facts, start_day
+from tests.assembly import build_day_start_service, build_fact_posting_service
 from tests.comparing import answer_key_of, check_accounts, result_of
 from tests.conftest import temporary_table
 from tests.fakes import (
-    InMemoryCalendar,
-    InMemoryLedger,
-    InMemoryQueue,
+    CalendarInMemoryAdapter,
+    LedgerInMemoryAdapter,
+    MessageQueueInMemoryAdapter,
     contents,
     window_of,
 )
@@ -40,7 +47,7 @@ REPEATS = 30
 
 # The two exceptions that the system closes by itself. A run closes one only if something came in an
 # order that made it open too early.
-CLOSED_BY_THE_SYSTEM = {ReasonCode.MISSING_IN_SETTLEMENT, ReasonCode.MISSING_IN_LEDGER}
+CLOSED_BY_THE_SYSTEM = {ExceptionReason.MISSING_IN_SETTLEMENT, ExceptionReason.MISSING_IN_LEDGER}
 
 
 def shuffled(seed: int, repeats: int = REPEATS) -> list[Event]:
@@ -62,17 +69,17 @@ def shuffled(seed: int, repeats: int = REPEATS) -> list[Event]:
     return [event for _, event in sorted(places, key=lambda place: place[0])]
 
 
-def check(ledger: LedgerReader, events: Sequence[Event]) -> None:
+def check(ledger: LedgerReaderPort, events: Sequence[Event]) -> None:
     check_accounts(ledger)
     assert result_of(ledger, events) == expected_result(events)
 
 
-def check_history(ledger: LedgerReader) -> set[ReasonCode]:
+def check_history(ledger: LedgerReaderPort) -> set[ExceptionReason]:
     """Returns the reasons of the closed exceptions, which are not part of the result."""
     check(ledger, HISTORY.events())
     result = result_of(ledger, HISTORY.events())
     assert (result.statuses, result.waiting, result.exceptions) == answer_key_of(HISTORY)
-    return {closing.exception.reason for closing in ledger.closed_exceptions()}
+    return {closing.exception.reason for closing in ledger.list_closed_exceptions()}
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -103,7 +110,7 @@ def test_ten_replays_of_a_history_change_nothing(new_books: Callable[[], Books],
 
 
 def test_every_order_of_the_windows_gives_one_result() -> None:
-    closed = set[ReasonCode]()
+    closed = set[ExceptionReason]()
     for seed, windows in enumerate(permutations(HISTORY.windows)):
         rng = random.Random(seed)
         # Each day comes before one of the windows or after the last, once, so that no repeat makes
@@ -112,7 +119,7 @@ def test_every_order_of_the_windows_gives_one_result() -> None:
         for day in HISTORY.days:
             rng.choice(steps).insert(0, (day,))
         books = memory_books()
-        deliver(books, InMemoryQueue(), list(chain(*chain(*steps))))
+        deliver(books, MessageQueueInMemoryAdapter(), list(chain(*chain(*steps))))
         closed |= check_history(books.ledger)
 
     assert closed == CLOSED_BY_THE_SYSTEM
@@ -132,7 +139,7 @@ both_kinds_of_order = pytest.mark.parametrize(
 def test_any_history_in_any_order_agrees_with_the_model(mixed: bool, data: st.DataObject) -> None:
     events = data.draw(history_deliveries(mixed=mixed))
     books = memory_books()
-    deliver(books, InMemoryQueue(), events)
+    deliver(books, MessageQueueInMemoryAdapter(), events)
     check(books.ledger, events)
 
 
@@ -147,7 +154,7 @@ def test_any_history_in_any_order_agrees_with_the_model_on_dynamodb(
     events = data.draw(history_deliveries(mixed=mixed))
     with temporary_table(client) as table:
         books = dynamo_books(client, table)
-        deliver(books, InMemoryQueue(), events)
+        deliver(books, MessageQueueInMemoryAdapter(), events)
         check(books.ledger, events)
 
 
@@ -155,18 +162,22 @@ def check_two_captures(books: Books, events: Sequence[Event]) -> None:
     """Which capture is posted depends on the order, so nothing is claimed about the amounts."""
     check_accounts(books.ledger)
     # Every window is posted: each of its events is in an entry, or in an exception that is open.
-    posted = chain.from_iterable(entry.evidence for entry in books.ledger.entries())
-    reported = chain.from_iterable(e.evidence for e in books.ledger.exceptions())
-    facts = [e for e in events if isinstance(e, PaymentCaptured | SettlementRow)]
+    posted = chain.from_iterable(entry.evidence for entry in books.ledger.list_entries())
+    reported = chain.from_iterable(e.evidence for e in books.ledger.list_open_exceptions())
+    facts = [e for e in events if isinstance(e, PaymentCapturedEvent | SettlementRow)]
     assert {*posted, *reported} == {fact.evidence for fact in facts}
     # A row of a payment that has a status has its capture, so it is not unknown any more.
-    statuses = books.ledger.payment_statuses()
+    statuses = books.ledger.list_payment_statuses()
     of_captured = {
         fact.evidence
         for fact in facts
         if isinstance(fact, SettlementRow) and fact.payment_ref in statuses
     }
-    unknown = [e for e in books.ledger.exceptions() if e.reason is ReasonCode.MISSING_IN_LEDGER]
+    unknown = [
+        e
+        for e in books.ledger.list_open_exceptions()
+        if e.reason is ExceptionReason.MISSING_IN_LEDGER
+    ]
     assert of_captured.isdisjoint(chain.from_iterable(e.evidence for e in unknown))
 
 
@@ -178,7 +189,7 @@ def test_a_reference_captured_in_two_windows_never_posts_twice(
 ) -> None:
     events = data.draw(history_deliveries(mixed=mixed, captured_in_two=True))
     books = memory_books()
-    deliver(books, InMemoryQueue(), events)
+    deliver(books, MessageQueueInMemoryAdapter(), events)
     check_two_captures(books, events)
 
 
@@ -193,32 +204,34 @@ def test_a_reference_captured_in_two_windows_never_posts_twice_on_dynamodb(
     events = data.draw(history_deliveries(mixed=mixed, captured_in_two=True))
     with temporary_table(client) as table:
         books = dynamo_books(client, table)
-        deliver(books, InMemoryQueue(), events)
+        deliver(books, MessageQueueInMemoryAdapter(), events)
         check_two_captures(books, events)
 
 
 def action_of(step: Step) -> Action:
     """Posts the window or starts the day, on one thread so that its calls have a fixed order."""
-    captures = [event for event in step if isinstance(event, PaymentCaptured)]
+    captures = [event for event in step if isinstance(event, PaymentCapturedEvent)]
     rows = [event for event in step if isinstance(event, SettlementRow)]
 
-    def act(ledger: InMemoryLedger, calendar: InMemoryCalendar) -> None:
+    def act(ledger: LedgerInMemoryAdapter, calendar: CalendarInMemoryAdapter) -> None:
         match step[-1]:
-            case WindowClosed(window_date=window_date):
-                post_facts(ledger, workers=1, calendar=calendar)(captures, rows, window_date)
-            case DayStarted() as day:
-                start_day(ledger, calendar, workers=1)(day)
+            case WindowClosedEvent(window_date=window_date):
+                build_fact_posting_service(ledger, workers=1, calendar=calendar).post_facts(
+                    captures, rows, window_date
+                )
+            case DayStartedEvent() as day:
+                build_day_start_service(ledger, calendar, workers=1).start_day(day)
 
     return act
 
 
-SALE = PaymentCaptured("sale", "w1", make_ref(1), 1000, "USD", 30)
+SALE = PaymentCapturedEvent("sale", "w1", make_ref(1), 1000, "USD", 30)
 RIGHT = SettlementRow("right", "w1", SALE.payment_ref, 1000, 30, 970, "USD")
 WRONG = replace(RIGHT, event_id="wrong", gross_minor=1100, net_minor=1070)
 AGAIN = replace(RIGHT, event_id="again")
 
 
-def ledgers_of_two_workers(steps: Sequence[Step]) -> Iterator[InMemoryLedger]:
+def ledgers_of_two_workers(steps: Sequence[Step]) -> Iterator[LedgerInMemoryAdapter]:
     """One for every order of the steps, every step that a second worker can overtake, and every
     point at which it can do so.
     """
@@ -245,7 +258,10 @@ def test_two_workers_at_once_on_one_payment_agree_with_the_model(
     is busy with a step, another does the next one, or the same one again, from start to end. It
     does so between any two calls of the first to a store.
     """
-    steps = [window_of("w1", date(2027, 1, 1), [SALE, *first]), (DayStarted(date(2027, 1, 8)),)]
+    steps = [
+        window_of("w1", date(2027, 1, 1), [SALE, *first]),
+        (DayStartedEvent(date(2027, 1, 8)),),
+    ]
     for window_id, rows in (("w2", second), ("w3", third)):
         if rows:
             facts = [replace(row, window_id=window_id) for row in rows]
@@ -267,7 +283,10 @@ def test_two_workers_at_once_on_a_payment_captured_twice_never_post_twice(
     """
     # The amount of the wrong row, which is therefore right for this capture.
     again = replace(SALE, event_id="sale again", window_id="w2", amount_minor=1100)
-    steps = [window_of("w1", date(2027, 1, 1), [SALE, *first]), (DayStarted(date(2027, 1, 8)),)]
+    steps = [
+        window_of("w1", date(2027, 1, 1), [SALE, *first]),
+        (DayStartedEvent(date(2027, 1, 8)),),
+    ]
     facts: list[Fact] = [again, *(replace(row, window_id="w2") for row in second)]
     steps.append(window_of("w2", date(2027, 1, 3), facts))
     if third:

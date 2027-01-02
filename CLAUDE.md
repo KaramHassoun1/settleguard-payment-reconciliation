@@ -18,54 +18,133 @@ ignores.
 
 | Path | Holds | May depend on |
 |---|---|---|
-| `src/domain` | Events, matcher, journal rules, errors | Standard library |
-| `src/application` | Use cases in `use_cases/`, ports, shared steps, event codec | `domain` |
-| `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
-| `src/synthetic` | Data generator | `domain` |
-| `src/entrypoints` | Commands, Lambda handlers and wiring | all of the above |
-| `infra/cdk` | The AWS stacks. Deployment only | `entrypoints.lambdas`: each `handler`, `settings` for the names of the environment variables, and `batch` for types |
+| `src/domain/models` | Events, matcher, payment cards, journal rules, errors, event encoding | Standard library |
+| `src/domain/ports` | The interfaces that the services need | `domain/models` |
+| `src/domain/services` | One class for each use case, and the steps they share | `domain/ports`, `domain/models` |
+| `src/adapters` | The ports, implemented on DynamoDB, SQS, S3 and SQLite, a package for each. `client` in one holds calls that its adapters share | `domain/ports`, `domain/models` |
+| `src/config` | The settings, read from environment variables | `domain/models` |
+| `src/synthetic` | Data generator | `domain/models` |
+| `src/entrypoints` | Commands, Lambda handlers and wiring | All of the above |
+| `infra/cdk` | The AWS stacks. Deployment only | `entrypoints/lambdas`: the module of each function, and `batch` for types. `config`, for the names of the environment variables |
 | `infra/local` | DynamoDB Local | |
 
-Dependencies point inwards only. `adapters` and `synthetic` do not import each other. `domain` and
-`application` never import `boto3`, `botocore` or `sqlite3`, and do no I/O.
+Dependencies point inwards only. `adapters`, `synthetic` and `config` do not import each other.
+`domain` never imports `boto3`, `botocore` or `sqlite3`, and does no I/O. Within it, services may
+import ports and models, and ports only models. An adapter imports ports and models, never a
+service.
 
-Only tests and the wiring modules build the adapters of `src/adapters`. The wiring modules are
+Only tests and the wiring modules build adapters. The wiring modules are
 `entrypoints/lambdas/*/wiring.py`, `entrypoints/bench/wiring.py` and
 `entrypoints/aws_check/stack.py`. One in any other place needs an entry in `ignored_imports` in
-`pyproject.toml`. The only other entry there is for the handler of `split_files`, which imports
-`created_names`.
+`pyproject.toml`. The only other entry there is for `split_files.py`, which imports
+`list_created_file_names`.
 
 The packages in `entrypoints/lambdas`, one per function, do not import each other. What they share
-is in `batch.py` and `settings.py` there. A contract in `pyproject.toml` lists them and fails for a
-new one until it is added.
+is in `batch.py` there. A contract in `pyproject.toml` lists them and fails for a new one until it
+is added.
 
-`lint-imports` enforces the import rules in `src` (not the I/O rule). A new package directly in
-`src` must be added to `pyproject.toml` in four places: the build, the coverage source, the root
-packages and the layers contract. `tests/unit/test_packages.py` fails until it is.
+`lint-imports` enforces the import rules in `src`. It does not check yet that an adapter imports no
+service, nor the I/O rule.
+
+A new package directly in `src` must be added to `pyproject.toml` in four places: the build, the
+coverage source, the root packages and the layers contract. `tests/unit/test_packages.py` fails
+until it is.
+
+## Names
+
+A name has a subject, then the technology or the role if there is one, then its layer:
+
+| What | Pattern | Example |
+|---|---|---|
+| Port | subject, role, `Port` | `FactReaderPort` |
+| Service | subject, what is done, `Service` | `WindowClosingService` |
+| Adapter | subject, technology, `Adapter` | `LedgerDynamoDbAdapter` |
+| In-memory version, for tests | subject, `InMemoryAdapter` | `LedgerInMemoryAdapter` |
+| What arrives | subject, what happened, `Event` | `PaymentCapturedEvent` |
+| Error | subject, problem, `Error` | `PostingConflictError` |
+| Model, enum | a noun with its subject, no suffix | `PaymentCard`, `CaseState` |
+
+- A file is named after its main class, in snake case: `ledger_dynamodb_adapter.py`. DynamoDB is one
+  word in a file name. `errors`, `events` and the files in `shared` hold several things, and keep a
+  general name.
+- A function starts with a verb. These have a fixed meaning: `get_` one that exists or has a
+  default, `find_` one or None, `list_` several, `add_` a new one, `save_` create or replace,
+  `send_` pass to a queue, `build_` make an object without I/O, `calculate_` work out a value. Steps
+  of the business have verbs of their own, such as `post_`, `settle_`, `flag_`, `close_`, `open_`,
+  `match_`, `split_`, `record_` and `deliver_`. A conversion is `<subject>_to_<form>` or
+  `<subject>_from_<form>`.
+- A yes-or-no function starts with `is_`, `has_` or `can_`.
+- What holds a service, a port or an adapter in `src` is named after its class:
+  `fact_reader_port`. If there are two of one port, the role comes first: `event_sender_port`.
+- A unit is part of the name: `amount_minor`, `delay_seconds`. A collection is plural.
+- No two classes share a name, and no concept has two. No `data`, `info`, `manager`, `helper` or
+  `utils`. No abbreviations but `id`, `url`, `api` and `ref`, which is a reference to a payment.
+- **Never rename what is stored or deployed without the owner's yes to that name.** It can break
+  what reads it or destroy data. That is: the fields of events, window parts, waiting sections,
+  journal entries and exceptions, which `asdict` writes into the table, the messages, the files and
+  the ledger digest; the fields of the reports, which are keys in `docs/benchmarks`; event types,
+  keys and attributes of the table; reason codes; environment variables; everything on AWS. An error
+  that sets a message aside is named in its dead letter.
+- A rename is a commit of its own, without a change in behaviour.
+
+## Concepts
+
+One name for each, in code and in documents:
+
+| Concept | Meaning |
+|---|---|
+| Payment | One sale to a customer, known by its `payment_ref` |
+| Capture | A payment in our own books. Documents for people also say sale |
+| Settlement row | What the provider claims to have paid for one payment, with its fee. Not trusted |
+| Fact | A capture or a settlement row |
+| Evidence | The window and the event ID that name one fact |
+| Window | The facts that are reconciled together. A close event says how many to expect |
+| Window part | A share of a closed window that one call can post |
+| Payment card | What is known of one payment across all windows, and the only place that decides about it |
+| Early row | A settlement row that came before its capture, and is kept until that arrives |
+| Waiting section | One of 16 shares of the list of payments that have no row yet |
+| Journal entry | A balanced posting to the ledger, for a capture or a settlement |
+| Exception | A fact that does not fit, or a payment that waited too long, with a reason and its evidence |
+| Case | Exceptions of one window that look alike, which a person decides about together |
+| Proposal | The cause that the model names for a case, with quotes. Never an amount |
+| Notice | A message of the provider in plain text. Data, never an instruction |
+| Dead letter | A message that is set aside with its reason |
 
 ## New features
 
 These rules apply SOLID to this code. `docs/architecture.md` gives the reasons, and lists what else
-a new use case, adapter, command or function on AWS needs. A feature that changes the structure
+a new service, adapter, command or function on AWS needs. A feature that changes the structure
 updates that page.
 
-- Write one class per use case, in a file of its own in `application/use_cases/`. The constructor
-  takes its ports and other use cases, and calling the object runs it.
-- Keep ports small, one per role, in `application/ports.py`. A use case takes only the roles it
-  calls.
+- Write one service per use case, a class in a file of its own in `domain/services/`. The
+  constructor takes its ports and other services, and its one public method runs it.
+- Keep ports small, one per role, each in a file of its own in `domain/ports/`. A service takes only
+  the roles it calls. The types that a port takes and returns are models.
 - Every adapter inherits each port it implements.
-- Put a limit of a service in its adapter. A new limit in `application` is one of our own, and
+- Put a limit of an external system in its adapter. A new limit in `domain` is one of our own, and
   states its reason.
-- Build the adapters of `src/adapters` only in a wiring module, never in a handler or a command.
+- Give a new technology a package in `adapters`. Add a `client` to it if several adapters share
+  calls.
+- Read an environment variable only in `config`.
+- Build adapters only in a wiring module, never in a handler or a command.
 - Give a new function on AWS a package in `entrypoints/lambdas` and a stack in `infra/cdk`. What it
   stores goes into the stack `storage`.
 - Name everything on AWS `settleguard-<environment>-<purpose>`, in lower case with hyphens, through
   `PartStack.name`.
 - Keep measuring, checking and reporting apart in a command, in a module each. Progress lines may
   stay with the measuring.
-- Keep a step without ports of its own a function, like `match()`.
+- Keep a step without ports of its own a function. A rule that needs no port, like `match_window()`,
+  belongs in `domain/models`. A step that services share is in `domain/services/shared`.
+- Keep handlers thin: read the input, call a service, return the result.
+- Never catch an error, log it and report success. A message that failed is tried again and then goes
+  to a dead-letter queue, and only the failed messages of a batch come back.
+- There are no HTTP endpoints. The first one brings a wrapper that all of them share, for sign-in,
+  permissions, logging and status codes. An endpoint that declares no permission is refused.
 - Give every pattern and interface a purpose you can name. No microservices, no dependency injection
   framework, no interface or factory for everything.
+
+Build a feature from the inside out, each step with its tests: model, port, service with unit tests
+on the fakes, adapter with contract tests, handler and wiring, stack, integration test.
 
 ## Checks
 

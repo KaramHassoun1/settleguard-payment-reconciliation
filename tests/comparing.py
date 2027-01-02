@@ -4,24 +4,24 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import replace
 
-from application.ports import LedgerReader
-from domain.events import Event, Evidence
-from domain.journal import Entry
-from domain.matching import ReasonCode, ReconException
-from domain.payments import Awaiting
+from domain.models.events import Event, Evidence
+from domain.models.journal_entry import JournalEntry
+from domain.models.payment_card import WaitingStatus
+from domain.models.payment_match import ExceptionReason, ReconciliationException
+from domain.ports.ledger_reader_port import LedgerReaderPort
 from synthetic.history import History
 from tests.model import EITHER, SWAPPED, Expected, Reported, interchangeable_rows
 
 # What a wrong payout of a payment is reported as, with the capture in the evidence.
 _WRONG_ROWS = {
-    ReasonCode.DUPLICATE_ROW,
-    ReasonCode.CURRENCY_MISMATCH,
-    ReasonCode.AMOUNT_MISMATCH,
-    ReasonCode.FEE_MISMATCH,
+    ExceptionReason.DUPLICATE_ROW,
+    ExceptionReason.CURRENCY_MISMATCH,
+    ExceptionReason.AMOUNT_MISMATCH,
+    ExceptionReason.FEE_MISMATCH,
 }
 
 
-def result_of(ledger: LedgerReader, events: Iterable[Event]) -> Expected:
+def result_of(ledger: LedgerReaderPort, events: Iterable[Event]) -> Expected:
     """What the ledger holds, in the form of the model.
 
     If a payment has correct rows in several windows, the first one processed settles it. The entry
@@ -30,9 +30,9 @@ def result_of(ledger: LedgerReader, events: Iterable[Event]) -> Expected:
     An exception that names anything else stays as it is. Nothing else is replaced.
     """
     either = interchangeable_rows(events)
-    entries: dict[str, Entry] = {}
+    entries: dict[str, JournalEntry] = {}
     swapped: set[Reported] = set()
-    for entry in ledger.entries():
+    for entry in ledger.list_entries():
         rows = either.get(entry.payment_ref, frozenset())
         entries[entry.entry_id] = replace(
             entry, evidence=tuple(EITHER if e in rows else e for e in entry.evidence)
@@ -42,10 +42,10 @@ def result_of(ledger: LedgerReader, events: Iterable[Event]) -> Expected:
 
     exceptions = Counter(
         SWAPPED if reported in swapped else reported
-        for reported in map(_reported, ledger.exceptions())
+        for reported in map(_reported, ledger.list_open_exceptions())
     )
-    waiting = frozenset(ref for _, ref in ledger.waiting())
-    return Expected(ledger.payment_statuses(), waiting, exceptions, entries)
+    waiting = frozenset(ref for _, ref in ledger.list_waiting_payments())
+    return Expected(ledger.list_payment_statuses(), waiting, exceptions, entries)
 
 
 def answer_key_of(history: History) -> tuple[object, ...]:
@@ -56,25 +56,25 @@ def answer_key_of(history: History) -> tuple[object, ...]:
     return history.statuses, history.waiting, exceptions
 
 
-def check_accounts(ledger: LedgerReader) -> None:
+def check_accounts(ledger: LedgerReaderPort) -> None:
     """Every posted payment is accounted for, whatever came and in whatever order.
 
     It is settled, waiting, overdue with an open exception, or has an open exception for the rows
     that came, and never two of these at once.
     """
-    statuses = ledger.payment_statuses()
-    cards = {card.payment_ref: card for card in ledger.cards()}
-    open_by_evidence: defaultdict[Evidence, set[ReasonCode]] = defaultdict(set)
-    for e in ledger.exceptions():
+    statuses = ledger.list_payment_statuses()
+    cards = {card.payment_ref: card for card in ledger.list_payment_cards()}
+    open_by_evidence: defaultdict[Evidence, set[ExceptionReason]] = defaultdict(set)
+    for e in ledger.list_open_exceptions():
         for evidence in e.evidence:
             open_by_evidence[evidence].add(e.reason)
 
-    entries: defaultdict[str, list[Entry]] = defaultdict(list)
-    for entry in ledger.entries():
+    entries: defaultdict[str, list[JournalEntry]] = defaultdict(list)
+    for entry in ledger.list_entries():
         entries[entry.payment_ref].append(entry)
     assert entries.keys() == statuses.keys()
 
-    on_the_list = {ref for _, ref in ledger.waiting()}
+    on_the_list = {ref for _, ref in ledger.list_waiting_payments()}
     for ref, status in statuses.items():
         card = cards[ref]
         assert card.capture is not None
@@ -82,11 +82,11 @@ def check_accounts(ledger: LedgerReader) -> None:
         states = {
             "settled": status == "SETTLED",
             "waiting": ref in on_the_list,
-            "overdue": ReasonCode.MISSING_IN_SETTLEMENT in reasons,
+            "overdue": ExceptionReason.MISSING_IN_SETTLEMENT in reasons,
             "paid wrongly": status != "SETTLED" and not reasons.isdisjoint(_WRONG_ROWS),
         }
         assert sum(states.values()) == 1, f"{ref} is {status} and {states}"
-        assert states["overdue"] == (card.awaiting is Awaiting.OVERDUE), ref
+        assert states["overdue"] == (card.awaiting is WaitingStatus.OVERDUE), ref
 
         kinds = sorted(entry.kind for entry in entries[ref])
         assert kinds == ["capture", *(["settlement"] if states["settled"] else [])], ref
@@ -101,23 +101,23 @@ def check_accounts(ledger: LedgerReader) -> None:
         )
         assert receivable == (0 if states["settled"] else card.capture.amount_minor), ref
 
-    assert ledger.waiting() == {
+    assert ledger.list_waiting_payments() == {
         (card.window_date, card.payment_ref)
         for card in cards.values()
-        if card.awaiting is Awaiting.WAITING
+        if card.awaiting is WaitingStatus.WAITING
     }
 
     # No longer flagged, so a row must have come.
     captures = {card.capture.evidence: card for card in cards.values() if card.capture}
-    for closing in ledger.closed_exceptions():
-        if closing.exception.reason is ReasonCode.MISSING_IN_SETTLEMENT:
+    for closing in ledger.list_closed_exceptions():
+        if closing.exception.reason is ExceptionReason.MISSING_IN_SETTLEMENT:
             [evidence] = closing.exception.evidence
             assert captures[evidence].awaiting is None, closing
 
 
 def _duplicate(settled_by: Evidence, other: Evidence) -> Reported:
-    return other.window_id, ReasonCode.DUPLICATE_ROW, tuple(sorted((settled_by, other)))
+    return other.window_id, ExceptionReason.DUPLICATE_ROW, tuple(sorted((settled_by, other)))
 
 
-def _reported(e: ReconException) -> Reported:
+def _reported(e: ReconciliationException) -> Reported:
     return e.window_id, e.reason, e.evidence

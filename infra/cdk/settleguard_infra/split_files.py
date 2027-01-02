@@ -13,8 +13,8 @@ from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
-from entrypoints.lambdas import settings
-from entrypoints.lambdas.split_files.handler import split_files
+from config import settings
+from entrypoints.lambdas.split_files.split_files import split_files
 from settleguard_infra.part import PartStack
 from settleguard_infra.worker import (
     WRITE_LOGS,

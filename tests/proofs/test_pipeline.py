@@ -1,4 +1,4 @@
-"""Files that go through the three real handlers give the ledger that `CloseWindow` gives.
+"""Files that go through the three real handlers give the ledger that `WindowClosingService` gives.
 Those of a history, with its day messages, give its answer key.
 
 The queues between the handlers reorder, repeat and redeliver messages. The seed in a test's name
@@ -14,34 +14,31 @@ from typing import NamedTuple, cast
 
 import pytest
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.sqs.sender import SendFailed
-from application.codec import to_json
-from application.messages import REASON
-from application.parts import split
-from application.ports import (
-    Calendar,
-    ExceptionWriter,
-    LedgerReader,
-    OutgoingMessage,
-    PaymentCards,
-    RowKeeper,
-)
-from domain.events import Event, SettlementRow, WindowClosed
-from domain.journal import Entry
-from domain.matching import ReasonCode, ReconException
-from domain.payments import Card, Change, Closing
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.sqs.message_sqs_adapter import MessageSendError
+from domain.models.events import Event, SettlementRow, WindowClosedEvent
+from domain.models.journal_entry import JournalEntry
+from domain.models.message import REASON, OutgoingMessage
+from domain.models.message_codec import event_to_json
+from domain.models.payment_card import ExceptionClosing, PaymentCard, PaymentChange
+from domain.models.payment_match import ExceptionReason, ReconciliationException
+from domain.models.window_part import split_window
+from domain.ports.calendar_port import CalendarPort
+from domain.ports.early_row_port import EarlyRowPort
+from domain.ports.exception_writer_port import ExceptionWriterPort
+from domain.ports.ledger_reader_port import LedgerReaderPort
+from domain.ports.payment_card_port import PaymentCardPort
 from synthetic.generator import Dataset, generate
 from synthetic.history import generate_history
-from tests.assembly import AnyFactStore, AnyLedger, close_window
+from tests.assembly import AnyFactStore, AnyLedger, build_window_closing_service
 from tests.comparing import answer_key_of, check_accounts, result_of
 from tests.fakes import (
     WINDOW_DATE,
-    InMemoryCalendar,
-    InMemoryFactStore,
-    InMemoryLedger,
+    CalendarInMemoryAdapter,
+    FactInMemoryAdapter,
+    LedgerInMemoryAdapter,
     digest_of,
     facts_of,
     is_empty,
@@ -69,7 +66,7 @@ class Run(NamedTuple):
     seed: int
     workers: int
     # None for the runs without day messages.
-    calendar: Calendar | None = None
+    calendar: CalendarPort | None = None
 
     def pipeline(self, ledger: AnyLedger | None = None, repeats: float = 0.1) -> Pipeline:
         return Pipeline(
@@ -88,10 +85,12 @@ def run(request: pytest.FixtureRequest) -> Run:
     store, seed = request.param
     if store == "memory":
         # One thread, so that a failure can be repeated exactly.
-        return Run(InMemoryFactStore(), InMemoryLedger(), seed, 1, InMemoryCalendar())
+        return Run(
+            FactInMemoryAdapter(), LedgerInMemoryAdapter(), seed, 1, CalendarInMemoryAdapter()
+        )
     client, table = request.getfixturevalue("client"), request.getfixturevalue("table_name")
-    facts, ledger = DynamoFactStore(client, table), DynamoLedger(client, table)
-    return Run(facts, ledger, seed, 4, DynamoCalendar(client, table))
+    facts, ledger = FactDynamoDbAdapter(client, table), LedgerDynamoDbAdapter(client, table)
+    return Run(facts, ledger, seed, 4, CalendarDynamoDbAdapter(client, table))
 
 
 def runs(memory: int, dynamodb: int = 0) -> pytest.MarkDecorator:
@@ -110,7 +109,7 @@ def runs(memory: int, dynamodb: int = 0) -> pytest.MarkDecorator:
 
 
 def jsonl(events: Sequence[Event]) -> bytes:
-    return "".join(f"{to_json(event)}\n" for event in events).encode()
+    return "".join(f"{event_to_json(event)}\n" for event in events).encode()
 
 
 def upload(pipeline: Pipeline, seed: int, *windows: Dataset, name: str = "day") -> None:
@@ -160,9 +159,11 @@ def upload_history(pipeline: Pipeline, seed: int) -> None:
 
 
 def digest_of_close_window(*windows: Dataset) -> str:
-    ledger = InMemoryLedger()
+    ledger = LedgerInMemoryAdapter()
     for window in windows:
-        assert close_window(stored(facts_of(window)), ledger, workers=1)(window.close)
+        assert build_window_closing_service(
+            stored(facts_of(window)), ledger, workers=1
+        ).close_window(window.close)
     return digest_of(ledger)
 
 
@@ -170,11 +171,13 @@ def check(run: Run, pipeline: Pipeline, *windows: Dataset) -> None:
     """The ledger is right and complete, and nothing was set aside."""
     assert pipeline.dead_letters() == []
     for window in windows:
-        parts = split(window.close, FACTS_PER_PART)
+        parts = split_window(window.close, FACTS_PER_PART)
         assert len(parts) > 1
-        assert run.facts.posted_parts(window.close.window_id) == set(parts)
-    expected = frozenset[ReconException]().union(*(window.answer_key for window in windows))
-    assert set(run.ledger.exceptions()) == expected
+        assert run.facts.list_posted_parts(window.close.window_id) == set(parts)
+    expected = frozenset[ReconciliationException]().union(
+        *(window.answer_key for window in windows)
+    )
+    assert set(run.ledger.list_open_exceptions()) == expected
     assert digest_of(run.ledger) == digest_of_close_window(*windows)
 
 
@@ -224,39 +227,39 @@ def test_the_files_of_a_history_give_its_answer_key(
     run: Run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     found_overdue: list[str] = []
-    waiting_since = run.ledger.waiting_since
+    list_waiting = run.ledger.list_waiting_payment_refs
 
     def spy(section: int, until: date) -> Iterator[str]:
         """Only a day message reads the list."""
-        for payment_ref in waiting_since(section, until):
+        for payment_ref in list_waiting(section, until):
             found_overdue.append(payment_ref)
             yield payment_ref
 
-    monkeypatch.setattr(run.ledger, "waiting_since", spy)
+    monkeypatch.setattr(run.ledger, "list_waiting_payment_refs", spy)
     pipeline = run.pipeline()
     upload_history(pipeline, run.seed)
 
     pipeline.run()
 
     assert pipeline.dead_letters() == []
-    closes = [e for e in HISTORY.events() if isinstance(e, WindowClosed)]
-    parts = [split(close, FACTS_PER_PART) for close in closes]
+    closes = [e for e in HISTORY.events() if isinstance(e, WindowClosedEvent)]
+    parts = [split_window(close, FACTS_PER_PART) for close in closes]
     # Some windows are large enough to be posted in several parts.
     assert sum(map(len, parts)) > len(closes)
     for close, of_window in zip(closes, parts, strict=True):
-        assert run.facts.posted_parts(close.window_id) == set(of_window)
+        assert run.facts.list_posted_parts(close.window_id) == set(of_window)
     check_accounts(run.ledger)
     result = result_of(run.ledger, HISTORY.events())
     assert (result.statuses, result.waiting, result.exceptions) == answer_key_of(HISTORY)
     # Else the run would show little: rows came before their sales, and day messages found
     # payments to flag, because not every window came after every day. Checked for the seeds in use.
     # With a few other seeds no day message flags anything, without a fault.
-    closed = {closing.exception.reason for closing in run.ledger.closed_exceptions()}
-    assert ReasonCode.MISSING_IN_LEDGER in closed
+    closed = {closing.exception.reason for closing in run.ledger.list_closed_exceptions()}
+    assert ExceptionReason.MISSING_IN_LEDGER in closed
     assert found_overdue
 
 
-class FailsNowAndThen(PaymentCards, RowKeeper, ExceptionWriter, LedgerReader):
+class FailsNowAndThen(PaymentCardPort, EarlyRowPort, ExceptionWriterPort, LedgerReaderPort):
     """A ledger that raises on the given changes of a card, counted over the whole run."""
 
     def __init__(self, ledger: AnyLedger, failing: Collection[int]) -> None:
@@ -265,46 +268,46 @@ class FailsNowAndThen(PaymentCards, RowKeeper, ExceptionWriter, LedgerReader):
         self._lock = Lock()
         self.changes = 0
 
-    def card(self, payment_ref: str) -> Card:
-        return self._ledger.card(payment_ref)
+    def get_payment_card(self, payment_ref: str) -> PaymentCard:
+        return self._ledger.get_payment_card(payment_ref)
 
-    def apply(self, change: Change) -> bool:
+    def apply_payment_change(self, change: PaymentChange) -> bool:
         with self._lock:
             self.changes += 1
             number = self.changes
         if number in self._failing:
             raise RuntimeError(f"change {number} fails")
-        return self._ledger.apply(change)
+        return self._ledger.apply_payment_change(change)
 
-    def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
-        self._ledger.keep_rows(rows)
+    def add_early_rows(self, rows: Sequence[SettlementRow]) -> None:
+        self._ledger.add_early_rows(rows)
 
-    def kept_rows(self, payment_ref: str, window_id: str) -> list[SettlementRow]:
-        return self._ledger.kept_rows(payment_ref, window_id)
+    def list_early_rows(self, payment_ref: str, window_id: str) -> list[SettlementRow]:
+        return self._ledger.list_early_rows(payment_ref, window_id)
 
-    def open(self, e: ReconException) -> None:
-        self._ledger.open(e)
+    def open_exception(self, e: ReconciliationException) -> None:
+        self._ledger.open_exception(e)
 
-    def close(self, closing: Closing) -> None:
-        self._ledger.close(closing)
+    def close_exception(self, closing: ExceptionClosing) -> None:
+        self._ledger.close_exception(closing)
 
-    def entries(self) -> list[Entry]:
-        return self._ledger.entries()
+    def list_entries(self) -> list[JournalEntry]:
+        return self._ledger.list_entries()
 
-    def payment_statuses(self) -> dict[str, str]:
-        return self._ledger.payment_statuses()
+    def list_payment_statuses(self) -> dict[str, str]:
+        return self._ledger.list_payment_statuses()
 
-    def cards(self) -> list[Card]:
-        return self._ledger.cards()
+    def list_payment_cards(self) -> list[PaymentCard]:
+        return self._ledger.list_payment_cards()
 
-    def waiting(self) -> set[tuple[date, str]]:
-        return self._ledger.waiting()
+    def list_waiting_payments(self) -> set[tuple[date, str]]:
+        return self._ledger.list_waiting_payments()
 
-    def exceptions(self) -> list[ReconException]:
-        return self._ledger.exceptions()
+    def list_open_exceptions(self) -> list[ReconciliationException]:
+        return self._ledger.list_open_exceptions()
 
-    def closed_exceptions(self) -> list[Closing]:
-        return self._ledger.closed_exceptions()
+    def list_closed_exceptions(self) -> list[ExceptionClosing]:
+        return self._ledger.list_closed_exceptions()
 
 
 @runs(memory=10, dynamodb=1)
@@ -335,7 +338,7 @@ def test_sends_that_fail_now_and_then_give_the_same_ledger(run: Run) -> None:
     pipeline.upload("inbox/a.jsonl", jsonl([*facts[:60], DATA.close]))
     pipeline.run(until=0)
     assert pipeline.events.failed_sends == 1
-    assert [message.body for message in pipeline.events.messages()] == [to_json(DATA.close)]
+    assert [message.body for message in pipeline.events.messages()] == [event_to_json(DATA.close)]
     pipeline.upload("inbox/b.jsonl", jsonl(facts[60:]))
     pipeline.run()
 
@@ -353,10 +356,10 @@ def test_a_window_that_misses_a_fact_ends_as_a_dead_letter_and_can_be_sent_back(
     pipeline.run()
 
     [letter] = pipeline.dead_letters()
-    assert letter.body == to_json(DATA.close)
+    assert letter.body == event_to_json(DATA.close)
     assert letter.attributes[REASON].startswith("still waiting for facts")
     assert 23.9 < pipeline.clock.now / 3600 < 24.1
-    assert isinstance(run.ledger, InMemoryLedger)
+    assert isinstance(run.ledger, LedgerInMemoryAdapter)
     assert is_empty(run.ledger)
 
     pipeline.upload("inbox/b.jsonl", jsonl([missing]))
@@ -395,12 +398,13 @@ def test_a_second_close_with_other_counts_is_a_dead_letter(run: Run) -> None:
     captures, rows = DATA.close.expected_counts
 
     pipeline.upload(
-        "inbox/late.jsonl", jsonl([WindowClosed("second", "w1", captures + 1, rows, WINDOW_DATE)])
+        "inbox/late.jsonl",
+        jsonl([WindowClosedEvent("second", "w1", captures + 1, rows, WINDOW_DATE)]),
     )
     pipeline.run()
 
     [reason] = reasons(pipeline)
-    assert reason.startswith("FactConflict: ")
+    assert reason.startswith("FactConflictError: ")
     assert digest_of(run.ledger) == digest_of_close_window(DATA)
 
 
@@ -408,13 +412,13 @@ def test_a_second_close_with_other_counts_is_a_dead_letter(run: Run) -> None:
 
 
 def test_a_seed_always_gives_the_same_run() -> None:
-    def posted(seed: int) -> list[Entry]:
+    def posted(seed: int) -> list[JournalEntry]:
         """The entries in the order in which they were posted."""
-        run = Run(InMemoryFactStore(), InMemoryLedger(), seed, workers=1)
+        run = Run(FactInMemoryAdapter(), LedgerInMemoryAdapter(), seed, workers=1)
         pipeline = run.pipeline()
         upload(pipeline, 0, DATA)
         pipeline.run()
-        return run.ledger.entries()
+        return run.ledger.list_entries()
 
     assert posted(1) == posted(1)
     assert posted(1) != posted(2)
@@ -453,7 +457,7 @@ def test_the_imitated_queue_refuses_what_sqs_refuses(message: OutgoingMessage) -
     queue = new_queue()
 
     with pytest.raises(Refused):
-        queue.send([message])
+        queue.send_messages([message])
 
     assert len(queue) == queue.sent == 0
 
@@ -467,14 +471,14 @@ def test_the_imitated_queue_takes_what_is_just_within_the_limits() -> None:
     ]
     queue = new_queue()
 
-    queue.send(messages)
+    queue.send_messages(messages)
 
     assert [message.body for message in queue.messages()] == [m.body for m in messages]
 
 
 def test_the_imitated_queue_reorders_and_repeats_what_was_handled() -> None:
     queue = new_queue(repeats=0.5)
-    queue.send(OutgoingMessage(str(number)) for number in range(100))
+    queue.send_messages(OutgoingMessage(str(number)) for number in range(100))
 
     received: list[int] = []
     while len(queue):
@@ -492,7 +496,7 @@ def test_a_message_that_keeps_failing_moves_to_the_dead_letters_of_the_imitated_
     dead_letters = new_queue()
     queue = new_queue(dead_letters)
     message = OutgoingMessage("a", attributes={"waits": "3"})
-    queue.send([message])
+    queue.send_messages([message])
 
     for receives in range(1, MAX_RECEIVES + 1):
         assert len(dead_letters) == 0
@@ -510,12 +514,12 @@ def test_a_failing_send_to_the_imitated_queue_loses_at_least_one_message() -> No
     for seed in range(50):
         queue = new_queue(seed=seed)
         queue.failing_sends = {2}
-        queue.send(messages)
-        queue.send([])
-        with pytest.raises(SendFailed):
-            queue.send(messages)
+        queue.send_messages(messages)
+        queue.send_messages([])
+        with pytest.raises(MessageSendError):
+            queue.send_messages(messages)
         accepted.add(len(queue) - 5)
-        queue.send(messages)
+        queue.send_messages(messages)
         assert queue.failed_sends == 1
 
     assert accepted == {0, 1, 2, 3, 4}
@@ -524,7 +528,7 @@ def test_a_failing_send_to_the_imitated_queue_loses_at_least_one_message() -> No
 def test_a_delayed_message_cannot_be_received_early() -> None:
     clock = Clock()
     queue = StandardQueue("queue", clock, random.Random(0))
-    queue.send([OutgoingMessage("a", delay_seconds=30)])
+    queue.send_messages([OutgoingMessage("a", delay_seconds=30)])
 
     clock.now = 29
     assert queue.receive(10) == []

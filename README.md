@@ -204,30 +204,33 @@ The reasons behind these choices are in the
 
 | Path | Holds | May depend on |
 |---|---|---|
-| `src/domain` | Events, matcher, payment cards, journal rules, errors | Standard library |
-| `src/application` | Use cases, ports, shared steps, event encoding | `domain` |
-| `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
-| `src/synthetic` | Seeded data generator with an answer key | `domain` |
+| `src/domain/models` | Events, matcher, payment cards, journal rules, errors, event encoding | Standard library |
+| `src/domain/ports` | The interfaces that the services need | `domain/models` |
+| `src/domain/services` | One class for each use case, and the steps they share | `domain/ports`, `domain/models` |
+| `src/adapters` | The ports, implemented on DynamoDB, SQS, S3 and SQLite, a package for each | `domain/ports`, `domain/models` |
+| `src/config` | The settings, read from environment variables | `domain/models` |
+| `src/synthetic` | Seeded data generator with an answer key | `domain/models` |
 | `src/entrypoints` | The Lambda handlers, the benchmark, the check of a deployed stack, and the wiring that connects them to the adapters | All of the above |
-| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints.lambdas`, for the handlers, the names of their environment variables, and types |
+| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints/lambdas`, for the handlers and types, and `config`, for the names of their environment variables |
 | `infra/local` | Docker Compose file for DynamoDB Local | |
 
-`uv run lint-imports` fails if an import in `src` points outwards, if `domain` or `application`
-imports `boto3`, `botocore` or `sqlite3`, if a module of `entrypoints` imports an adapter without
-being listed for it in `pyproject.toml`, or if one Lambda function imports the code of another.
+`uv run lint-imports` fails if an import in `src` points outwards, if a model imports a port or a
+service, if `domain` imports `boto3`, `botocore` or `sqlite3`, if a module of `entrypoints` imports
+an adapter without being listed for it in `pyproject.toml`, or if one Lambda function imports the
+code of another.
 
-Each use case is a class that is given the interfaces it needs and no others. They are defined in
-`application/ports.py`, one for each role, such as `PaymentCards` or `FactReader`. Rules such as "a
-late fact is rejected" live in the use cases, not in the database code. The tests in
-`tests/contract` run against each implementation of the fact store, the ledger with its cards, the
-exceptions, the calendar, the notices and the queue, including the in-memory ones used by fast
-tests. A replacement adapter has to pass the same tests. The SQS and S3 adapters are tested against
-`moto`, which imitates both inside the test process.
+Each service is a class that is given the interfaces it needs and no others. They are defined in
+`domain/ports`, one for each role, such as `PaymentCardPort` or `FactReaderPort`. Rules such as "a
+late fact is rejected" live in the services, not in the database code. The tests in `tests/contract`
+run against each implementation of the fact store, the ledger with its cards, the exceptions, the
+calendar, the notices and the queue, including the in-memory ones used by fast tests. A replacement
+adapter has to pass the same tests. The SQS and S3 adapters are tested against `moto`, which
+imitates both inside the test process.
 
-The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
-around them differ, because the local queue is first in, first out, and SQS is not.
+The local worker and `RecordEvents` share the rules for a single event, in `EventHandlingService`.
+The loops around them differ, because the local queue is first in, first out, and SQS is not.
 
-[docs/architecture.md](docs/architecture.md) lists the ports, the use cases and the stacks on
+[docs/architecture.md](docs/architecture.md) lists the ports, the services and the stacks on
 AWS, and gives the reasons for this structure.
 
 ## Automated checks

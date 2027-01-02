@@ -7,10 +7,11 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
-from application.parts import require_facts_per_part
-from application.ports import Fact, FactRecorder
-from domain.events import WindowClosed
-from domain.matching import ReconException, match
+from domain.models.events import WindowClosedEvent
+from domain.models.fact import Fact
+from domain.models.payment_match import ReconciliationException, match_window
+from domain.models.window_part import require_facts_per_part
+from domain.ports.fact_recorder_port import FactRecorderPort
 from entrypoints.bench.checks import (
     check_ledger,
     count_double_posts,
@@ -21,7 +22,7 @@ from entrypoints.bench.checks import (
 from entrypoints.bench.environment import environment
 from entrypoints.bench.late import measure_late
 from entrypoints.bench.report import BenchReport, StageResult
-from entrypoints.bench.stages import WORKERS, Tally, close, record, stage
+from entrypoints.bench.stages import WORKERS, ProgressCounter, close, record, stage
 from entrypoints.bench.wiring import temporary_stores
 from synthetic.generator import MIN_ROWS, generate
 
@@ -46,7 +47,7 @@ def run(
     run_date = datetime.now(UTC).date().isoformat()
     start = time.perf_counter()
     repeat_rows = min(REPEAT_ROWS, post_rows)
-    posted = Tally()
+    posted = ProgressCounter()
     with temporary_stores(posted.add) as stores:
         facts, ledger, _ = stores
         matching_ok, matching = _match_all(rows, seed)
@@ -56,14 +57,14 @@ def run(
         repeat = _record_window(facts, seed, repeat_rows, "repeat", first_ref=1 + 2 * post_rows)
         with stage("close the repeat window again"):
             close(stores, repeat.close, facts_per_part)
-            before = len(ledger.entries())
+            before = len(ledger.list_entries())
             posted.value = 0
             close(stores, repeat.close, facts_per_part)
             if facts_per_part is not None:
                 # Parts recorded as posted are not sent again, so only a close in one go makes
                 # the ledger refuse every entry a second time.
                 close(stores, repeat.close, None)
-            repeat_entries = len(ledger.entries())
+            repeat_entries = len(ledger.list_entries())
             double_posts = count_double_posts(posted.value, before, repeat_entries)
 
         sample = _record_window(facts, seed, post_rows, "sample", first_ref=1)
@@ -136,7 +137,7 @@ def _match_all(rows: int, seed: int) -> tuple[bool, dict[str, StageResult]]:
     with stage("match"):
         for _ in range(MATCH_RUNS):
             start = time.perf_counter()
-            result = match(data.captures, data.rows)
+            result = match_window(data.captures, data.rows)
             seconds.append(time.perf_counter() - start)
             agrees = agrees and matches_answer_key(result, data)
 
@@ -150,8 +151,8 @@ def _match_all(rows: int, seed: int) -> tuple[bool, dict[str, StageResult]]:
 class _Window:
     """What is still needed of a window once its facts are stored."""
 
-    close: WindowClosed
-    answer_key: frozenset[ReconException]
+    close: WindowClosedEvent
+    answer_key: frozenset[ReconciliationException]
     # The lines it should leave on the waiting list.
     waiting: frozenset[tuple[date, str]]
     # Capture and settlement entries that closing it should post.
@@ -160,12 +161,12 @@ class _Window:
 
 
 def _record_window(
-    facts: FactRecorder, seed: int, rows: int, window_id: str, first_ref: int
+    fact_recorder_port: FactRecorderPort, seed: int, rows: int, window_id: str, first_ref: int
 ) -> _Window:
     """Record the facts of a new window."""
     data = generate(seed, rows, window_id, first_ref)
     events: list[Fact] = [*data.captures, *data.rows]
-    seconds = record(facts, window_id, events)
+    seconds = record(fact_recorder_port, window_id, events)
     return _Window(
         close=data.close,
         answer_key=data.answer_key,

@@ -14,7 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from entrypoints.aws_check.measure import FILES, check, new_window
 from entrypoints.aws_check.report import one_line, render, render_leftovers, say
-from entrypoints.aws_check.stack import CannotRun, connect, find_leftovers
+from entrypoints.aws_check.stack import DeploymentNotReadyError, connect, find_leftovers
 from synthetic.generator import MIN_ROWS
 
 DEFAULT_ROWS = 1_000
@@ -85,7 +85,7 @@ def main(
         window = new_window(args.rows, args.seed, now())
         timeout = timedelta(minutes=args.timeout_minutes)
         report = check(deployment, window, timeout, now, sleep)
-    except (BotoCoreError, ClientError, CannotRun) as error:
+    except (BotoCoreError, ClientError, DeploymentNotReadyError) as error:
         say(f"aws_check: {one_line(error)}")
         return 2
     print(render(report, FILES))
