@@ -11,6 +11,12 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.dynamodb.notice_dynamodb_adapter import NoticeDynamoDbAdapter
+from adapters.sqlite.message_sqlite_adapter import MessageSqliteAdapter
 from domain.services.day_start_service import DayStartService
 from domain.services.event_handling_service import EventHandlingService
 from domain.services.fact_posting_service import FactPostingService
@@ -21,12 +27,6 @@ from domain.services.overdue_section_service import OverdueSectionService
 from domain.services.payment_reconciliation_service import PaymentReconciliationService
 from domain.services.queue_draining_service import QueueDrainingService
 from domain.services.window_closing_service import WindowClosingService
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.adapters.notice_dynamodb_adapter import NoticeDynamoDbAdapter
-from external.dynamodb.client.local import build_local_dynamodb_client
-from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
 
 
 def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:

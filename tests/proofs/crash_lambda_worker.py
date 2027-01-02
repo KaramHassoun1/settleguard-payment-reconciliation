@@ -22,17 +22,17 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.sqlite.message_sqlite_adapter import MessageSqliteAdapter
 from domain.models.message import OutgoingMessage
 from domain.models.window_part import WindowPart
 from domain.ports.message_sender_port import MessageSenderPort
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.client.local import build_local_dynamodb_client
-from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
-from handlers.lambdas.batch import BatchResponse, SqsEvent
-from handlers.lambdas.post_parts.post_parts import handle_parts
-from handlers.lambdas.record_events.record_events import handle_events
+from entrypoints.lambdas.batch import BatchResponse, SqsEvent
+from entrypoints.lambdas.post_parts.post_parts import handle_parts
+from entrypoints.lambdas.record_events.record_events import handle_events
 from tests.assembly import build_event_delivery_service, build_window_part_delivery_service
 from tests.simulated_aws import sqs_record
 

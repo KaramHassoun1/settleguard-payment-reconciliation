@@ -18,7 +18,7 @@ build-backend = "uv_build"
 # The packages lie directly in src. A new one has to be listed here, in the coverage source, and in
 # the import rules below. tests/unit/test_packages.py fails until it is.
 [tool.uv.build-backend]
-module-name = ["config", "domain", "external", "handlers", "synthetic"]
+module-name = ["adapters", "config", "domain", "entrypoints", "synthetic"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -27,7 +27,7 @@ addopts = ["--strict-markers", "--strict-config"]
 markers = ["db: needs DynamoDB Local"]
 
 [tool.coverage.run]
-source = ["config", "domain", "external", "handlers", "synthetic"]
+source = ["adapters", "config", "domain", "entrypoints", "synthetic"]
 branch = true
 
 [tool.coverage.report]
@@ -73,14 +73,14 @@ mypy_path = "infra/cdk"
 exclude = ['/cdk\.out/']
 
 [tool.importlinter]
-root_packages = ["config", "domain", "external", "handlers", "synthetic"]
+root_packages = ["adapters", "config", "domain", "entrypoints", "synthetic"]
 include_external_packages = true
 
 # Layers, outermost first. `|` keeps siblings from importing each other.
 [[tool.importlinter.contracts]]
 name = "Dependencies point inwards"
 type = "layers"
-layers = ["handlers", "external | synthetic | config", "domain"]
+layers = ["entrypoints", "adapters | synthetic | config", "domain"]
 
 # The rules that decide what is posted are models, so they cannot reach a port.
 [[tool.importlinter.contracts]]
@@ -102,20 +102,20 @@ type = "forbidden"
 source_modules = ["synthetic"]
 forbidden_modules = ["domain.ports", "domain.services"]
 
-# Handlers are handed what they work on. The exceptions are the wiring modules, which may import
-# any adapter, and split_files.py. Its exception is there for `list_created_file_names`, which
-# reads the message format of S3, but covers that whole module.
+# Handlers and commands are handed what they work on. The exceptions are the wiring modules, which
+# may import any adapter, and split_files.py. Its exception is there for `list_created_file_names`,
+# which reads the message format of S3, but covers that whole module.
 [[tool.importlinter.contracts]]
 name = "Only wiring chooses adapters"
 type = "forbidden"
-source_modules = ["handlers"]
-forbidden_modules = ["external"]
+source_modules = ["entrypoints"]
+forbidden_modules = ["adapters"]
 allow_indirect_imports = true
 ignored_imports = [
-    "handlers.lambdas.*.wiring -> external.**",
-    "handlers.bench.wiring -> external.**",
-    "handlers.aws_check.stack -> external.**",
-    "handlers.lambdas.split_files.split_files -> external.s3.adapters.file_s3_adapter",
+    "entrypoints.lambdas.*.wiring -> adapters.**",
+    "entrypoints.bench.wiring -> adapters.**",
+    "entrypoints.aws_check.stack -> adapters.**",
+    "entrypoints.lambdas.split_files.split_files -> adapters.s3.file_s3_adapter",
 ]
 
 # Each function changes for its own reasons, so none imports another. What they share is in
@@ -123,7 +123,7 @@ ignored_imports = [
 [[tool.importlinter.contracts]]
 name = "Functions do not depend on each other"
 type = "layers"
-containers = ["handlers.lambdas"]
+containers = ["entrypoints.lambdas"]
 layers = ["split_files | record_events | post_parts", "batch"]
 exhaustive = true
 

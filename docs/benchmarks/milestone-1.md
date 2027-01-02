@@ -40,7 +40,7 @@ date (UTC), the total time, the size of the window closed twice and the number o
 ## Default run: 200,000 rows matched, 20,000 rows recorded and posted
 
 ```sh
-uv run python -m handlers.bench
+uv run python -m entrypoints.bench
 ```
 
 Seed 1. Run on 2026-12-27.
@@ -71,7 +71,7 @@ between runs.
 Seed 1. Run on 2026-12-27, on a freshly started database.
 
 ```sh
-uv run python -m handlers.bench --post-rows 200000 --json sign-off.json
+uv run python -m entrypoints.bench --post-rows 200000 --json sign-off.json
 ```
 
 | Stage | Rows | Handled | Seconds | Rate |

@@ -14,6 +14,10 @@ from typing import NamedTuple, cast
 
 import pytest
 
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.sqs.message_sqs_adapter import MessageSendError
 from domain.models.events import Event, SettlementRow, WindowClosedEvent
 from domain.models.journal_entry import JournalEntry
 from domain.models.message import REASON, OutgoingMessage
@@ -26,10 +30,6 @@ from domain.ports.early_row_port import EarlyRowPort
 from domain.ports.exception_writer_port import ExceptionWriterPort
 from domain.ports.ledger_reader_port import LedgerReaderPort
 from domain.ports.payment_card_port import PaymentCardPort
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.sqs.adapters.message_sqs_adapter import MessageSendError
 from synthetic.generator import Dataset, generate
 from synthetic.history import generate_history
 from tests.assembly import AnyFactStore, AnyLedger, build_window_closing_service

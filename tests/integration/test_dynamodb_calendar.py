@@ -7,9 +7,9 @@ from botocore.exceptions import ClientError
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
 from tests.fakes import WINDOW_DATE, contents
 
 pytestmark = pytest.mark.db

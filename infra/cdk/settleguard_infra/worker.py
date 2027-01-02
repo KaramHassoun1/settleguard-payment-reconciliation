@@ -15,7 +15,7 @@ from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
-from handlers.lambdas import batch
+from entrypoints.lambdas import batch
 from settleguard_infra.part import PartStack
 
 _SRC = Path(__file__).resolve().parents[3] / "src"

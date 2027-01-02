@@ -14,6 +14,11 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.items import from_entry
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
 from domain.models.errors import (
     FactConflictError,
     FactTooLateError,
@@ -45,11 +50,6 @@ from domain.models.window_part import WindowPart
 from domain.ports.calendar_port import CalendarPort
 from domain.services.fact_recording_service import FactRecordingService
 from domain.services.queue_draining_service import QueueDrainReport
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.items import from_entry
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.client.local import build_local_dynamodb_client
 from synthetic.generator import Dataset, generate
 from tests.assembly import (
     AnyFactStore,

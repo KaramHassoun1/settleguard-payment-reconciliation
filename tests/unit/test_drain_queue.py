@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from adapters.sqlite.message_sqlite_adapter import MessageSqliteAdapter
 from domain.models.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
@@ -33,7 +34,6 @@ from domain.services.fact_recording_service import FactRecordingService
 from domain.services.notice_recording_service import NoticeRecordingService
 from domain.services.queue_draining_service import QueueDrainReport
 from domain.services.shared.deliveries import PERMANENT_ERRORS, describe_dead_letter
-from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
 from synthetic.generator import generate
 from tests.assembly import (
     build_day_start_service,

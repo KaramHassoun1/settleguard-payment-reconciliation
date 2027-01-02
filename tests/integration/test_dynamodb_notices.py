@@ -7,10 +7,10 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.dynamodb.notice_dynamodb_adapter import NoticeDynamoDbAdapter
 from domain.models.events import Notice
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.adapters.notice_dynamodb_adapter import NoticeDynamoDbAdapter
-from external.dynamodb.client.local import build_local_dynamodb_client
 from tests.fakes import contents
 
 pytestmark = pytest.mark.db

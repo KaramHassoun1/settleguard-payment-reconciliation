@@ -5,13 +5,13 @@ from typing import NamedTuple
 
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
 from domain.models.events import Event
 from domain.models.message_codec import event_to_json
 from domain.ports.calendar_port import CalendarPort
 from domain.services.queue_draining_service import QueueDrainReport
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
 from tests.assembly import AnyFactStore, AnyLedger, build_queue_draining_service
 from tests.fakes import (
     CalendarInMemoryAdapter,

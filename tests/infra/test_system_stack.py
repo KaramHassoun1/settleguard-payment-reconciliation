@@ -14,17 +14,17 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from adapters.dynamodb.table import create_table
 from config import settings
 from domain.models.events import DayStartedEvent
 from domain.models.message_codec import event_from_json
 from domain.models.waiting_section import WAITING_DAYS
-from external.dynamodb.adapters.table import create_table
-from handlers.aws_check import command as aws_check
-from handlers.aws_check import stack as deployed_stack
-from handlers.bench import report as bench_report
-from handlers.lambdas.post_parts import wiring as post_parts_wiring
-from handlers.lambdas.record_events import wiring as record_events_wiring
-from handlers.lambdas.split_files import wiring as split_files_wiring
+from entrypoints.aws_check import command as aws_check
+from entrypoints.aws_check import stack as deployed_stack
+from entrypoints.bench import report as bench_report
+from entrypoints.lambdas.post_parts import wiring as post_parts_wiring
+from entrypoints.lambdas.record_events import wiring as record_events_wiring
+from entrypoints.lambdas.split_files import wiring as split_files_wiring
 from tests.infra.synthesized import (
     ALERT_EMAIL,
     SynthesizedStacks,
@@ -751,7 +751,7 @@ def test_functions_get_the_environment_the_handlers_read(
 
 def test_every_handler_name_is_a_real_function(system: SynthesizedStacks) -> None:
     for name, (_, properties) in system.functions().items():
-        assert properties["Handler"] == f"handlers.lambdas.{name}.{name}.{name}"
+        assert properties["Handler"] == f"entrypoints.lambdas.{name}.{name}.{name}"
         module, _, attribute = properties["Handler"].rpartition(".")
         assert inspect.isfunction(getattr(importlib.import_module(module), attribute))
 

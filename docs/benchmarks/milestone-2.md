@@ -51,7 +51,7 @@ The command exits with status 1 if any check fails. `--json` also writes the res
 ## Sign-off run: 200,000 rows recorded, and posted in parts
 
 ```sh
-uv run python -m handlers.bench --post-rows 200000 --facts-per-part 10000
+uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000
 ```
 
 Seed 1. Run on 2026-12-28.
@@ -93,8 +93,8 @@ stacks in `eu-north-1`, with the code of commit `39e84bb`. It uploads a generate
 until the window is posted, and compares the ledger with the expected one.
 
 ```sh
-uv run python -m handlers.aws_check run --rows 1000
-uv run python -m handlers.aws_check run --rows 200000
+uv run python -m entrypoints.aws_check run --rows 1000
+uv run python -m entrypoints.aws_check run --rows 200000
 ```
 
 | | 1,000 rows | 200,000 rows |

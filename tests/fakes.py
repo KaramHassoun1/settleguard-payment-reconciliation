@@ -6,6 +6,8 @@ from dataclasses import replace
 from datetime import date
 from threading import Lock
 
+from adapters.dynamodb.items import EVIDENCE_PER_ITEM
+from adapters.sqlite.message_sqlite_adapter import MessageSqliteAdapter
 from domain.models.errors import FactConflictError
 from domain.models.events import (
     Event,
@@ -44,8 +46,6 @@ from domain.ports.waiting_list_port import WaitingListPort
 from domain.ports.window_part_progress_port import WindowPartProgressPort
 from domain.ports.window_state_port import WindowStatePort
 from domain.services.fact_recording_service import FactRecordingService
-from external.dynamodb.adapters.items import EVIDENCE_PER_ITEM
-from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
 from synthetic.generator import Dataset
 
 # For the tests where the date of a window makes no difference.

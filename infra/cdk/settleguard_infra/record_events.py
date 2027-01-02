@@ -13,7 +13,7 @@ from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
 from config import settings
-from handlers.lambdas.record_events.record_events import record_events
+from entrypoints.lambdas.record_events.record_events import record_events
 from settleguard_infra.part import PartStack
 from settleguard_infra.worker import Queues, Worker, add_function, add_queues, allow
 

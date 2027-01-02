@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from adapters.sqlite.message_sqlite_adapter import MessageSqliteAdapter
 from domain.models.message import ReceivedMessage
-from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
 from tests.fakes import MessageQueueInMemoryAdapter, Queue
 
 

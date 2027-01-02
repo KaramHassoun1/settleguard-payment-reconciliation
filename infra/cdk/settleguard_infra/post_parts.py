@@ -5,7 +5,7 @@ from aws_cdk import aws_sns as sns
 from constructs import Construct
 
 from config import settings
-from handlers.lambdas.post_parts.post_parts import post_parts
+from entrypoints.lambdas.post_parts.post_parts import post_parts
 from settleguard_infra.part import PartStack
 from settleguard_infra.worker import Worker, add_function, add_queues, allow
 

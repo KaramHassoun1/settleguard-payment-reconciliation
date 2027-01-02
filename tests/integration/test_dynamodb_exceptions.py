@@ -12,6 +12,10 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.exception_dynamodb_adapter import ExceptionDynamoDbAdapter
+from adapters.dynamodb.items import from_exception
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
 from domain.models.events import Evidence, PaymentCapturedEvent, SettlementRow
 from domain.models.payment_card import (
     ExceptionClosing,
@@ -28,10 +32,6 @@ from domain.models.payment_match import (
 )
 from domain.models.payment_ref import make_ref
 from domain.models.stored_exception import StoredException
-from external.dynamodb.adapters.exception_dynamodb_adapter import ExceptionDynamoDbAdapter
-from external.dynamodb.adapters.items import from_exception
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.client.local import build_local_dynamodb_client
 from tests.contention import ContendedClient
 from tests.faults import FaultyClient, client_error
 

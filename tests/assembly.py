@@ -5,6 +5,10 @@ Without a calendar, no day has started. Without a store for notices, they are no
 
 from collections.abc import Callable
 
+from adapters.dynamodb.exception_dynamodb_adapter import ExceptionDynamoDbAdapter
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.dynamodb.notice_dynamodb_adapter import NoticeDynamoDbAdapter
 from domain.models.waiting_section import WAITING_DAYS
 from domain.models.window_part import FACTS_PER_PART
 from domain.ports.calendar_port import CalendarPort
@@ -26,10 +30,6 @@ from domain.services.window_closing_in_parts_service import WindowClosingInParts
 from domain.services.window_closing_service import WindowClosingService
 from domain.services.window_part_delivery_service import WindowPartDeliveryService
 from domain.services.window_part_posting_service import WindowPartPostingService
-from external.dynamodb.adapters.exception_dynamodb_adapter import ExceptionDynamoDbAdapter
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.adapters.notice_dynamodb_adapter import NoticeDynamoDbAdapter
 from tests.fakes import (
     CalendarInMemoryAdapter,
     ExceptionInMemoryAdapter,

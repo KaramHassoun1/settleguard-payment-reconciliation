@@ -24,6 +24,10 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
+from adapters.aws import client as clients
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.s3.file_s3_adapter import FileS3Adapter
 from domain.models.events import (
     DayStartedEvent,
     Event,
@@ -37,13 +41,9 @@ from domain.models.journal_entry import JournalEntry
 from domain.models.message_codec import event_from_json
 from domain.models.payment_match import ExceptionReason, ReconciliationException
 from domain.models.payment_ref import is_valid_ref, make_ref
-from external.aws import client as clients
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.s3.adapters.file_s3_adapter import FileS3Adapter
-from handlers.aws_check import checks, measure, watching
-from handlers.aws_check import command as command_line
-from handlers.aws_check import stack as deployed_stack
+from entrypoints.aws_check import checks, measure, watching
+from entrypoints.aws_check import command as command_line
+from entrypoints.aws_check import stack as deployed_stack
 from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, AnyLedger
 from tests.fakes import FactInMemoryAdapter, LedgerInMemoryAdapter, digest_of
@@ -1726,7 +1726,7 @@ def test_leftovers_of_another_environment(
 @pytest.mark.parametrize("command", ["run", "leftovers"])
 def test_without_credentials_it_says_so(no_credentials: None, command: str) -> None:
     done = subprocess.run(
-        [sys.executable, "-m", "handlers.aws_check", command],
+        [sys.executable, "-m", "entrypoints.aws_check", command],
         env=os.environ,
         capture_output=True,
         text=True,

@@ -15,7 +15,12 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
-import handlers
+import entrypoints
+from adapters.aws import client as clients
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.dynamodb.notice_dynamodb_adapter import NoticeDynamoDbAdapter
 from domain.models.events import (
     DayStartedEvent,
     Event,
@@ -26,17 +31,12 @@ from domain.models.events import (
 from domain.models.message_codec import event_to_json
 from domain.models.payment_match import build_missing_in_settlement_exception
 from domain.models.payment_ref import make_ref
-from external.aws import client as clients
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.adapters.notice_dynamodb_adapter import NoticeDynamoDbAdapter
 from synthetic.generator import generate
 from tests.assembly import build_window_closing_service
 from tests.fakes import LedgerInMemoryAdapter, digest_of, facts_of, stored
 from tests.simulated_aws import notification, sqs_record
 
-LAMBDAS = "handlers.lambdas"
+LAMBDAS = "entrypoints.lambdas"
 BUCKET = "inbox-bucket"
 QUEUES = {
     "EVENTS_QUEUE_URL": "events",
@@ -78,11 +78,11 @@ class Deployment:
         for name in ("build_s3_client", "build_sqs_client", "build_dynamodb_client"):
             monkeypatch.setattr(clients, name, self._counted(name, getattr(clients, name)))
 
-        # All of them, as the wiring keeps what it has built. `handlers` also holds `lambdas` as
+        # All of them, as the wiring keeps what it has built. `entrypoints` also holds `lambdas` as
         # an attribute, which has to go too.
         for module in [name for name in sys.modules if f"{name}.".startswith(f"{LAMBDAS}.")]:
             monkeypatch.delitem(sys.modules, module)
-        monkeypatch.delattr(handlers, "lambdas", raising=False)
+        monkeypatch.delattr(entrypoints, "lambdas", raising=False)
         self.handlers: dict[str, Callable[[Any, object], Any]] = {
             name: getattr(importlib.import_module(f"{LAMBDAS}.{name}.{name}"), name)
             for name in NEEDED

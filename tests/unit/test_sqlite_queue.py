@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
+from adapters.sqlite.message_sqlite_adapter import MessageSqliteAdapter
 
 
 @pytest.fixture

@@ -21,26 +21,27 @@ ignores.
 | `src/domain/models` | Events, matcher, payment cards, journal rules, errors, event encoding | Standard library |
 | `src/domain/ports` | The interfaces that the services need | `domain/models` |
 | `src/domain/services` | One class for each use case, and the steps they share | `domain/ports`, `domain/models` |
-| `src/external` | DynamoDB, SQS, S3 and SQLite, a package for each: `client` calls the external system, `adapters` implement the ports | `domain/ports`, `domain/models` |
+| `src/adapters` | The ports, implemented on DynamoDB, SQS, S3 and SQLite, a package for each. `client` in one holds calls that its adapters share | `domain/ports`, `domain/models` |
 | `src/config` | The settings, read from environment variables | `domain/models` |
 | `src/synthetic` | Data generator | `domain/models` |
-| `src/handlers` | Commands, Lambda handlers and wiring | All of the above |
-| `infra/cdk` | The AWS stacks. Deployment only | `handlers/lambdas`: the module of each function, and `batch` for types. `config`, for the names of the environment variables |
+| `src/entrypoints` | Commands, Lambda handlers and wiring | All of the above |
+| `infra/cdk` | The AWS stacks. Deployment only | `entrypoints/lambdas`: the module of each function, and `batch` for types. `config`, for the names of the environment variables |
 | `infra/local` | DynamoDB Local | |
 
-Dependencies point inwards only. `external`, `synthetic` and `config` do not import each other.
+Dependencies point inwards only. `adapters`, `synthetic` and `config` do not import each other.
 `domain` never imports `boto3`, `botocore` or `sqlite3`, and does no I/O. Within it, services may
 import ports and models, and ports only models. An adapter imports ports and models, never a
 service.
 
-Only tests and the wiring modules build the adapters of `src/external`. The wiring modules are
-`handlers/lambdas/*/wiring.py`, `handlers/bench/wiring.py` and `handlers/aws_check/stack.py`. One in
-any other place needs an entry in `ignored_imports` in `pyproject.toml`. The only other entry there
-is for `split_files.py`, which imports `list_created_file_names`.
+Only tests and the wiring modules build adapters. The wiring modules are
+`entrypoints/lambdas/*/wiring.py`, `entrypoints/bench/wiring.py` and
+`entrypoints/aws_check/stack.py`. One in any other place needs an entry in `ignored_imports` in
+`pyproject.toml`. The only other entry there is for `split_files.py`, which imports
+`list_created_file_names`.
 
-The packages in `handlers/lambdas`, one per function, do not import each other. What they share is
-in `batch.py` there. A contract in `pyproject.toml` lists them and fails for a new one until it is
-added.
+The packages in `entrypoints/lambdas`, one per function, do not import each other. What they share
+is in `batch.py` there. A contract in `pyproject.toml` lists them and fails for a new one until it
+is added.
 
 `lint-imports` enforces the import rules in `src`. It does not check yet that an adapter imports no
 service, nor the I/O rule.
@@ -122,11 +123,11 @@ updates that page.
 - Every adapter inherits each port it implements.
 - Put a limit of an external system in its adapter. A new limit in `domain` is one of our own, and
   states its reason.
-- Give a new technology a package in `external`, with its `adapters`. Add a `client` if several
-  adapters share calls.
+- Give a new technology a package in `adapters`. Add a `client` to it if several adapters share
+  calls.
 - Read an environment variable only in `config`.
-- Build the adapters of `src/external` only in a wiring module, never in a handler or a command.
-- Give a new function on AWS a package in `handlers/lambdas` and a stack in `infra/cdk`. What it
+- Build adapters only in a wiring module, never in a handler or a command.
+- Give a new function on AWS a package in `entrypoints/lambdas` and a stack in `infra/cdk`. What it
   stores goes into the stack `storage`.
 - Name everything on AWS `settleguard-<environment>-<purpose>`, in lower case with hyphens, through
   `PartStack.name`.

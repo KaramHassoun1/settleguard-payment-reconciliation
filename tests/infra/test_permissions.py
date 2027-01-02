@@ -8,20 +8,20 @@ from typing import Any
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.client.local import build_local_dynamodb_client
+from adapters.dynamodb.fact_dynamodb_adapter import FactDynamoDbAdapter
+from adapters.dynamodb.items import waiting_key
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.dynamodb.notice_dynamodb_adapter import NoticeDynamoDbAdapter
 from domain.models.events import DayStartedEvent, Notice, PaymentCapturedEvent, SettlementRow
 from domain.models.message_codec import event_to_json
 from domain.models.payment_match import build_missing_in_settlement_exception
 from domain.models.payment_ref import make_ref
 from domain.models.waiting_section import SECTIONS, WAITING_DAYS
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
-from external.dynamodb.adapters.items import waiting_key
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.adapters.notice_dynamodb_adapter import NoticeDynamoDbAdapter
-from external.dynamodb.client.local import build_local_dynamodb_client
-from handlers.lambdas.batch import SqsEvent
-from handlers.lambdas.post_parts.post_parts import handle_parts
-from handlers.lambdas.record_events.record_events import handle_events
+from entrypoints.lambdas.batch import SqsEvent
+from entrypoints.lambdas.post_parts.post_parts import handle_parts
+from entrypoints.lambdas.record_events.record_events import handle_events
 from synthetic.generator import generate
 from tests.assembly import build_event_delivery_service, build_window_part_delivery_service
 from tests.fakes import MessageInMemoryAdapter, facts_of, window_of

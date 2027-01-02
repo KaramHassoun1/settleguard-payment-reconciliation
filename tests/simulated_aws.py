@@ -12,17 +12,17 @@ from threading import Lock
 from typing import NamedTuple, cast
 from urllib.parse import quote_plus
 
+from adapters.sqs.message_sqs_adapter import MessageSendError
 from domain.models.message import OutgoingMessage
 from domain.models.window_part import FACTS_PER_PART
 from domain.ports.calendar_port import CalendarPort
 from domain.ports.file_reader_port import FileReaderPort
 from domain.ports.message_sender_port import MessageSenderPort
 from domain.services.file_splitting_service import FileSplittingService
-from external.sqs.adapters.message_sqs_adapter import MessageSendError
-from handlers.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
-from handlers.lambdas.post_parts.post_parts import handle_parts
-from handlers.lambdas.record_events.record_events import handle_events
-from handlers.lambdas.split_files.split_files import handle_files
+from entrypoints.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
+from entrypoints.lambdas.post_parts.post_parts import handle_parts
+from entrypoints.lambdas.record_events.record_events import handle_events
+from entrypoints.lambdas.split_files.split_files import handle_files
 from tests.assembly import (
     AnyFactStore,
     AnyLedger,

@@ -6,9 +6,9 @@ from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from mypy_boto3_s3 import S3Client
 
+from adapters.aws.client import build_s3_client
+from adapters.s3.file_s3_adapter import FileS3Adapter, list_created_file_names
 from domain.services.file_splitting_service import FileSplitReport, FileSplittingService
-from external.aws.client import build_s3_client
-from external.s3.adapters.file_s3_adapter import FileS3Adapter, list_created_file_names
 from tests.fakes import MessageInMemoryAdapter
 from tests.simulated_aws import S3_TEST_MESSAGE, notification
 

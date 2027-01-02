@@ -13,7 +13,7 @@ their time.
 flowchart TD
     CDK["infra/cdk"] -->|"handlers"| EDGE
     CDK -->|"names of environment variables"| CONFIG
-    subgraph HANDLERS["src/handlers"]
+    subgraph ENTRYPOINTS["src/entrypoints"]
         EDGE["Lambda handlers and commands"] -->|"get what they work on from"| WIRING["Wiring"]
     end
     WIRING -->|"of the functions"| CONFIG["src/config: settings"]
@@ -21,7 +21,7 @@ flowchart TD
     EDGE -->|"call"| SERVICES
     WIRING -->|"builds"| ADAPTERS
     WIRING -->|"builds"| SERVICES
-    subgraph EXTERNAL["src/external: DynamoDB, SQS, S3, SQLite"]
+    subgraph OUTSIDE["src/adapters: DynamoDB, SQS, S3, SQLite"]
         ADAPTERS["Adapters"] -->|"send their calls through"| CLIENTS["Clients"]
     end
     subgraph DOMAIN["src/domain"]
@@ -35,9 +35,8 @@ flowchart TD
 
 An arrow means that one side imports the other. Only the main imports are shown. No arrow leads from
 the domain to an adapter: a service knows its ports, and whoever builds it decides what is behind
-them. Outside wiring, one module in `src` imports from `src/external`: `split_files.py` uses
-`list_created_file_names` of `external/s3/adapters/file_s3_adapter.py`, which reads the message
-format of S3.
+them. Outside wiring, one module in `src` imports from `src/adapters`: `split_files.py` uses
+`list_created_file_names` of `adapters/s3/file_s3_adapter.py`, which reads the message format of S3.
 
 The table of what each layer may import is in [CLAUDE.md](../CLAUDE.md#layers). `lint-imports`
 checks it for the packages in `src`, except that an adapter imports no service.
@@ -111,7 +110,7 @@ and reads what the stack stored.
 
 ## Decisions
 
-**Folders by role.** `domain` holds the models, the ports and the services, and `external` a package
+**Folders by role.** `domain` holds the models, the ports and the services, and `adapters` a package
 for each technology. So the business logic is in one place, and the name of a folder says what it
 holds. Until 2027-01-02 the ports and the use cases were a layer of their own, `application`, and
 `domain` was what `domain/models` is now.
@@ -121,10 +120,10 @@ next to the types that they work on. An import contract keeps `domain/models` fr
 service, so the code that decides what is posted cannot reach a database. Rejected: these rules
 among the services, where nothing would keep a port away from them.
 
-**A client only where several adapters share calls.** `external/dynamodb/client` holds the
-transactions that are tried again and the reading of many items, and knows nothing of our items.
-S3 and SQS have one adapter each, which uses the boto3 client of `external/aws/client.py` as it is.
-So does `sqlite`, with the driver of the standard library. Rejected: a general client for DynamoDB,
+**A client only where several adapters share calls.** `adapters/dynamodb/client` holds the
+transactions that are tried again and the reading of many items, and knows nothing of our items. S3
+and SQS have one adapter each, which uses the boto3 client of `adapters/aws/client.py` as it is. So
+does `sqlite`, with the driver of the standard library. Rejected: a general client for DynamoDB,
 with methods such as `get_by_id`. It would hide the conditions of a write, and they are what
 prevents posting twice.
 
@@ -233,23 +232,23 @@ method on `MessageSenderPort` that tells whether a queue takes a text. Every sen
 implement that method, and only `FileSplittingService` needs the answer to choose between sending a
 line and setting it aside.
 
-**Wiring in modules of its own.** The `wiring.py` of each function, `handlers/bench/wiring.py` and
-`handlers/aws_check/stack.py` are the only modules in `src` that build the adapters of
-`src/external`. A function on AWS builds its service at the first call and keeps it for the life of
-the process. The benchmark builds its services itself, in `stages.py` and `late.py`, on the stores
-that its wiring gives it. It also keeps a sender of its own in `stages.py`, which holds the messages
-in memory in place of a queue. `stack.py` also reads the outputs, the metrics and the
-leftovers of a stack, because that takes AWS clients too. Rejected: a framework for dependency
-injection. The wiring is a few dozen lines of constructor calls, and mypy checks them.
+**Wiring in modules of its own.** The `wiring.py` of each function, `entrypoints/bench/wiring.py`
+and `entrypoints/aws_check/stack.py` are the only modules in `src` that build adapters. A function
+on AWS builds its service at the first call and keeps it for the life of the process. The benchmark
+builds its services itself, in `stages.py` and `late.py`, on the stores that its wiring gives it. It
+also keeps a sender of its own in `stages.py`, which holds the messages in memory in place of a
+queue. `stack.py` also reads the outputs, the metrics and the leftovers of a stack, because that
+takes AWS clients too. Rejected: a framework for dependency injection. The wiring is a few dozen
+lines of constructor calls, and mypy checks them.
 
 **Measuring, checking and reporting apart.** Both commands have a module for each. The checks take a
 ledger and what is expected of it, so they can be called without a run. The report is made when the
 run is over. Lines about its progress come from the measuring. Rejected: all three in one module,
 which is what they were.
 
-**One package per function.** Each function has a package in `handlers/lambdas`, with a `wiring.py`
-and a module named after the function, such as `post_parts.py`, which holds the handler. `batch.py`
-next to them serves all functions and handles the messages of a call one by one.
+**One package per function.** Each function has a package in `entrypoints/lambdas`, with a
+`wiring.py` and a module named after the function, such as `post_parts.py`, which holds the handler.
+`batch.py` next to them serves all functions and handles the messages of a call one by one.
 `config/settings.py` names the environment variables. So a function loads only its own services and
 adapters, and a new one does not change the others. The import contract "Functions do not depend on
 each other" keeps them apart, and fails for a package that it does not list. Rejected: one module
@@ -360,17 +359,17 @@ The rules are in [CLAUDE.md](../CLAUDE.md#new-features). These places are easy t
 - **An adapter** for a store or a local queue gets an in-memory version in `tests/fakes.py`, and
   tests in `tests/contract` that run against both. The adapters for SQS and S3 are tested against
   `moto` instead, in `tests/integration`.
-- **A command** is a package in `handlers` with a `__main__.py`. Add it to
+- **A command** is a package in `entrypoints` with a `__main__.py`. Add it to
   `tests/integration/test_commands.py`, and to the import of the built wheel in
   `.github/workflows/ci.yml`.
 - **A function on AWS** needs an entry in several places:
-  - in `src/handlers/lambdas`, a package with a module named after the function, and `wiring.py`
+  - in `src/entrypoints/lambdas`, a package with a module named after the function, and `wiring.py`
   - in `src/config/settings.py`, the names of new environment variables
   - in `pyproject.toml`, a place in the contract "Functions do not depend on each other"
   - in `infra/cdk/settleguard_infra`, a module with its stack, built with `worker.py`. What it
     stores goes into `storage.py`.
   - in `system.py`, the stack
-  - in `handlers/aws_check/stack.py`, its stack in `OUTPUTS`, and the output with the URL of its
+  - in `entrypoints/aws_check/stack.py`, its stack in `OUTPUTS`, and the output with the URL of its
     dead-letter queue in `DEAD_LETTER_OUTPUTS` too, or the AWS check does not look at that queue
   - a `max_concurrency` within the 10 for all functions. The present three use all of them, so one
     has to give some up.

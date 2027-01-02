@@ -11,6 +11,9 @@ from typing import TYPE_CHECKING
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.items import from_entry
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.dynamodb.table import create_table
 from domain.models.events import PaymentCapturedEvent, SettlementRow, WindowClosedEvent
 from domain.models.journal_entry import JournalEntry
 from domain.models.payment_card import PaymentCard, PaymentChange
@@ -21,13 +24,10 @@ from domain.services.overdue_section_service import OverdueSectionService
 from domain.services.window_closing_in_parts_service import WindowClosingInPartsService
 from domain.services.window_closing_service import WindowClosingService
 from domain.services.window_part_posting_service import WindowPartPostingService
-from external.dynamodb.adapters.items import from_entry
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.dynamodb.adapters.table import create_table
-from handlers.bench import command as command_line
-from handlers.bench import late, measure, stages, wiring
-from handlers.bench.environment import BenchEnvironment
-from handlers.bench.report import BenchReport, LatePaymentResult, StageResult
+from entrypoints.bench import command as command_line
+from entrypoints.bench import late, measure, stages, wiring
+from entrypoints.bench.environment import BenchEnvironment
+from entrypoints.bench.report import BenchReport, LatePaymentResult, StageResult
 from synthetic.generator import generate
 
 if TYPE_CHECKING:

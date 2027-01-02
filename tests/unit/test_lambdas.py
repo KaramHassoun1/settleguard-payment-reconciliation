@@ -9,6 +9,7 @@ from threading import Barrier, Event, Lock
 
 import pytest
 
+from adapters.sqs.message_sqs_adapter import MessageSendError
 from domain.models.events import (
     DayStartedEvent,
     PaymentCapturedEvent,
@@ -24,11 +25,10 @@ from domain.models.waiting_section import SECTIONS
 from domain.models.window_part import WindowPart
 from domain.services.event_delivery_service import WAITS, calculate_wait_seconds
 from domain.services.file_splitting_service import FileSplittingService
-from external.sqs.adapters.message_sqs_adapter import MessageSendError
-from handlers.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
-from handlers.lambdas.post_parts.post_parts import handle_parts
-from handlers.lambdas.record_events.record_events import handle_events
-from handlers.lambdas.split_files.split_files import handle_files
+from entrypoints.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
+from entrypoints.lambdas.post_parts.post_parts import handle_parts
+from entrypoints.lambdas.record_events.record_events import handle_events
+from entrypoints.lambdas.split_files.split_files import handle_files
 from tests.assembly import (
     build_day_start_service,
     build_event_delivery_service,

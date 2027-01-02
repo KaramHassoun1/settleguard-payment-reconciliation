@@ -20,6 +20,9 @@ from typing import Literal
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
+from adapters.dynamodb.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from adapters.dynamodb.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from adapters.sqlite.message_sqlite_adapter import MessageSqliteAdapter
 from domain.models.events import DayStartedEvent, Event, PaymentCapturedEvent, SettlementRow
 from domain.models.message_codec import event_to_json
 from domain.models.payment_card import WaitingStatus
@@ -31,9 +34,6 @@ from domain.models.payment_match import (
 )
 from domain.models.payment_ref import make_ref
 from domain.models.waiting_section import calculate_section
-from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
-from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
-from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
 from synthetic.history import generate_history
 from tests.comparing import answer_key_of, check_accounts, result_of
 from tests.conftest import temporary_table
