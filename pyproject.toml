@@ -54,14 +54,22 @@ select = [
     "PTH",  # pathlib over os.path
     "RET",  # clear returns
     "S",    # security
+    "TID251", # the banned calls below
 ]
 ignore = [
     "PT011", # many tests check that a value is refused, not how the message is worded
 ]
 
+# Only `config` reads the environment, so that every setting has one name and one place.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.environ".msg = "Read it in `config`, and pass the value on."
+"os.getenv".msg = "Read it in `config`, and pass the value on."
+
 [tool.ruff.lint.per-file-ignores]
-# Tests assert, shuffle with seeded randomness, and start their own worker processes.
-"tests/**" = ["S101", "S311", "S603"]
+"src/config/**" = ["TID251"]
+# Tests assert, shuffle with seeded randomness, start their own worker processes, and pass the
+# environment on to them.
+"tests/**" = ["S101", "S311", "S603", "TID251"]
 # The generator must be repeatable, so it uses seeded randomness.
 "src/synthetic/**" = ["S311"]
 
@@ -90,6 +98,7 @@ containers = ["domain"]
 layers = ["services", "ports", "models"]
 exhaustive = true
 
+# What it may import of the standard library is in tests/unit/test_import_rules.py.
 [[tool.importlinter.contracts]]
 name = "The domain stays free of external systems"
 type = "forbidden"
@@ -97,10 +106,17 @@ source_modules = ["domain"]
 forbidden_modules = ["boto3", "botocore", "sqlite3"]
 
 [[tool.importlinter.contracts]]
-name = "The generator depends on the models only"
+name = "The generator and the settings depend on the models only"
 type = "forbidden"
-source_modules = ["synthetic"]
+source_modules = ["config", "synthetic"]
 forbidden_modules = ["domain.ports", "domain.services"]
+
+# An adapter implements ports. What to do with them is decided by the services alone.
+[[tool.importlinter.contracts]]
+name = "Adapters know no services"
+type = "forbidden"
+source_modules = ["adapters"]
+forbidden_modules = ["domain.services"]
 
 # Handlers and commands are handed what they work on. The exceptions are the wiring modules, which
 # may import any adapter, and split_files.py. Its exception is there for `list_created_file_names`,

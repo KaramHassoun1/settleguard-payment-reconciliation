@@ -215,9 +215,10 @@ The reasons behind these choices are in the
 | `infra/local` | Docker Compose file for DynamoDB Local | |
 
 `uv run lint-imports` fails if an import in `src` points outwards, if a model imports a port or a
-service, if `domain` imports `boto3`, `botocore` or `sqlite3`, if a module of `entrypoints` imports
-an adapter without being listed for it in `pyproject.toml`, or if one Lambda function imports the
-code of another.
+service, if an adapter imports a service, if `domain` imports `boto3`, `botocore` or `sqlite3`, if a
+module of `entrypoints` imports an adapter without being listed for it in `pyproject.toml`, or if
+one Lambda function imports the code of another. A test lists the standard modules that `domain` may
+import, and none of them does I/O.
 
 Each service is a class that is given the interfaces it needs and no others. They are defined in
 `domain/ports`, one for each role, such as `PaymentCardPort` or `FactReaderPort`. Rules such as "a

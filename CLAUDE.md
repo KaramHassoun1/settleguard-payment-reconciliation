@@ -43,8 +43,9 @@ The packages in `entrypoints/lambdas`, one per function, do not import each othe
 is in `batch.py` there. A contract in `pyproject.toml` lists them and fails for a new one until it
 is added.
 
-`lint-imports` enforces the import rules in `src`. It does not check yet that an adapter imports no
-service, nor the I/O rule.
+`lint-imports` enforces the import rules in `src`, and runs in the test suite too.
+`tests/unit/test_import_rules.py` lists the standard modules that `domain` may import, none of which
+does I/O. Ruff refuses `os.environ` and `os.getenv` outside `config`.
 
 A new package directly in `src` must be added to `pyproject.toml` in four places: the build, the
 coverage source, the root packages and the layers contract. `tests/unit/test_packages.py` fails
