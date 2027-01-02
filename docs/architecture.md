@@ -39,7 +39,14 @@ them. Outside wiring, one module in `src` imports from `src/adapters`: `split_fi
 `list_created_file_names` of `adapters/s3/file_s3_adapter.py`, which reads the message format of S3.
 
 The table of what each layer may import is in [CLAUDE.md](../CLAUDE.md#layers). `lint-imports`
-checks it for the packages in `src`, except that an adapter imports no service.
+checks it for the packages in `src`. Two rules need more than the imports between our packages, and
+are checked elsewhere:
+
+- **The domain does no I/O.** `tests/unit/test_import_rules.py` has the list of standard modules
+  that it may import. Rejected: a list of what is forbidden, which misses every library that nobody
+  thought of.
+- **Only `config` reads environment variables.** Ruff refuses `os.environ` and `os.getenv` in any
+  other place, tests aside.
 
 ## Ports
 
