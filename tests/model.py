@@ -12,7 +12,7 @@ from datetime import timedelta
 from itertools import chain
 from typing import NamedTuple
 
-from domain.events import (
+from domain.models.events import (
     DayStarted,
     Event,
     Evidence,
@@ -20,9 +20,9 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.journal import Entry, Line
-from domain.matching import ReasonCode
-from domain.refs import is_valid_ref
+from domain.models.journal import Entry, Line
+from domain.models.matching import ReasonCode
+from domain.models.refs import is_valid_ref
 
 # Stands for each of the correct rows of a payment that is paid in several windows. The first one
 # processed settles it, so only their number is known, and not which is named where.

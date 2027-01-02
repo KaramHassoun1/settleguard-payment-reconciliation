@@ -5,9 +5,9 @@ from datetime import date
 
 import pytest
 
-from domain.events import PaymentCaptured, SettlementRow
-from domain.matching import ReasonCode, match
-from domain.refs import is_valid_ref, make_ref
+from domain.models.events import PaymentCaptured, SettlementRow
+from domain.models.matching import ReasonCode, match
+from domain.models.refs import is_valid_ref, make_ref
 from synthetic.generator import Dataset, generate
 
 

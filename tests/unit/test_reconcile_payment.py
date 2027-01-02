@@ -11,13 +11,13 @@ from itertools import permutations
 
 import pytest
 
-from application.ports import Fact
-from domain.errors import PostingConflict
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.journal import capture_entry, settlement_entry
-from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
-from domain.payments import Awaiting, CaseRef, Closing, flag_overdue, settle_in_case
-from domain.refs import make_ref
+from domain.models.errors import PostingConflict
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.facts import Fact
+from domain.models.journal import capture_entry, settlement_entry
+from domain.models.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.models.payments import Awaiting, CaseRef, Closing, flag_overdue, settle_in_case
+from domain.models.refs import make_ref
 from tests.assembly import post_facts
 from tests.comparing import check_accounts
 from tests.fakes import (

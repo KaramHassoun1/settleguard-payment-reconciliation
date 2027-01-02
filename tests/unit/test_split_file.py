@@ -2,9 +2,10 @@ from collections.abc import Iterable, Iterator
 
 import pytest
 
-from application.messages import can_carry
-from application.ports import FileStore, MessageSender, OutgoingMessage
-from application.use_cases.split_file import SplitFile, SplitReport
+from domain.models.messages import OutgoingMessage, can_carry
+from domain.ports.files import FileStore
+from domain.ports.queues import MessageSender
+from domain.services.split_file import SplitFile, SplitReport
 from tests.fakes import RecordingSender
 
 

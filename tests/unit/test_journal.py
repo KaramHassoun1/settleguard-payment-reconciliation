@@ -4,17 +4,11 @@ from typing import Any
 
 import pytest
 
-from domain.digest import ledger_digest
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.journal import (
-    Entry,
-    Line,
-    capture_entry,
-    settlement_entry,
-    trial_balance,
-)
-from domain.matching import Match, ReasonCode, ReconException
-from domain.refs import make_ref
+from domain.models.digest import ledger_digest
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.journal import Entry, Line, capture_entry, settlement_entry, trial_balance
+from domain.models.matching import Match, ReasonCode, ReconException
+from domain.models.refs import make_ref
 
 REF = make_ref(1)
 CAPTURE = PaymentCaptured("c1", "w1", REF, 1000, "USD", 30)

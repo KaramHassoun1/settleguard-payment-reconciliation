@@ -3,10 +3,10 @@ from datetime import date
 
 import pytest
 
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.garbled import sales_of
-from domain.payments import Awaiting, Card
-from domain.refs import make_ref
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.garbled import sales_of
+from domain.models.payments import Awaiting, Card
+from domain.models.refs import make_ref
 
 SALE = make_ref(1)  # PAY-0000000001-95
 OTHER_SALE = make_ref(2)  # PAY-0000000002-92

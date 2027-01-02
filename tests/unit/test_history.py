@@ -10,10 +10,10 @@ from typing import NamedTuple
 
 import pytest
 
-from domain.events import DayStarted, Evidence, PaymentCaptured, SettlementRow, WindowClosed
-from domain.journal import capture_entry, settlement_entry
-from domain.matching import Match, ReasonCode, missing_in_settlement
-from domain.refs import is_valid_ref, make_ref
+from domain.models.events import DayStarted, Evidence, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.journal import capture_entry, settlement_entry
+from domain.models.matching import Match, ReasonCode, missing_in_settlement
+from domain.models.refs import is_valid_ref, make_ref
 from synthetic.history import History, generate_history, late_windows
 from tests.comparing import answer_key_of
 from tests.model import expected_result, interchangeable_rows

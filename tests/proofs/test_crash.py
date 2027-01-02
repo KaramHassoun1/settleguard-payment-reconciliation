@@ -12,12 +12,12 @@ from typing import Literal, NamedTuple
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.sqlite.queue import SqliteQueue
-from application.codec import to_json
-from application.parts import all_posted
-from application.use_cases.drain_queue import DrainReport
+from domain.models.codec import to_json
+from domain.models.parts import all_posted
+from domain.services.drain_queue import DrainReport
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.sqlite.adapters.queue import SqliteQueue
 from synthetic.generator import generate
 from tests.assembly import drain_queue
 from tests.conftest import temporary_table

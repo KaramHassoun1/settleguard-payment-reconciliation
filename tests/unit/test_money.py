@@ -1,8 +1,8 @@
 import pytest
 
-from domain.events import CURRENCIES
-from domain.fees import FeeFormula
-from domain.money import amount_text, formula_text
+from domain.models.events import CURRENCIES
+from domain.models.fees import FeeFormula
+from domain.models.money import amount_text, formula_text
 
 
 @pytest.mark.parametrize(

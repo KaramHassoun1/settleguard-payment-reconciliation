@@ -7,11 +7,11 @@ from datetime import date
 
 import pytest
 
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.journal import Entry, Line, capture_entry, settlement_entry
-from domain.matching import Match, ReasonCode, ReconException
-from domain.payments import Card, CaseRef, Change, Closing, capture_payment, settle
-from domain.refs import make_ref
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.journal import Entry, Line, capture_entry, settlement_entry
+from domain.models.matching import Match, ReasonCode, ReconException
+from domain.models.payments import Card, CaseRef, Change, Closing, capture_payment, settle
+from domain.models.refs import make_ref
 from tests.assembly import AnyLedger
 from tests.fakes import contents
 

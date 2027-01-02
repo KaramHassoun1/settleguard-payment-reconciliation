@@ -7,8 +7,8 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.matching import (
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.matching import (
     Decision,
     Match,
     MatchResult,
@@ -22,7 +22,7 @@ from domain.matching import (
     missing_in_ledger,
     missing_in_settlement,
 )
-from domain.refs import make_ref
+from domain.models.refs import make_ref
 
 Expected = list[tuple[ReasonCode, tuple[str, ...]]]
 

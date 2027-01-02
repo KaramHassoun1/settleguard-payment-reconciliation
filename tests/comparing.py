@@ -4,11 +4,11 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import replace
 
-from application.ports import LedgerReader
-from domain.events import Event, Evidence
-from domain.journal import Entry
-from domain.matching import ReasonCode, ReconException
-from domain.payments import Awaiting
+from domain.models.events import Event, Evidence
+from domain.models.journal import Entry
+from domain.models.matching import ReasonCode, ReconException
+from domain.models.payments import Awaiting
+from domain.ports.ledger import LedgerReader
 from synthetic.history import History
 from tests.model import EITHER, SWAPPED, Expected, Reported, interchangeable_rows
 

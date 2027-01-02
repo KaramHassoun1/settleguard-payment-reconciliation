@@ -10,9 +10,9 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.events import PaymentCaptured, SettlementRow
-from domain.fees import FeeFormula
-from domain.grouping import (
+from domain.models.events import PaymentCaptured, SettlementRow
+from domain.models.fees import FeeFormula
+from domain.models.grouping import (
     MAX_CURRENCIES,
     MAX_FORMULAS,
     FeePattern,
@@ -24,8 +24,8 @@ from domain.grouping import (
     Totals,
     group,
 )
-from domain.matching import ReasonCode, ReconException
-from domain.refs import make_ref
+from domain.models.matching import ReasonCode, ReconException
+from domain.models.refs import make_ref
 
 DAY = date(2027, 1, 5)
 NEW = FeeFormula(310, 30)

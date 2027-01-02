@@ -4,17 +4,17 @@ from datetime import date
 
 import pytest
 
-from domain.errors import PostingConflict
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.journal import capture_entry, settlement_entry, trial_balance
-from domain.matching import (
+from domain.models.errors import PostingConflict
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.journal import capture_entry, settlement_entry, trial_balance
+from domain.models.matching import (
     Match,
     ReasonCode,
     ReconException,
     garbled_reference,
     missing_in_settlement,
 )
-from domain.payments import (
+from domain.models.payments import (
     Awaiting,
     Card,
     CaseRef,
@@ -27,7 +27,7 @@ from domain.payments import (
     settle,
     settle_in_case,
 )
-from domain.refs import make_ref
+from domain.models.refs import make_ref
 
 REF = make_ref(1)
 JAN_1 = date(2027, 1, 1)

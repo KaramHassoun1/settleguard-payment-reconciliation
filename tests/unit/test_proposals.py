@@ -5,11 +5,11 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.events import Notice
-from domain.fees import FeeFormula
-from domain.grouping import FeePattern, PriceLine, Subject
-from domain.matching import ReasonCode
-from domain.proposals import (
+from domain.models.events import Notice
+from domain.models.fees import FeeFormula
+from domain.models.grouping import FeePattern, PriceLine, Subject
+from domain.models.matching import ReasonCode
+from domain.models.proposals import (
     MAX_QUOTES,
     Cause,
     Proposal,

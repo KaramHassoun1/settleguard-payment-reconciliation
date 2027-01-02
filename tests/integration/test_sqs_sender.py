@@ -4,7 +4,8 @@ from typing import Any
 import pytest
 from mypy_boto3_sqs import SQSClient
 
-from adapters.aws import (
+from domain.models.messages import OutgoingMessage
+from external.aws.client import (
     cloudformation_client,
     cloudwatch_client,
     dynamodb_client,
@@ -14,9 +15,8 @@ from adapters.aws import (
     tagging_client,
     upload_client,
 )
-from adapters.dynamodb.client import make_client
-from adapters.sqs.sender import SendFailed, SqsSender
-from application.ports import OutgoingMessage
+from external.dynamodb.client.local import make_client
+from external.sqs.adapters.sender import SendFailed, SqsSender
 from tests.conftest import temporary_table
 
 pytestmark = pytest.mark.usefixtures("aws")

@@ -4,14 +4,14 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from application.messages import (
+from domain.models.messages import (
     MAX_ATTRIBUTE_CHARS,
     MAX_BODY_BYTES,
+    OutgoingMessage,
     can_carry,
     dead_letter,
     escape,
 )
-from application.ports import OutgoingMessage
 
 # Surrogates too, which `st.text()` leaves out and which a JSON body can hold.
 ANY_TEXT = st.text(st.characters(exclude_categories=()))

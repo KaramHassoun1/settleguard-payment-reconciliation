@@ -6,7 +6,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from application.ports import Calendar
+from domain.ports.calendar import Calendar
 
 DAY = date(2027, 1, 8)
 

@@ -9,13 +9,14 @@ from botocore.exceptions import BotoCoreError
 from moto import mock_aws
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.client import create_table, make_client
-from adapters.dynamodb.exceptions import DynamoExceptions
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.dynamodb.notices import DynamoNotices
-from application.ports import Calendar
+from domain.ports.calendar import Calendar
+from external.dynamodb.adapters.calendar import DynamoCalendar
+from external.dynamodb.adapters.exceptions import DynamoExceptions
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.adapters.notices import DynamoNotices
+from external.dynamodb.adapters.table import create_table
+from external.dynamodb.client.local import make_client
 from tests.assembly import AnyExceptions, AnyFactStore, AnyLedger, AnyNotices
 from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger, InMemoryNotices
 

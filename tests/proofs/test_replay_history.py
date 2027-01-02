@@ -15,10 +15,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from application.ports import Fact, LedgerReader
-from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
-from domain.matching import ReasonCode
-from domain.refs import make_ref
+from domain.models.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.facts import Fact
+from domain.models.matching import ReasonCode
+from domain.models.refs import make_ref
+from domain.ports.ledger import LedgerReader
 from synthetic.history import generate_history
 from tests.assembly import post_facts, start_day
 from tests.comparing import answer_key_of, check_accounts, result_of

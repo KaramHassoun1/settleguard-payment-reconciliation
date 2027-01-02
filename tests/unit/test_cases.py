@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from domain.cases import (
+from domain.models.cases import (
     Case,
     CaseState,
     Decision,
@@ -20,10 +20,10 @@ from domain.cases import (
     start_attempt,
     start_waiting,
 )
-from domain.errors import WrongState
-from domain.grouping import Subject, Totals
-from domain.matching import ReasonCode
-from domain.proposals import Cause, Proposal, Quote
+from domain.models.errors import WrongState
+from domain.models.grouping import Subject, Totals
+from domain.models.matching import ReasonCode
+from domain.models.proposals import Cause, Proposal, Quote
 
 ANNA = Decision("anna", datetime(2027, 1, 6, 9, 14, tzinfo=UTC))
 

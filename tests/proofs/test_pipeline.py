@@ -14,25 +14,21 @@ from typing import NamedTuple, cast
 
 import pytest
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.sqs.sender import SendFailed
-from application.codec import to_json
-from application.messages import REASON
-from application.parts import split
-from application.ports import (
-    Calendar,
-    ExceptionWriter,
-    LedgerReader,
-    OutgoingMessage,
-    PaymentCards,
-    RowKeeper,
-)
-from domain.events import Event, SettlementRow, WindowClosed
-from domain.journal import Entry
-from domain.matching import ReasonCode, ReconException
-from domain.payments import Card, Change, Closing
+from domain.models.codec import to_json
+from domain.models.events import Event, SettlementRow, WindowClosed
+from domain.models.journal import Entry
+from domain.models.matching import ReasonCode, ReconException
+from domain.models.messages import REASON, OutgoingMessage
+from domain.models.parts import split
+from domain.models.payments import Card, Change, Closing
+from domain.ports.calendar import Calendar
+from domain.ports.exceptions import ExceptionWriter
+from domain.ports.ledger import LedgerReader
+from domain.ports.payments import PaymentCards, RowKeeper
+from external.dynamodb.adapters.calendar import DynamoCalendar
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.sqs.adapters.sender import SendFailed
 from synthetic.generator import Dataset, generate
 from synthetic.history import generate_history
 from tests.assembly import AnyFactStore, AnyLedger, close_window

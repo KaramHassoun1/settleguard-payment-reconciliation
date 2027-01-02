@@ -11,22 +11,24 @@ from itertools import permutations
 
 import pytest
 
-from application.parts import Part
-from application.ports import Fact, MessageSender, OutgoingMessage
-from application.use_cases.flag_payment import FlagPayment
-from application.use_cases.flag_section import FlagSection
-from application.use_cases.start_day_in_sections import StartDayInSections
-from application.waiting import SECTIONS, WAITING_DAYS, Section, section_of
-from domain.errors import PostingConflict
-from domain.events import DayStarted, PaymentCaptured, SettlementRow, WindowClosed
-from domain.matching import (
+from domain.models.errors import PostingConflict
+from domain.models.events import DayStarted, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.facts import Fact
+from domain.models.matching import (
     ReasonCode,
     ReconException,
     missing_in_ledger,
     missing_in_settlement,
 )
-from domain.payments import Awaiting, Closing
-from domain.refs import make_ref
+from domain.models.messages import OutgoingMessage
+from domain.models.parts import Part
+from domain.models.payments import Awaiting, Closing
+from domain.models.refs import make_ref
+from domain.models.waiting import SECTIONS, WAITING_DAYS, Section, section_of
+from domain.ports.queues import MessageSender
+from domain.services.flag_payment import FlagPayment
+from domain.services.flag_section import FlagSection
+from domain.services.start_day_in_sections import StartDayInSections
 from tests.assembly import close_window, post_facts, post_part, start_day
 from tests.fakes import (
     ForgetfulLedger,

@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.sqlite.queue import SqliteQueue
-from domain.events import Event
+from domain.models.events import Event
+from external.sqlite.adapters.queue import SqliteQueue
 from tests.conftest import temporary_table
 from tests.proofs.books import Books, Run, deliver, dynamo_books, memory_books
 

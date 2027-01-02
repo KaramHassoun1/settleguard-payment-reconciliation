@@ -3,15 +3,15 @@ from datetime import date
 
 import pytest
 
-from application.parts import BUCKETS, bucket_of
-from application.waiting import (
+from domain.models.parts import BUCKETS, bucket_of
+from domain.models.refs import make_ref
+from domain.models.waiting import (
     SECTIONS,
     WAITING_DAYS,
     last_overdue_date,
     require_waiting_days,
     section_of,
 )
-from domain.refs import make_ref
 
 
 def test_sections_are_equal_ranges_of_the_buckets() -> None:

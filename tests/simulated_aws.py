@@ -12,19 +12,17 @@ from threading import Lock
 from typing import NamedTuple, cast
 from urllib.parse import quote_plus
 
-from adapters.sqs.sender import SendFailed
-from application.parts import FACTS_PER_PART
-from application.ports import (
-    Calendar,
-    FileStore,
-    MessageSender,
-    OutgoingMessage,
-)
-from application.use_cases.split_file import SplitFile
-from entrypoints.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
-from entrypoints.lambdas.post_parts.handler import handle_parts
-from entrypoints.lambdas.record_events.handler import handle_events
-from entrypoints.lambdas.split_files.handler import handle_files
+from domain.models.messages import OutgoingMessage
+from domain.models.parts import FACTS_PER_PART
+from domain.ports.calendar import Calendar
+from domain.ports.files import FileStore
+from domain.ports.queues import MessageSender
+from domain.services.split_file import SplitFile
+from external.sqs.adapters.sender import SendFailed
+from handlers.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
+from handlers.lambdas.post_parts.handler import handle_parts
+from handlers.lambdas.record_events.handler import handle_events
+from handlers.lambdas.split_files.handler import handle_files
 from tests.assembly import AnyFactStore, AnyLedger, deliver_event, deliver_part
 from tests.fakes import InMemoryCalendar
 

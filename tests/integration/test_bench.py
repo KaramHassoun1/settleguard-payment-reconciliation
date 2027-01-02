@@ -11,23 +11,23 @@ from typing import TYPE_CHECKING
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.client import create_table
-from adapters.dynamodb.items import from_entry
-from adapters.dynamodb.ledger import DynamoLedger
-from application.parts import Part
-from application.use_cases.close_in_parts import CloseInParts
-from application.use_cases.close_window import CloseWindow
-from application.use_cases.flag_section import FlagSection
-from application.use_cases.post_part import PostPart
-from application.waiting import SECTIONS, Section
-from domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from domain.journal import Entry
-from domain.matching import MatchResult, ReconException, match
-from domain.payments import Card, Change
-from entrypoints.bench import command as command_line
-from entrypoints.bench import late, measure, stages, wiring
-from entrypoints.bench.environment import Environment
-from entrypoints.bench.report import BenchReport, LateResult, StageResult
+from domain.models.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.journal import Entry
+from domain.models.matching import MatchResult, ReconException, match
+from domain.models.parts import Part
+from domain.models.payments import Card, Change
+from domain.models.waiting import SECTIONS, Section
+from domain.services.close_in_parts import CloseInParts
+from domain.services.close_window import CloseWindow
+from domain.services.flag_section import FlagSection
+from domain.services.post_part import PostPart
+from external.dynamodb.adapters.items import from_entry
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.adapters.table import create_table
+from handlers.bench import command as command_line
+from handlers.bench import late, measure, stages, wiring
+from handlers.bench.environment import Environment
+from handlers.bench.report import BenchReport, LateResult, StageResult
 from synthetic.generator import generate
 
 if TYPE_CHECKING:

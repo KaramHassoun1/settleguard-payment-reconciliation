@@ -8,20 +8,19 @@ from datetime import date
 
 import pytest
 
-from application.codec import part_to_json, section_to_json, to_json
-from application.deliveries import PERMANENT_ERRORS, Outcome
-from application.messages import MAX_ATTRIBUTE_CHARS, REASON, can_carry
-from application.parts import Part
-from application.ports import OutgoingMessage
-from application.use_cases.deliver_event import MAX_WAITS, WAITS, DeliverEvent, wait_seconds
-from application.use_cases.handle_event import HandleEvent
-from application.use_cases.record_fact import RecordFact
-from application.use_cases.record_notice import RecordNotice
-from application.waiting import Section, section_of
-from domain.events import Notice, PaymentCaptured, SettlementRow, WindowClosed
-from domain.matching import missing_in_settlement
-from domain.payments import Change
-from domain.refs import make_ref
+from domain.models.codec import part_to_json, section_to_json, to_json
+from domain.models.events import Notice, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.matching import missing_in_settlement
+from domain.models.messages import MAX_ATTRIBUTE_CHARS, REASON, OutgoingMessage, can_carry
+from domain.models.parts import Part
+from domain.models.payments import Change
+from domain.models.refs import make_ref
+from domain.models.waiting import Section, section_of
+from domain.services.deliver_event import MAX_WAITS, WAITS, DeliverEvent, wait_seconds
+from domain.services.handle_event import HandleEvent
+from domain.services.record_fact import RecordFact
+from domain.services.record_notice import RecordNotice
+from domain.services.shared.deliveries import PERMANENT_ERRORS, Outcome
 from tests.assembly import close_window, deliver_part, post_facts, start_day
 from tests.fakes import (
     WINDOW_DATE,

@@ -7,15 +7,15 @@ from datetime import date
 
 import pytest
 
-from application.parts import Part
-from application.ports import Fact
-from application.use_cases.record_fact import RecordFact
-from domain.errors import FactConflict, LateFact, WindowOverflow
-from domain.events import PaymentCaptured, SettlementRow, WindowClosed
-from domain.journal import capture_entry, trial_balance
-from domain.matching import ReasonCode, ReconException, match, missing_in_ledger
-from domain.payments import Card, Change
-from domain.refs import make_ref
+from domain.models.errors import FactConflict, LateFact, WindowOverflow
+from domain.models.events import PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.facts import Fact
+from domain.models.journal import capture_entry, trial_balance
+from domain.models.matching import ReasonCode, ReconException, match, missing_in_ledger
+from domain.models.parts import Part
+from domain.models.payments import Card, Change
+from domain.models.refs import make_ref
+from domain.services.record_fact import RecordFact
 from synthetic.generator import generate
 from tests.assembly import close_window, post_facts
 from tests.fakes import (

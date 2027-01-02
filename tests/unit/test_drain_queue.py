@@ -10,14 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from adapters.sqlite.queue import SqliteQueue
-from application.codec import to_json
-from application.deliveries import PERMANENT_ERRORS, dead_letter_reason
-from application.use_cases.drain_queue import DrainReport
-from application.use_cases.handle_event import HandleEvent
-from application.use_cases.record_fact import RecordFact
-from application.use_cases.record_notice import RecordNotice
-from domain.events import (
+from domain.models.codec import to_json
+from domain.models.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     DayStarted,
@@ -27,9 +21,15 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.matching import ReasonCode, ReconException, missing_in_settlement
-from domain.payments import Change
-from domain.refs import make_ref
+from domain.models.matching import ReasonCode, ReconException, missing_in_settlement
+from domain.models.payments import Change
+from domain.models.refs import make_ref
+from domain.services.drain_queue import DrainReport
+from domain.services.handle_event import HandleEvent
+from domain.services.record_fact import RecordFact
+from domain.services.record_notice import RecordNotice
+from domain.services.shared.deliveries import PERMANENT_ERRORS, dead_letter_reason
+from external.sqlite.adapters.queue import SqliteQueue
 from synthetic.generator import generate
 from tests.assembly import close_window, drain_queue, start_day
 from tests.fakes import (

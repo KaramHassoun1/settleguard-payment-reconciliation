@@ -4,7 +4,7 @@ import sys
 
 import aws_cdk as cdk
 
-from entrypoints.lambdas import settings
+from config import settings
 from settleguard_infra.budget import BudgetStack
 from settleguard_infra.system import ENVIRONMENTS, add_system
 

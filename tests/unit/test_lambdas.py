@@ -9,20 +9,21 @@ from threading import Barrier, Event, Lock
 
 import pytest
 
-from adapters.sqs.sender import SendFailed
-from application.codec import part_to_json, to_json
-from application.parts import Part
-from application.ports import AddResult, Fact, OutgoingMessage
-from application.use_cases.deliver_event import WAITS, wait_seconds
-from application.use_cases.split_file import SplitFile
-from application.waiting import SECTIONS
-from domain.events import DayStarted, PaymentCaptured, SettlementRow, WindowClosed
-from domain.payments import Change
-from domain.refs import make_ref
-from entrypoints.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
-from entrypoints.lambdas.post_parts.handler import handle_parts
-from entrypoints.lambdas.record_events.handler import handle_events
-from entrypoints.lambdas.split_files.handler import handle_files
+from domain.models.codec import part_to_json, to_json
+from domain.models.events import DayStarted, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.facts import AddResult, Fact
+from domain.models.messages import OutgoingMessage
+from domain.models.parts import Part
+from domain.models.payments import Change
+from domain.models.refs import make_ref
+from domain.models.waiting import SECTIONS
+from domain.services.deliver_event import WAITS, wait_seconds
+from domain.services.split_file import SplitFile
+from external.sqs.adapters.sender import SendFailed
+from handlers.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
+from handlers.lambdas.post_parts.handler import handle_parts
+from handlers.lambdas.record_events.handler import handle_events
+from handlers.lambdas.split_files.handler import handle_files
 from tests.assembly import deliver_event, deliver_part, post_facts, start_day
 from tests.fakes import (
     WINDOW_DATE,

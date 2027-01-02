@@ -16,18 +16,19 @@ import pytest
 from botocore.exceptions import ClientError
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from application.parts import split
-from application.ports import Fact, LedgerReader
-from application.use_cases.record_fact import RecordFact
-from application.waiting import WAITING_DAYS, section_of
-from domain.events import DayStarted, PaymentCaptured, SettlementRow
-from domain.events import Event as DomainEvent
-from domain.matching import Match, ReasonCode
-from domain.payments import Card, Change, capture_payment, settle
-from domain.refs import make_ref
+from domain.models.events import DayStarted, PaymentCaptured, SettlementRow
+from domain.models.events import Event as DomainEvent
+from domain.models.facts import Fact
+from domain.models.matching import Match, ReasonCode
+from domain.models.parts import split
+from domain.models.payments import Card, Change, capture_payment, settle
+from domain.models.refs import make_ref
+from domain.models.waiting import WAITING_DAYS, section_of
+from domain.ports.ledger import LedgerReader
+from domain.services.record_fact import RecordFact
+from external.dynamodb.adapters.calendar import DynamoCalendar
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.ledger import DynamoLedger
 from synthetic.generator import Dataset, generate
 from tests.assembly import close_in_parts, close_window, post_facts, post_part, start_day
 from tests.comparing import check_accounts, result_of

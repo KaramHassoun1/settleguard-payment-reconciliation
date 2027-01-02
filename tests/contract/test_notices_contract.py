@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from domain.errors import FactConflict
-from domain.events import MAX_TEXT_BYTES, Notice
+from domain.models.errors import FactConflict
+from domain.models.events import MAX_TEXT_BYTES, Notice
 from tests.assembly import AnyNotices
 
 NOTICE = Notice(

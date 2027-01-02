@@ -24,12 +24,8 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
-from adapters import aws as clients
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.s3.files import S3Files
-from application.codec import from_json
-from domain.events import (
+from domain.models.codec import from_json
+from domain.models.events import (
     DayStarted,
     Event,
     Evidence,
@@ -38,12 +34,16 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.journal import Entry
-from domain.matching import ReasonCode, ReconException
-from domain.refs import is_valid_ref, make_ref
-from entrypoints.aws_check import checks, measure, watching
-from entrypoints.aws_check import command as command_line
-from entrypoints.aws_check import stack as deployed_stack
+from domain.models.journal import Entry
+from domain.models.matching import ReasonCode, ReconException
+from domain.models.refs import is_valid_ref, make_ref
+from external.aws import client as clients
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.s3.adapters.files import S3Files
+from handlers.aws_check import checks, measure, watching
+from handlers.aws_check import command as command_line
+from handlers.aws_check import stack as deployed_stack
 from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, AnyLedger
 from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of
@@ -1692,7 +1692,7 @@ def test_leftovers_of_another_environment(
 @pytest.mark.parametrize("command", ["run", "leftovers"])
 def test_without_credentials_it_says_so(no_credentials: None, command: str) -> None:
     done = subprocess.run(
-        [sys.executable, "-m", "entrypoints.aws_check", command],
+        [sys.executable, "-m", "handlers.aws_check", command],
         env=os.environ,
         capture_output=True,
         text=True,

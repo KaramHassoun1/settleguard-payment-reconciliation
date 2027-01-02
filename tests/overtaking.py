@@ -5,9 +5,9 @@ from datetime import date
 from functools import partial
 from itertools import count, product
 
-from domain.events import SettlementRow
-from domain.matching import ReconException
-from domain.payments import Card, Change, Closing
+from domain.models.events import SettlementRow
+from domain.models.matching import ReconException
+from domain.models.payments import Card, Change, Closing
 from tests.fakes import InMemoryCalendar, InMemoryLedger
 
 

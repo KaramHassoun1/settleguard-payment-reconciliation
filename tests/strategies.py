@@ -5,8 +5,8 @@ from itertools import chain
 
 from hypothesis import strategies as st
 
-from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
-from domain.refs import make_ref
+from domain.models.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.refs import make_ref
 from tests.fakes import WINDOW_DATE, window_of
 
 type _Payment = tuple[str, int, str, int]

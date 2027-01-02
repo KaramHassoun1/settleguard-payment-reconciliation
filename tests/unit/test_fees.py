@@ -7,7 +7,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.fees import MAX_SEARCHED, MIN_ROWS, MIN_SHARE, Charge, FeeFormula, Fit, find_fit
+from domain.models.fees import MAX_SEARCHED, MIN_ROWS, MIN_SHARE, Charge, FeeFormula, Fit, find_fit
 
 NEW = FeeFormula(310, 30)
 OTHER = FeeFormula(250, 10)

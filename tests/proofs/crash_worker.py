@@ -11,22 +11,22 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.client import make_client
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.dynamodb.notices import DynamoNotices
-from adapters.sqlite.queue import SqliteQueue
-from application.use_cases.close_window import CloseWindow
-from application.use_cases.drain_queue import DrainQueue
-from application.use_cases.flag_payment import FlagPayment
-from application.use_cases.flag_section import FlagSection
-from application.use_cases.handle_event import HandleEvent
-from application.use_cases.post_facts import PostFacts
-from application.use_cases.reconcile_payment import ReconcilePayment
-from application.use_cases.record_fact import RecordFact
-from application.use_cases.record_notice import RecordNotice
-from application.use_cases.start_day import StartDay
+from domain.services.close_window import CloseWindow
+from domain.services.drain_queue import DrainQueue
+from domain.services.flag_payment import FlagPayment
+from domain.services.flag_section import FlagSection
+from domain.services.handle_event import HandleEvent
+from domain.services.post_facts import PostFacts
+from domain.services.reconcile_payment import ReconcilePayment
+from domain.services.record_fact import RecordFact
+from domain.services.record_notice import RecordNotice
+from domain.services.start_day import StartDay
+from external.dynamodb.adapters.calendar import DynamoCalendar
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.adapters.notices import DynamoNotices
+from external.dynamodb.client.local import make_client
+from external.sqlite.adapters.queue import SqliteQueue
 
 
 def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:

@@ -13,13 +13,13 @@ from typing import Literal, NamedTuple
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.sqlite.queue import SqliteQueue
-from application.codec import part_from_json, to_json
-from application.parts import Part, split
-from application.use_cases.record_fact import RecordFact
-from domain.matching import match
+from domain.models.codec import part_from_json, to_json
+from domain.models.matching import match
+from domain.models.parts import Part, split
+from domain.services.record_fact import RecordFact
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.sqlite.adapters.queue import SqliteQueue
 from synthetic.generator import generate
 from tests.assembly import close_window
 from tests.conftest import temporary_table

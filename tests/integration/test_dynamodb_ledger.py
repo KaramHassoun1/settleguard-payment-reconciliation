@@ -12,19 +12,16 @@ from botocore.exceptions import ClientError, ReadTimeoutError
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.client import make_client
-from adapters.dynamodb.items import from_card, from_closing
-from adapters.dynamodb.ledger import DynamoLedger
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.journal import capture_entry
-from domain.matching import (
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.journal import capture_entry
+from domain.models.matching import (
     Match,
     ReasonCode,
     ReconException,
     garbled_reference,
     missing_in_settlement,
 )
-from domain.payments import (
+from domain.models.payments import (
     Card,
     CaseRef,
     Change,
@@ -35,7 +32,10 @@ from domain.payments import (
     settle,
     settle_in_case,
 )
-from domain.refs import make_ref
+from domain.models.refs import make_ref
+from external.dynamodb.adapters.items import from_card, from_closing
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.client.local import make_client
 from tests.assembly import post_facts
 from tests.contention import ContendedClient
 from tests.fakes import contents, digest_of

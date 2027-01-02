@@ -8,15 +8,9 @@ import random
 from dataclasses import dataclass, replace
 from datetime import date
 
-from domain.events import (
-    CURRENCIES,
-    Event,
-    PaymentCaptured,
-    SettlementRow,
-    WindowClosed,
-)
-from domain.matching import ReasonCode, ReconException
-from domain.refs import make_ref
+from domain.models.events import CURRENCIES, Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.matching import ReasonCode, ReconException
+from domain.models.refs import make_ref
 
 MIN_ROWS = 20
 

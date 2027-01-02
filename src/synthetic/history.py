@@ -12,7 +12,7 @@ from datetime import date, timedelta
 from enum import Enum, auto
 from itertools import chain, combinations, product
 
-from domain.events import (
+from domain.models.events import (
     DayStarted,
     Event,
     Evidence,
@@ -20,9 +20,9 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.journal import Entry, capture_entry, settlement_entry
-from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
-from domain.refs import make_ref
+from domain.models.journal import Entry, capture_entry, settlement_entry
+from domain.models.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.models.refs import make_ref
 from synthetic.generator import MIN_ROWS, Scenario, exceptions_for, make_capture, make_rows
 
 MIN_PAYMENTS = 30

@@ -12,8 +12,8 @@ from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
-from entrypoints.lambdas import settings
-from entrypoints.lambdas.record_events.handler import record_events
+from config import settings
+from handlers.lambdas.record_events.handler import record_events
 from settleguard_infra.part import PartStack
 from settleguard_infra.worker import Queues, Worker, add_function, add_queues, allow
 

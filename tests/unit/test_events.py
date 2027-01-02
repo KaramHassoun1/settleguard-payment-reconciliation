@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from domain.events import (
+from domain.models.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
@@ -16,7 +16,7 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.refs import make_ref
+from domain.models.refs import make_ref
 from tests.fakes import WINDOW_DATE
 
 REF = make_ref(1)

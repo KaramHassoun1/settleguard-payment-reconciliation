@@ -16,7 +16,7 @@ for service in services.split():
 
 modules = [module.name for module in pkgutil.walk_packages([sys.argv[1]])]
 for function in ("split_files", "record_events", "post_parts"):
-    assert f"entrypoints.lambdas.{function}.handler" in modules
+    assert f"handlers.lambdas.{function}.handler" in modules
 for module in modules:
     importlib.import_module(module)
 """

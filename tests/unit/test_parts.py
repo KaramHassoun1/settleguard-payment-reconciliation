@@ -6,15 +6,9 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from application.parts import BUCKETS, Part, all_posted, bucket_of, split
-from domain.events import (
-    MAX_ID_BYTES,
-    Event,
-    PaymentCaptured,
-    SettlementRow,
-    WindowClosed,
-)
-from domain.matching import match
+from domain.models.events import MAX_ID_BYTES, Event, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.matching import match
+from domain.models.parts import BUCKETS, Part, all_posted, bucket_of, split
 from tests.fakes import WINDOW_DATE
 from tests.strategies import deliveries
 

@@ -14,18 +14,9 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.client import make_client
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.items import from_entry
-from adapters.dynamodb.ledger import DynamoLedger
-from application.codec import part_from_json, to_json
-from application.parts import Part
-from application.ports import AddResult, Calendar, Fact
-from application.use_cases.drain_queue import DrainReport
-from application.use_cases.record_fact import RecordFact
-from domain.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
-from domain.events import (
+from domain.models.codec import part_from_json, to_json
+from domain.models.errors import FactConflict, LateFact, PostingConflict, WindowOverflow
+from domain.models.events import (
     MAX_AMOUNT_MINOR,
     MAX_ID_BYTES,
     MAX_REF_BYTES,
@@ -35,10 +26,20 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.journal import capture_entry, settlement_entry
-from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
-from domain.payments import Closing
-from domain.refs import make_ref
+from domain.models.facts import AddResult, Fact
+from domain.models.journal import capture_entry, settlement_entry
+from domain.models.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.models.parts import Part
+from domain.models.payments import Closing
+from domain.models.refs import make_ref
+from domain.ports.calendar import Calendar
+from domain.services.drain_queue import DrainReport
+from domain.services.record_fact import RecordFact
+from external.dynamodb.adapters.calendar import DynamoCalendar
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.items import from_entry
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.client.local import make_client
 from synthetic.generator import Dataset, generate
 from tests.assembly import (
     AnyFactStore,

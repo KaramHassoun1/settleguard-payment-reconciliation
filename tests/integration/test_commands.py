@@ -6,7 +6,7 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("command", ["entrypoints.aws_check", "entrypoints.bench"])
+@pytest.mark.parametrize("command", ["handlers.aws_check", "handlers.bench"])
 def test_a_command_starts_and_says_how_it_is_used(command: str) -> None:
     done = subprocess.run(
         [sys.executable, "-m", command, "--help"], capture_output=True, text=True, timeout=15

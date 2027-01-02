@@ -12,15 +12,15 @@ import pytest
 from botocore.model import OperationModel
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.client import make_client
-from adapters.dynamodb.exceptions import DynamoExceptions
-from adapters.dynamodb.items import from_exception
-from adapters.dynamodb.ledger import DynamoLedger
-from application.ports import StoredException
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.matching import Match, ReasonCode, ReconException, missing_in_settlement
-from domain.payments import Card, Closing, capture_payment, flag_overdue, settle
-from domain.refs import make_ref
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.matching import Match, ReasonCode, ReconException, missing_in_settlement
+from domain.models.payments import Card, Closing, capture_payment, flag_overdue, settle
+from domain.models.refs import make_ref
+from domain.models.stored_exceptions import StoredException
+from external.dynamodb.adapters.exceptions import DynamoExceptions
+from external.dynamodb.adapters.items import from_exception
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.client.local import make_client
 from tests.contention import ContendedClient
 from tests.faults import FaultyClient, client_error
 

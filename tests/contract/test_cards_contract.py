@@ -8,17 +8,16 @@ from itertools import count, islice
 
 import pytest
 
-from application.waiting import SECTIONS, section_of
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.journal import capture_entry, settlement_entry
-from domain.matching import (
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.journal import capture_entry, settlement_entry
+from domain.models.matching import (
     Match,
     ReasonCode,
     ReconException,
     garbled_reference,
     missing_in_settlement,
 )
-from domain.payments import (
+from domain.models.payments import (
     Card,
     CaseRef,
     Change,
@@ -30,7 +29,8 @@ from domain.payments import (
     settle,
     settle_in_case,
 )
-from domain.refs import make_ref
+from domain.models.refs import make_ref
+from domain.models.waiting import SECTIONS, section_of
 from tests.assembly import AnyLedger
 from tests.fakes import contents
 

@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from adapters.sqlite.queue import SqliteQueue
-from application.ports import Message
+from domain.models.messages import Message
+from external.sqlite.adapters.queue import SqliteQueue
 from tests.fakes import InMemoryQueue, Queue
 
 

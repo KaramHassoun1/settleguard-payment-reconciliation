@@ -7,16 +7,15 @@ from datetime import date
 
 import pytest
 
-from application.ports import StoredException
-from domain.events import Evidence, PaymentCaptured, SettlementRow
-from domain.matching import (
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow
+from domain.models.matching import (
     Match,
     ReasonCode,
     ReconException,
     garbled_reference,
     missing_in_settlement,
 )
-from domain.payments import (
+from domain.models.payments import (
     Card,
     CaseRef,
     Closing,
@@ -25,7 +24,8 @@ from domain.payments import (
     settle,
     settle_in_case,
 )
-from domain.refs import make_ref
+from domain.models.refs import make_ref
+from domain.models.stored_exceptions import StoredException
 from synthetic.generator import generate
 from tests.assembly import AnyExceptions, AnyLedger, post_facts
 

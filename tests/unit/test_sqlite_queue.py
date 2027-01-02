@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from adapters.sqlite.queue import SqliteQueue
+from external.sqlite.adapters.queue import SqliteQueue
 
 
 @pytest.fixture

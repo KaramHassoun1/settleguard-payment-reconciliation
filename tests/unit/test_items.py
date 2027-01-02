@@ -1,8 +1,8 @@
 """What the format of the items promises by itself, without a table."""
 
-from adapters.dynamodb.items import from_exception
-from domain.events import Evidence
-from domain.matching import ReasonCode, ReconException
+from domain.models.events import Evidence
+from domain.models.matching import ReasonCode, ReconException
+from external.dynamodb.adapters.items import from_exception
 
 
 def test_the_exceptions_of_one_window_are_spread_over_all_sections() -> None:

@@ -5,28 +5,30 @@ Without a calendar, no day has started. Without a store for notices, they are no
 
 from collections.abc import Callable
 
-from adapters.dynamodb.exceptions import DynamoExceptions
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.dynamodb.notices import DynamoNotices
-from application.parts import FACTS_PER_PART
-from application.ports import Calendar, MessageQueue, MessageSender, NoticeRecorder
-from application.use_cases.close_in_parts import CloseInParts
-from application.use_cases.close_window import CloseWindow
-from application.use_cases.deliver_event import DeliverEvent
-from application.use_cases.deliver_part import DeliverPart
-from application.use_cases.drain_queue import DrainQueue
-from application.use_cases.flag_payment import FlagPayment
-from application.use_cases.flag_section import FlagSection
-from application.use_cases.handle_event import HandleEvent
-from application.use_cases.post_facts import PostFacts
-from application.use_cases.post_part import PostPart
-from application.use_cases.reconcile_payment import ReconcilePayment
-from application.use_cases.record_fact import RecordFact
-from application.use_cases.record_notice import RecordNotice
-from application.use_cases.start_day import StartDay
-from application.use_cases.start_day_in_sections import StartDayInSections
-from application.waiting import WAITING_DAYS
+from domain.models.parts import FACTS_PER_PART
+from domain.models.waiting import WAITING_DAYS
+from domain.ports.calendar import Calendar
+from domain.ports.notices import NoticeRecorder
+from domain.ports.queues import MessageQueue, MessageSender
+from domain.services.close_in_parts import CloseInParts
+from domain.services.close_window import CloseWindow
+from domain.services.deliver_event import DeliverEvent
+from domain.services.deliver_part import DeliverPart
+from domain.services.drain_queue import DrainQueue
+from domain.services.flag_payment import FlagPayment
+from domain.services.flag_section import FlagSection
+from domain.services.handle_event import HandleEvent
+from domain.services.post_facts import PostFacts
+from domain.services.post_part import PostPart
+from domain.services.reconcile_payment import ReconcilePayment
+from domain.services.record_fact import RecordFact
+from domain.services.record_notice import RecordNotice
+from domain.services.start_day import StartDay
+from domain.services.start_day_in_sections import StartDayInSections
+from external.dynamodb.adapters.exceptions import DynamoExceptions
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.adapters.notices import DynamoNotices
 from tests.fakes import (
     InMemoryCalendar,
     InMemoryExceptions,

@@ -3,7 +3,7 @@ from datetime import date
 
 import pytest
 
-from application.codec import (
+from domain.models.codec import (
     from_json,
     part_from_json,
     part_to_json,
@@ -11,10 +11,17 @@ from application.codec import (
     to_json,
     work_from_json,
 )
-from application.parts import Part
-from application.waiting import Section
-from domain.events import DayStarted, Event, Notice, PaymentCaptured, SettlementRow, WindowClosed
-from domain.refs import make_ref
+from domain.models.events import (
+    DayStarted,
+    Event,
+    Notice,
+    PaymentCaptured,
+    SettlementRow,
+    WindowClosed,
+)
+from domain.models.parts import Part
+from domain.models.refs import make_ref
+from domain.models.waiting import Section
 from tests.fakes import WINDOW_DATE
 
 EVENTS: list[Event] = [

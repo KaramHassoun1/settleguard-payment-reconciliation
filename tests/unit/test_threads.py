@@ -2,7 +2,7 @@ import threading
 
 import pytest
 
-from application.threads import for_each
+from domain.services.shared.threads import for_each
 
 
 @pytest.mark.parametrize("workers", [1, 8])

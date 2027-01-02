@@ -7,8 +7,8 @@ import pytest
 from hypothesis import given, settings
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from domain.events import Event
-from domain.matching import ReconException
+from domain.models.events import Event
+from domain.models.matching import ReconException
 from synthetic.generator import Dataset, generate
 from tests.conftest import temporary_table
 from tests.fakes import InMemoryQueue, facts_of

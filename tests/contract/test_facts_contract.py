@@ -7,11 +7,11 @@ from datetime import date
 
 import pytest
 
-from application.parts import BUCKETS, Part, bucket_of
-from application.ports import AddResult, Fact
-from domain.errors import FactConflict
-from domain.events import Evidence, PaymentCaptured, SettlementRow, WindowClosed
-from domain.refs import make_ref
+from domain.models.errors import FactConflict
+from domain.models.events import Evidence, PaymentCaptured, SettlementRow, WindowClosed
+from domain.models.facts import AddResult, Fact
+from domain.models.parts import BUCKETS, Part, bucket_of
+from domain.models.refs import make_ref
 from tests.assembly import AnyFactStore
 from tests.fakes import WINDOW_DATE
 

@@ -6,13 +6,14 @@ from dataclasses import replace
 
 import pytest
 
-from application.codec import part_from_json, part_to_json
-from application.parts import Part, split
-from application.ports import Fact, OutgoingMessage
-from application.use_cases.record_fact import RecordFact
-from domain.errors import FactConflict, PostingConflict, WindowOverflow
-from domain.events import PaymentCaptured, WindowClosed
-from domain.refs import make_ref
+from domain.models.codec import part_from_json, part_to_json
+from domain.models.errors import FactConflict, PostingConflict, WindowOverflow
+from domain.models.events import PaymentCaptured, WindowClosed
+from domain.models.facts import Fact
+from domain.models.messages import OutgoingMessage
+from domain.models.parts import Part, split
+from domain.models.refs import make_ref
+from domain.services.record_fact import RecordFact
 from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, close_in_parts, close_window, post_part
 from tests.fakes import (

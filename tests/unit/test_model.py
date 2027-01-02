@@ -11,12 +11,12 @@ from itertools import chain, permutations
 
 import pytest
 
-from application.ports import Fact
-from domain.events import DayStarted, Event, Evidence, PaymentCaptured, SettlementRow
-from domain.journal import Entry, Line
-from domain.matching import ReasonCode, ReconException
-from domain.payments import Awaiting, Change, Closing
-from domain.refs import make_ref
+from domain.models.events import DayStarted, Event, Evidence, PaymentCaptured, SettlementRow
+from domain.models.facts import Fact
+from domain.models.journal import Entry, Line
+from domain.models.matching import ReasonCode, ReconException
+from domain.models.payments import Awaiting, Change, Closing
+from domain.models.refs import make_ref
 from tests.assembly import post_facts
 from tests.comparing import check_accounts, result_of
 from tests.fakes import InMemoryLedger, window_of

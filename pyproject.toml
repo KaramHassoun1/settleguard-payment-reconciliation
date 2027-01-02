@@ -18,7 +18,7 @@ build-backend = "uv_build"
 # The packages lie directly in src. A new one has to be listed here, in the coverage source, and in
 # the import rules below. tests/unit/test_packages.py fails until it is.
 [tool.uv.build-backend]
-module-name = ["adapters", "application", "domain", "entrypoints", "synthetic"]
+module-name = ["config", "domain", "external", "handlers", "synthetic"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -27,7 +27,7 @@ addopts = ["--strict-markers", "--strict-config"]
 markers = ["db: needs DynamoDB Local"]
 
 [tool.coverage.run]
-source = ["adapters", "application", "domain", "entrypoints", "synthetic"]
+source = ["config", "domain", "external", "handlers", "synthetic"]
 branch = true
 
 [tool.coverage.report]
@@ -73,50 +73,58 @@ mypy_path = "infra/cdk"
 exclude = ['/cdk\.out/']
 
 [tool.importlinter]
-root_packages = ["adapters", "application", "domain", "entrypoints", "synthetic"]
+root_packages = ["config", "domain", "external", "handlers", "synthetic"]
 include_external_packages = true
 
 # Layers, outermost first. `|` keeps siblings from importing each other.
 [[tool.importlinter.contracts]]
 name = "Dependencies point inwards"
 type = "layers"
-layers = ["entrypoints", "adapters | synthetic", "application", "domain"]
+layers = ["handlers", "external | synthetic | config", "domain"]
+
+# The rules that decide what is posted are models, so they cannot reach a port.
+[[tool.importlinter.contracts]]
+name = "Models know no ports, and ports no services"
+type = "layers"
+containers = ["domain"]
+layers = ["services", "ports", "models"]
+exhaustive = true
 
 [[tool.importlinter.contracts]]
-name = "Domain and application stay free of external systems"
+name = "The domain stays free of external systems"
 type = "forbidden"
-source_modules = ["domain", "application"]
+source_modules = ["domain"]
 forbidden_modules = ["boto3", "botocore", "sqlite3"]
 
 [[tool.importlinter.contracts]]
-name = "The generator depends on the domain only"
+name = "The generator depends on the models only"
 type = "forbidden"
 source_modules = ["synthetic"]
-forbidden_modules = ["application"]
+forbidden_modules = ["domain.ports", "domain.services"]
 
-# Entry points are handed what they work on. The exceptions are the wiring modules, which may import
+# Handlers are handed what they work on. The exceptions are the wiring modules, which may import
 # any adapter, and the handler of split_files. Its exception is there for `created_names`, which
 # reads the message format of S3, but covers that whole module.
 [[tool.importlinter.contracts]]
 name = "Only wiring chooses adapters"
 type = "forbidden"
-source_modules = ["entrypoints"]
-forbidden_modules = ["adapters"]
+source_modules = ["handlers"]
+forbidden_modules = ["external"]
 allow_indirect_imports = true
 ignored_imports = [
-    "entrypoints.lambdas.*.wiring -> adapters.**",
-    "entrypoints.bench.wiring -> adapters.**",
-    "entrypoints.aws_check.stack -> adapters.**",
-    "entrypoints.lambdas.split_files.handler -> adapters.s3.files",
+    "handlers.lambdas.*.wiring -> external.**",
+    "handlers.bench.wiring -> external.**",
+    "handlers.aws_check.stack -> external.**",
+    "handlers.lambdas.split_files.handler -> external.s3.adapters.files",
 ]
 
-# Each function changes for its own reasons, so none imports another. What they share is in `batch`
-# and `settings`. A new function has to be listed here, or the contract fails.
+# Each function changes for its own reasons, so none imports another. What they share is in
+# `batch`. A new function has to be listed here, or the contract fails.
 [[tool.importlinter.contracts]]
 name = "Functions do not depend on each other"
 type = "layers"
-containers = ["entrypoints.lambdas"]
-layers = ["split_files | record_events | post_parts", "batch | settings"]
+containers = ["handlers.lambdas"]
+layers = ["split_files | record_events | post_parts", "batch"]
 exhaustive = true
 
 [dependency-groups]

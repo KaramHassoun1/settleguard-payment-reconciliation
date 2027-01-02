@@ -4,7 +4,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.refs import is_valid_ref, make_ref, similar_refs
+from domain.models.refs import is_valid_ref, make_ref, similar_refs
 
 # Where a reference has a digit, and where the next character is one too.
 DIGITS = [*range(4, 14), 15, 16]

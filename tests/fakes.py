@@ -6,40 +6,9 @@ from dataclasses import replace
 from datetime import date
 from threading import Lock
 
-from adapters.dynamodb.items import EVIDENCE_PER_ITEM
-from adapters.sqlite.queue import SqliteQueue
-from application.parts import Part
-from application.ports import (
-    AddResult,
-    Calendar,
-    CardFinder,
-    CaseMarks,
-    ExceptionFinder,
-    ExceptionWriter,
-    Fact,
-    FactFinder,
-    FactReader,
-    FactRecorder,
-    LedgerReader,
-    Message,
-    MessageQueue,
-    MessageSender,
-    NoticeReader,
-    NoticeRecorder,
-    OpenExceptions,
-    OutgoingMessage,
-    PartProgress,
-    PaymentCards,
-    RowKeeper,
-    StoredException,
-    WaitingList,
-    WindowState,
-)
-from application.use_cases.record_fact import RecordFact
-from application.waiting import section_of
-from domain.digest import ledger_digest
-from domain.errors import FactConflict
-from domain.events import (
+from domain.models.digest import ledger_digest
+from domain.models.errors import FactConflict
+from domain.models.events import (
     Event,
     Evidence,
     Notice,
@@ -47,9 +16,24 @@ from domain.events import (
     SettlementRow,
     WindowClosed,
 )
-from domain.journal import Entry
-from domain.matching import ReconException
-from domain.payments import Card, Change, Closing
+from domain.models.facts import AddResult, Fact
+from domain.models.journal import Entry
+from domain.models.matching import ReconException
+from domain.models.messages import Message, OutgoingMessage
+from domain.models.parts import Part
+from domain.models.payments import Card, Change, Closing
+from domain.models.stored_exceptions import StoredException
+from domain.models.waiting import section_of
+from domain.ports.calendar import Calendar
+from domain.ports.exceptions import CaseMarks, ExceptionFinder, ExceptionWriter, OpenExceptions
+from domain.ports.facts import FactFinder, FactReader, FactRecorder, PartProgress, WindowState
+from domain.ports.ledger import LedgerReader
+from domain.ports.notices import NoticeReader, NoticeRecorder
+from domain.ports.payments import CardFinder, PaymentCards, RowKeeper, WaitingList
+from domain.ports.queues import MessageQueue, MessageSender
+from domain.services.record_fact import RecordFact
+from external.dynamodb.adapters.items import EVIDENCE_PER_ITEM
+from external.sqlite.adapters.queue import SqliteQueue
 from synthetic.generator import Dataset
 
 # For the tests where the date of a window makes no difference.

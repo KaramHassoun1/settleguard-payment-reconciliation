@@ -20,20 +20,20 @@ from typing import Literal
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.sqlite.queue import SqliteQueue
-from application.codec import to_json
-from application.waiting import section_of
-from domain.events import DayStarted, Event, PaymentCaptured, SettlementRow
-from domain.matching import (
+from domain.models.codec import to_json
+from domain.models.events import DayStarted, Event, PaymentCaptured, SettlementRow
+from domain.models.matching import (
     ReasonCode,
     ReconException,
     missing_in_ledger,
     missing_in_settlement,
 )
-from domain.payments import Awaiting
-from domain.refs import make_ref
+from domain.models.payments import Awaiting
+from domain.models.refs import make_ref
+from domain.models.waiting import section_of
+from external.dynamodb.adapters.calendar import DynamoCalendar
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.sqlite.adapters.queue import SqliteQueue
 from synthetic.history import generate_history
 from tests.comparing import answer_key_of, check_accounts, result_of
 from tests.conftest import temporary_table

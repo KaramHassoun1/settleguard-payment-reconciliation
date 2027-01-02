@@ -8,20 +8,20 @@ from typing import Any
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from adapters.dynamodb.calendar import DynamoCalendar
-from adapters.dynamodb.client import make_client
-from adapters.dynamodb.facts import DynamoFactStore
-from adapters.dynamodb.items import waiting_key
-from adapters.dynamodb.ledger import DynamoLedger
-from adapters.dynamodb.notices import DynamoNotices
-from application.codec import to_json
-from application.waiting import SECTIONS, WAITING_DAYS
-from domain.events import DayStarted, Notice, PaymentCaptured, SettlementRow
-from domain.matching import missing_in_settlement
-from domain.refs import make_ref
-from entrypoints.lambdas.batch import SqsEvent
-from entrypoints.lambdas.post_parts.handler import handle_parts
-from entrypoints.lambdas.record_events.handler import handle_events
+from domain.models.codec import to_json
+from domain.models.events import DayStarted, Notice, PaymentCaptured, SettlementRow
+from domain.models.matching import missing_in_settlement
+from domain.models.refs import make_ref
+from domain.models.waiting import SECTIONS, WAITING_DAYS
+from external.dynamodb.adapters.calendar import DynamoCalendar
+from external.dynamodb.adapters.facts import DynamoFactStore
+from external.dynamodb.adapters.items import waiting_key
+from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.adapters.notices import DynamoNotices
+from external.dynamodb.client.local import make_client
+from handlers.lambdas.batch import SqsEvent
+from handlers.lambdas.post_parts.handler import handle_parts
+from handlers.lambdas.record_events.handler import handle_events
 from synthetic.generator import generate
 from tests.assembly import deliver_event, deliver_part
 from tests.fakes import RecordingSender, facts_of, window_of
