@@ -35,42 +35,43 @@ flowchart TD
 
 An arrow means that one side imports the other. Only the main imports are shown. No arrow leads from
 the domain to an adapter: a service knows its ports, and whoever builds it decides what is behind
-them. Outside wiring, one module in `src` imports from `src/external`: the handler of `split_files`
-uses `created_names` of `external/s3/adapters/files.py`, which reads the message format of S3.
+them. Outside wiring, one module in `src` imports from `src/external`: `split_files.py` uses
+`list_created_file_names` of `external/s3/adapters/file_s3_adapter.py`, which reads the message
+format of S3.
 
 The table of what each layer may import is in [CLAUDE.md](../CLAUDE.md#layers). `lint-imports`
 checks it for the packages in `src`, except that an adapter imports no service.
 
 ## Ports
 
-A port is an interface to the outside world that stands for one role. They are
-in `domain/ports`, in a module for each subject. The types that they take and return are models.
+A port is an interface to the outside world that stands for one role. Each has a file of its own in
+`domain/ports`. The types that they take and return are models.
 
 | Port | For | Used by | Implemented by |
 |---|---|---|---|
-| `FactRecorder` | Adding a fact to an open window | `RecordFact` | `DynamoFactStore` |
-| `WindowState` | Counting the facts of a window, closing it, and whether it is closed | `CloseWindow`, `CloseInParts`, `PostPart` | `DynamoFactStore` |
-| `FactReader` | Reading the facts of a window or a part | `CloseWindow`, `PostPart` | `DynamoFactStore` |
-| `FactFinder` | Looking up facts of any window by their evidence | Tests. No service yet | `DynamoFactStore` |
-| `PartProgress` | Which parts are posted | `CloseWindow`, `CloseInParts`, `PostPart`, the AWS check | `DynamoFactStore` |
-| `PaymentCards` | Reading the card of a payment and writing a change of it | `ReconcilePayment`, `FlagPayment` | `DynamoLedger` |
-| `CardFinder` | Reading the cards of many payments at once | Tests. No service yet | `DynamoLedger` |
-| `RowKeeper` | Keeping rows that came before their capture | `ReconcilePayment` | `DynamoLedger` |
-| `ExceptionWriter` | Opening and closing an exception | `ReconcilePayment` | `DynamoLedger` |
-| `OpenExceptions` | Which exceptions are open and in no case | Tests. No service yet | `DynamoExceptions` |
-| `ExceptionFinder` | Reading many exceptions at once by their IDs | Tests. No service yet | `DynamoExceptions` |
-| `CaseMarks` | Putting an open exception into one case at most, and taking it out | Tests. No service yet | `DynamoExceptions` |
-| `WaitingList` | Which payments of a section have waited since a date | `FlagSection` | `DynamoLedger` |
-| `Calendar` | The latest day that a day message has brought | `PostFacts`, `StartDay`, `StartDayInSections` | `DynamoCalendar` |
-| `NoticeRecorder` | Adding a notice of the provider | `RecordNotice` | `DynamoNotices` |
-| `NoticeReader` | Reading a notice by its ID, or the newest ones of some days | Tests. No service yet | `DynamoNotices` |
-| `LedgerReader` | Reading everything back | The benchmark, the AWS check and tests. No service | `DynamoLedger` |
-| `MessageSender` | Sending messages to one queue | `SplitFile`, `CloseInParts`, `StartDayInSections`, `DeliverEvent`, `DeliverPart` | `SqsSender`, and a list in memory in the benchmark |
-| `FileStore` | Reading a file line by line | `SplitFile` | `S3Files` |
-| `MessageQueue` | Receiving messages and releasing them | `DrainQueue` | `SqliteQueue` |
+| `FactRecorderPort` | Adding a fact to an open window | `FactRecordingService` | `FactDynamoDbAdapter` |
+| `WindowStatePort` | Counting the facts of a window, closing it, and whether it is closed | `WindowClosingService`, `WindowClosingInPartsService`, `WindowPartPostingService` | `FactDynamoDbAdapter` |
+| `FactReaderPort` | Reading the facts of a window or a part | `WindowClosingService`, `WindowPartPostingService` | `FactDynamoDbAdapter` |
+| `FactFinderPort` | Looking up facts of any window by their evidence | Tests. No service yet | `FactDynamoDbAdapter` |
+| `WindowPartProgressPort` | Which parts are posted | `WindowClosingService`, `WindowClosingInPartsService`, `WindowPartPostingService`, the AWS check | `FactDynamoDbAdapter` |
+| `PaymentCardPort` | Reading the card of a payment and writing a change of it | `PaymentReconciliationService`, `OverduePaymentService` | `LedgerDynamoDbAdapter` |
+| `PaymentCardFinderPort` | Reading the cards of many payments at once | Tests. No service yet | `LedgerDynamoDbAdapter` |
+| `EarlyRowPort` | Keeping rows that came before their capture | `PaymentReconciliationService` | `LedgerDynamoDbAdapter` |
+| `ExceptionWriterPort` | Opening and closing an exception | `PaymentReconciliationService` | `LedgerDynamoDbAdapter` |
+| `OpenExceptionPort` | Which exceptions are open and in no case | Tests. No service yet | `ExceptionDynamoDbAdapter` |
+| `ExceptionFinderPort` | Reading many exceptions at once by their IDs | Tests. No service yet | `ExceptionDynamoDbAdapter` |
+| `CaseAssignmentPort` | Putting an open exception into one case at most, and taking it out | Tests. No service yet | `ExceptionDynamoDbAdapter` |
+| `WaitingListPort` | Which payments of a section have waited since a date | `OverdueSectionService` | `LedgerDynamoDbAdapter` |
+| `CalendarPort` | The latest day that a day message has brought | `FactPostingService`, `DayStartService`, `DayStartInSectionsService` | `CalendarDynamoDbAdapter` |
+| `NoticeRecorderPort` | Adding a notice of the provider | `NoticeRecordingService` | `NoticeDynamoDbAdapter` |
+| `NoticeReaderPort` | Reading a notice by its ID, or the newest ones of some days | Tests. No service yet | `NoticeDynamoDbAdapter` |
+| `LedgerReaderPort` | Reading everything back | The benchmark, the AWS check and tests. No service | `LedgerDynamoDbAdapter` |
+| `MessageSenderPort` | Sending messages to one queue | `FileSplittingService`, `WindowClosingInPartsService`, `DayStartInSectionsService`, `EventDeliveryService`, `WindowPartDeliveryService` | `MessageSqsAdapter`, and a list in memory in the benchmark |
+| `FileReaderPort` | Reading a file line by line | `FileSplittingService` | `FileS3Adapter` |
+| `MessageQueuePort` | Receiving messages and releasing them | `QueueDrainingService` | `MessageSqliteAdapter` |
 
-`tests/fakes.py` holds in-memory versions of all but `FileStore`. The tests in `tests/contract` run
-against each implementation of the fact store, the ledger with its cards, the exceptions, the
+`tests/fakes.py` holds in-memory versions of all but `FileReaderPort`. The tests in `tests/contract`
+run against each implementation of the fact store, the ledger with its cards, the exceptions, the
 calendar, the notices and the queue.
 
 ## Services
@@ -79,30 +80,30 @@ Each is one use case: a class in a file of its own in `domain/services`.
 
 | Service | What it does | Calls |
 |---|---|---|
-| `RecordFact` | Stores a fact, and rejects a late one | |
-| `RecordNotice` | Stores a notice, which belongs to no window | |
-| `CloseWindow` | Freezes a window, posts all of it and records it as one posted part | `PostFacts` |
-| `CloseInParts` | Freezes a window and sends a message for each part that is not posted yet | |
-| `PostPart` | Posts one part of a frozen window | `PostFacts` |
-| `PostFacts` | Reconciles every payment that some facts name, then flags those that are overdue already | `ReconcilePayment`, `FlagPayment` |
-| `ReconcilePayment` | Handles everything that one window says about one payment | |
-| `FlagPayment` | Flags a payment if it has waited too long | |
-| `FlagSection` | Flags the overdue payments of one section of the waiting list | `FlagPayment` |
-| `StartDay` | Stores the day and flags every section | `FlagSection` |
-| `StartDayInSections` | Stores the day and sends a message for each section | |
-| `SplitFile` | Sends every line of a file that is not blank as a message | |
-| `HandleEvent` | Reads an event and passes it on | `RecordFact`, `RecordNotice`, `CloseWindow` or `CloseInParts`, `StartDay` or `StartDayInSections` |
-| `DeliverEvent` | Decides whether the message of an event is done, waits or is set aside | `HandleEvent` |
-| `DeliverPart` | Decides whether the message of a part or a section is done or is set aside | `PostPart`, `FlagSection` |
-| `DrainQueue` | Takes messages from the local queue until nothing more can be done | `HandleEvent` |
+| `FactRecordingService` | Stores a fact, and rejects a late one | |
+| `NoticeRecordingService` | Stores a notice, which belongs to no window | |
+| `WindowClosingService` | Freezes a window, posts all of it and records it as one posted part | `FactPostingService` |
+| `WindowClosingInPartsService` | Freezes a window and sends a message for each part that is not posted yet | |
+| `WindowPartPostingService` | Posts one part of a frozen window | `FactPostingService` |
+| `FactPostingService` | Reconciles every payment that some facts name, then flags those that are overdue already | `PaymentReconciliationService`, `OverduePaymentService` |
+| `PaymentReconciliationService` | Handles everything that one window says about one payment | |
+| `OverduePaymentService` | Flags a payment if it has waited too long | |
+| `OverdueSectionService` | Flags the overdue payments of one section of the waiting list | `OverduePaymentService` |
+| `DayStartService` | Stores the day and flags every section | `OverdueSectionService` |
+| `DayStartInSectionsService` | Stores the day and sends a message for each section | |
+| `FileSplittingService` | Sends every line of a file that is not blank as a message | |
+| `EventHandlingService` | Reads an event and passes it on | `FactRecordingService`, `NoticeRecordingService`, `WindowClosingService` or `WindowClosingInPartsService`, `DayStartService` or `DayStartInSectionsService` |
+| `EventDeliveryService` | Decides whether the message of an event is done, waits or is set aside | `EventHandlingService` |
+| `WindowPartDeliveryService` | Decides whether the message of a part or a section is done or is set aside | `WindowPartPostingService`, `OverdueSectionService` |
+| `QueueDrainingService` | Takes messages from the local queue until nothing more can be done | `EventHandlingService` |
 
 | Where | Starts with | Closes a window with | Starts a day with |
 |---|---|---|---|
-| `SplitFiles` on AWS | `SplitFile` | | |
-| `RecordEvents` on AWS | `DeliverEvent` | `CloseInParts` | `StartDayInSections` |
-| `PostParts` on AWS | `DeliverPart` | | |
-| Local worker | `DrainQueue` | `CloseWindow` | `StartDay` |
-| Benchmark | `RecordFact`, `PostPart`, `FlagSection` and both ways to close and to start a day, without a queue | Either | Either |
+| `SplitFiles` on AWS | `FileSplittingService` | | |
+| `RecordEvents` on AWS | `EventDeliveryService` | `WindowClosingInPartsService` | `DayStartInSectionsService` |
+| `PostParts` on AWS | `WindowPartDeliveryService` | | |
+| Local worker | `QueueDrainingService` | `WindowClosingService` | `DayStartService` |
+| Benchmark | `FactRecordingService`, `WindowPartPostingService`, `OverdueSectionService` and both ways to close and to start a day, without a queue | Either | Either |
 
 No command starts the local worker. The tests build it, in `tests/assembly.py` and
 `tests/proofs/crash_worker.py`. The AWS check runs no service. It uploads files to a deployed stack
@@ -127,27 +128,33 @@ So does `sqlite`, with the driver of the standard library. Rejected: a general c
 with methods such as `get_by_id`. It would hide the conditions of a write, and they are what
 prevents posting twice.
 
+**Names with a subject and a role.** `LedgerDynamoDbAdapter` says what it is about, which technology
+it uses and what it is in this structure, so a name can be understood without opening its folder.
+The rules and the list of concepts are in [CLAUDE.md](../CLAUDE.md#names). A rename stops at what is
+stored: the fields of the events, for example, are attributes in the table. Rejected: short names
+such as `Card`, `Part` or `Closing`, which need their module to be understood.
+
 **Ports by role.** The constructor of a service shows what it may touch. Rejected: one port per
 store. There was a `Ledger` with 5 methods and a `FactStore` with 8, and no service called more
 than 2 of the first or 4 of the second.
 
-**One adapter, several roles.** `DynamoFactStore` and `DynamoLedger` are one class each, and wiring
-passes the same object for each role. Adding a fact checks a gate item that closing the window
-writes, so both have to know these items. A change of a card writes an entry, the waiting list and
-exceptions in one transaction, and the reader of the ledger has to understand what the writers
-store. Rejected: one class per port, which would spread the format of the items over several
-classes. `DynamoCalendar` is a class of its own, because its item is in no transaction. So is
-`DynamoNotices`, because no other store touches its items. It keeps each notice in two, one to find
-it by its ID and one by its day, and writes them in one transaction. `DynamoExceptions` is also a
-class of its own, although it marks the same items that `DynamoLedger` opens and closes. A mark is
-never in a transaction with a card, and whoever works on cases gets no object that can post. Both
-take the format of the items from `items.py`.
+**One adapter, several roles.** `FactDynamoDbAdapter` and `LedgerDynamoDbAdapter` are one class
+each, and wiring passes the same object for each role. Adding a fact checks a gate item that closing
+the window writes, so both have to know these items. A change of a card writes an entry, the waiting
+list and exceptions in one transaction, and the reader of the ledger has to understand what the
+writers store. Rejected: one class per port, which would spread the format of the items over several
+classes. `CalendarDynamoDbAdapter` is a class of its own, because its item is in no transaction. So
+is `NoticeDynamoDbAdapter`, because no other store touches its items. It keeps each notice in two,
+one to find it by its ID and one by its day, and writes them in one transaction.
+`ExceptionDynamoDbAdapter` is also a class of its own, although it marks the same items that
+`LedgerDynamoDbAdapter` opens and closes. A mark is never in a transaction with a card, and whoever
+works on cases gets no object that can post. Both take the format of the items from `items.py`.
 
 **Formats of the items in `items.py`.** It says how entries, cards, exceptions, lines of the waiting
 list and kept rows look in the table, which exceptions are in the index, and the fields of a capture
-or a row, which the facts use too.
-Rejected: formats inside `ledger.py` and `facts.py`, where the stores would have to import them from
-each other and the transactions would be hidden among them.
+or a row, which the facts use too. Rejected: formats inside the adapters of the ledger and of the
+facts, where the two would have to import them from each other and the transactions would be hidden
+among them.
 
 **An index for the open exceptions.** `open-exceptions` holds the exceptions that are open and in no
 case, because only their items have the attribute that is its key. The write that opens an exception
@@ -159,22 +166,23 @@ list with items of its own, like the waiting list. It would not lag, but it take
 each transaction that opens or closes an exception, and a right to delete these items. Today only
 lines of the waiting list can be deleted.
 
-**One card for each payment, and one `apply`.** What later windows need to know of a payment is on
-one item, its card. Rows that came before their sale are items of their own, and the card notes
-their windows. Every step on it, such as posting, settling or flagging, is a `Change`: the card as
-it was, the card as it will be, and perhaps an entry, an exception to open and some to close.
-`PaymentCards.apply` writes a change in one conditional transaction, or nothing. The card is the
-first action of that transaction. After a refusal the caller reads the card again, and AWS documents
-that while a transaction finishes, some of its items can be read as new and others as old. If the
-entry of another writer refused the change, the card could still be the old one, as if the two
-contradicted each other. With the card first, the write is tried again until the card itself is no
-longer held. Rejected: a method of the port for each step, which would put the rules of each step
-into every adapter. Also rejected: a second step for leftovers, where two places would decide about
-one payment. The design compares [more ways](design/milestone-3-late-payments.md#approaches).
+**One card for each payment, and one way to change it.** What later windows need to know of a
+payment is on one item, its card. Rows that came before their sale are items of their own, and the
+card notes their windows. Every step on it, such as posting, settling or flagging, is a
+`PaymentChange`: the card as it was, the card as it will be, and perhaps an entry, an exception to
+open and some to close. `PaymentCardPort.apply_payment_change` writes a change in one conditional
+transaction, or nothing. The card is the first action of that transaction. After a refusal the
+caller reads the card again, and AWS documents that while a transaction finishes, some of its items
+can be read as new and others as old. If the entry of another writer refused the change, the card
+could still be the old one, as if the two contradicted each other. With the card first, the write is
+tried again until the card itself is no longer held. Rejected: a method of the port for each step,
+which would put the rules of each step into every adapter. Also rejected: a second step for
+leftovers, where two places would decide about one payment. The design compares [more
+ways](design/milestone-3-late-payments.md#approaches).
 
 **Changes are made in `domain` and written by the adapter.** The functions in
-`domain/models/payments.py` take a card and an event, and for an approval its case and exception
-too, and return the `Change`.
+`domain/models/payment_card.py` take a card and an event, and for an approval its case and exception
+too, and return the `PaymentChange`.
 They refuse a step that the card does not allow, and an approval whose row does not add up to the
 sale. The adapter turns the change into writes with their conditions, and decides nothing. So the
 rules are tested without a database, and the adapter in memory does not repeat them. Rejected:
@@ -187,37 +195,43 @@ run time. Rejected: matching by structure only, where the class does not name it
 mistake shows only where it is passed on. Also rejected: `abc`, which needs a mark on every method
 and repeats at run time what mypy has checked.
 
-**A service is an object that is called.** The constructor takes what stays the same, and the call
-takes what changes, such as an event, a part or the body of a message. Rejected: functions that take
-every port on each call, so that `HandleEvent` would have to pass on ports that only closing needs.
+**A service is an object with one method.** The constructor takes what stays the same, and the
+method takes what changes, such as an event, a part or the body of a message. The method says what
+it does, so a call reads `window_closing_service.close_window(event)`. Rejected: calling the object
+itself, as it was until 2027-01-02, where only the name of the variable says what happens. Also
+rejected: functions that take every port on each call, so that `EventHandlingService` would have to
+pass on ports that only closing needs.
 
-**Shared steps stay functions.** `freeze` serves `CloseWindow` and `CloseInParts`, and
-`change_card` serves `ReconcilePayment` and `FlagPayment`, which pass them their ports. A class
-would have nothing to keep between two calls. Posting the facts of a window needs other services
-and a setting, so it is a service itself, `PostFacts`, which `CloseWindow` and `PostPart` are
-given. `decide`, which judges the rows of one window for one payment, is a pure function, because
-its result must depend on those rows and the capture and nothing else. `match` is built on it and
-decides one window by itself. The AWS check and the benchmark use it to work out what to expect.
+**Shared steps stay functions.** `freeze_window` serves `WindowClosingService` and
+`WindowClosingInPartsService`, and `change_card` serves `PaymentReconciliationService` and
+`OverduePaymentService`, which pass them their ports. A class would have nothing to keep between two
+calls. Posting the facts of a window needs other services and a setting, so it is a service itself,
+`FactPostingService`, which `WindowClosingService` and `WindowPartPostingService` are given.
+`match_payment`, which judges the rows of one window for one payment, is a pure function, because
+its result must depend on those rows and the capture and nothing else. `match_window` is built on it
+and decides one window by itself. The AWS check and the benchmark use it to work out what to expect.
 
-**Two ways to close a window, and two to start a day.** `CloseWindow` and `StartDay` do everything
-in one go, for a worker without a time limit. `CloseInParts` and `StartDayInSections` send messages
-for a function, which has one. `HandleEvent` calls whichever it was given and does not know which,
-so it needs the ports of neither. These are the two places where one service can stand in for
-another, and the reason is that time limit. Either way the posted parts of a window are recorded:
-`PostPart` records its own, and `CloseWindow` the whole window as a single one. So `all_posted` can
-tell from them whether a window is posted whole. Rejected: only the way with messages, which would
-give the local worker a queue of parts that it has no other use for.
+**Two ways to close a window, and two to start a day.** `WindowClosingService` and `DayStartService`
+do everything in one go, for a worker without a time limit. `WindowClosingInPartsService` and
+`DayStartInSectionsService` send messages for a function, which has one. `EventHandlingService`
+calls whichever it was given and does not know which, so it needs the ports of neither. These are
+the two places where one service can stand in for another, and the reason is that time limit. Either
+way the posted parts of a window are recorded: `WindowPartPostingService` records its own, and
+`WindowClosingService` the whole window as a single one. So `has_all_parts` can tell from them
+whether a window is posted whole. Rejected: only the way with messages, which would give the local
+worker a queue of parts that it has no other use for.
 
-**The limits of a service live in its adapter.** SQS allows a delay of 900 seconds, and `SqsSender`
-shortens a longer one. `deliver_event.py` also holds 900 seconds, but as a rule of ours: the longest
-time between two looks at a window. A close event is set aside if facts are still missing after 100
-waits, which is a constant of its own, `MAX_WAITS`. 100 waits of up to 900 seconds come to about 24
-hours. The dead letter names that time, so it must not depend on the adapter.
+**The limits of a service live in its adapter.** SQS allows a delay of 900 seconds, and
+`MessageSqsAdapter` shortens a longer one. `event_delivery_service.py` also holds 900 seconds, but
+as a rule of ours: the longest time between two looks at a window. A close event is set aside if
+facts are still missing after 100 waits, which is a constant of its own, `MAX_WAITS`. 100 waits of
+up to 900 seconds come to about 24 hours. The dead letter names that time, so it must not depend on
+the adapter.
 
-The size and the characters that `messages.py` allows in a message are also our rule. Rejected: a
-method on `MessageSender` that tells whether a queue takes a text. Every sender would have to
-implement that method, and only `SplitFile` needs the answer to choose between sending a line and
-setting it aside.
+The size and the characters that `message.py` allows in a message are also our rule. Rejected: a
+method on `MessageSenderPort` that tells whether a queue takes a text. Every sender would have to
+implement that method, and only `FileSplittingService` needs the answer to choose between sending a
+line and setting it aside.
 
 **Wiring in modules of its own.** The `wiring.py` of each function, `handlers/bench/wiring.py` and
 `handlers/aws_check/stack.py` are the only modules in `src` that build the adapters of
@@ -233,13 +247,14 @@ ledger and what is expected of it, so they can be called without a run. The repo
 run is over. Lines about its progress come from the measuring. Rejected: all three in one module,
 which is what they were.
 
-**One package per function.** Each function has a package in `handlers/lambdas`, with a
-`handler.py` and a `wiring.py`. `batch.py` next to them serves all functions and handles the
-messages of a call one by one. `config/settings.py` names the environment variables. So a function
-loads only its own services and adapters, and a new one does not change the others. The import
-contract "Functions do not depend on each other" keeps them apart, and fails for a package that it
-does not list. Rejected: one module with all handlers and one with their wiring, which is what they
-were. Each function then loaded the code of all three.
+**One package per function.** Each function has a package in `handlers/lambdas`, with a `wiring.py`
+and a module named after the function, such as `post_parts.py`, which holds the handler. `batch.py`
+next to them serves all functions and handles the messages of a call one by one.
+`config/settings.py` names the environment variables. So a function loads only its own services and
+adapters, and a new one does not change the others. The import contract "Functions do not depend on
+each other" keeps them apart, and fails for a package that it does not list. Rejected: one module
+with all handlers and one with their wiring, which is what they were. Each function then loaded the
+code of all three.
 
 **One system, three functions.** `RecordEvents` and `PostParts` work on one table, and a part can
 only be posted once its window is frozen. All three functions share the rules for dead letters. Each
@@ -349,7 +364,7 @@ The rules are in [CLAUDE.md](../CLAUDE.md#new-features). These places are easy t
   `tests/integration/test_commands.py`, and to the import of the built wheel in
   `.github/workflows/ci.yml`.
 - **A function on AWS** needs an entry in several places:
-  - in `src/handlers/lambdas`, a package with `handler.py` and `wiring.py`
+  - in `src/handlers/lambdas`, a package with a module named after the function, and `wiring.py`
   - in `src/config/settings.py`, the names of new environment variables
   - in `pyproject.toml`, a place in the contract "Functions do not depend on each other"
   - in `infra/cdk/settleguard_infra`, a module with its stack, built with `worker.py`. What it

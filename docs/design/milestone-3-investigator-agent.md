@@ -84,7 +84,7 @@ person: list, show, approve -------> check each payment again -> ledger
 
 ### Notices
 
-A notice is a new kind of line in the files: an ID, a date, a subject of up to 200 bytes and a text of up to 10,000 bytes. It belongs to no window and is not counted, like a day message. The same ID with the same content changes nothing. The same ID with other content is a `FactConflict`.
+A notice is a new kind of line in the files: an ID, a date, a subject of up to 200 bytes and a text of up to 10,000 bytes. It belongs to no window and is not counted, like a day message. The same ID with the same content changes nothing. The same ID with other content is a `FactConflictError`.
 
 Remarks on single payouts are notices too, whose text names the payout. A field for remarks on the row itself was rejected, because two rows that differ only in a remark would no longer be a repeat of each other. **(call)**
 
@@ -98,7 +98,7 @@ Remarks on single payouts are notices too, whose text names the payout. A field 
 
 How old a window is goes by the latest day message, as for late payments, and not by a clock.
 
-A window is looked at only when all of it is posted, so that its groups are complete. Its parts are recorded already. `CloseWindow`, which posts a window in one go, will record it as a single part. **(call)**
+A window is looked at only when all of it is posted, so that its groups are complete. Its parts are recorded already. `WindowClosingService`, which posts a window in one go, will record it as a single part. **(call)**
 
 An exception is in at most one case at a time. Exceptions that are open and in no case are found through an index on the table that holds only those, so no function scans the table. The index can lag by a moment. What it misses is found the next day, in a case of its own (see "Known limits").
 
@@ -251,7 +251,7 @@ An approval stores who approved and when: the identity that AWS reports for the 
 | `handlers` | The function, the command `cases`, and the command `agent_check` for the runs with a real model |
 | `infra/cdk` | The stack, the index on the table, the settings |
 
-`Change` can close more than one exception, a closed exception can name a case instead of an event, and a card can name the case that settled it. Entries stay as they are. Nothing is stored anywhere, so no data has to be converted.
+`PaymentChange` can close more than one exception, a closed exception can name a case instead of an event, and a card can name the case that settled it. Entries stay as they are. Nothing is stored anywhere, so no data has to be converted.
 
 `CLAUDE.md` gets the new wiring modules, and two of its sentences change. The LLM returns a cause, the IDs of notices and quotes from them, and never an amount. And besides the deploy commands and the AWS check, `cases --env` and `agent_check` use AWS. `docs/architecture.md`, `docs/aws.md` and the `README.md` are updated.
 

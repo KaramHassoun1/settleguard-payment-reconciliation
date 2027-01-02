@@ -220,15 +220,15 @@ adapter without being listed for it in `pyproject.toml`, or if one Lambda functi
 of another.
 
 Each service is a class that is given the interfaces it needs and no others. They are defined in
-`domain/ports`, one for each role, such as `PaymentCards` or `FactReader`. Rules such as "a late
-fact is rejected" live in the services, not in the database code. The tests in
-`tests/contract` run against each implementation of the fact store, the ledger with its cards, the
-exceptions, the calendar, the notices and the queue, including the in-memory ones used by fast
-tests. A replacement adapter has to pass the same tests. The SQS and S3 adapters are tested against
-`moto`, which imitates both inside the test process.
+`domain/ports`, one for each role, such as `PaymentCardPort` or `FactReaderPort`. Rules such as "a
+late fact is rejected" live in the services, not in the database code. The tests in `tests/contract`
+run against each implementation of the fact store, the ledger with its cards, the exceptions, the
+calendar, the notices and the queue, including the in-memory ones used by fast tests. A replacement
+adapter has to pass the same tests. The SQS and S3 adapters are tested against `moto`, which
+imitates both inside the test process.
 
-The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
-around them differ, because the local queue is first in, first out, and SQS is not.
+The local worker and `RecordEvents` share the rules for a single event, in `EventHandlingService`.
+The loops around them differ, because the local queue is first in, first out, and SQS is not.
 
 [docs/architecture.md](docs/architecture.md) lists the ports, the services and the stacks on
 AWS, and gives the reasons for this structure.
