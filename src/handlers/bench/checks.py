@@ -7,15 +7,15 @@ from collections.abc import Set
 from datetime import date
 from typing import NamedTuple
 
-from domain.models.journal import Entry
-from domain.models.matching import MatchResult, ReconException, match
-from domain.ports.ledger import LedgerReader
+from domain.models.journal_entry import JournalEntry
+from domain.models.payment_match import ReconciliationException, WindowMatchResult, match_window
+from domain.ports.ledger_reader_port import LedgerReaderPort
 from handlers.reports import balances_to_zero
 from synthetic.generator import Dataset
 from synthetic.history import LateWindows
 
 
-def matches_answer_key(result: MatchResult, data: Dataset) -> bool:
+def matches_answer_key(result: WindowMatchResult, data: Dataset) -> bool:
     """Compares the payments that wait as well, because they are in no exception."""
     return set(result.exceptions) == data.answer_key and set(result.waiting) == data.waiting
 
@@ -28,7 +28,7 @@ def waiting_lines(data: Dataset) -> frozenset[tuple[date, str]]:
 def count_expected_entries(data: Dataset) -> int:
     """The capture and settlement entries that closing the window of the data should post."""
     # Matched here, from the generated data, so that the expectation does not come from the store.
-    result = match(data.captures, data.rows)
+    result = match_window(data.captures, data.rows)
     return len(result.postable_captures) + len(result.matches)
 
 
@@ -49,15 +49,18 @@ class LedgerChecks(NamedTuple):
 
 
 def check_ledger(
-    ledger: LedgerReader,
-    answer_key: Set[ReconException],
+    ledger_reader_port: LedgerReaderPort,
+    answer_key: Set[ReconciliationException],
     waiting: Set[tuple[date, str]],
     earlier_entries: int,
     expected_entries: int,
 ) -> LedgerChecks:
     """Check the whole ledger, in which `earlier_entries` were there before the sample."""
-    answer_key_ok = set(ledger.exceptions()) == answer_key and ledger.waiting() == waiting
-    entries = ledger.entries()
+    answer_key_ok = (
+        set(ledger_reader_port.list_open_exceptions()) == answer_key
+        and ledger_reader_port.list_waiting_payments() == waiting
+    )
+    entries = ledger_reader_port.list_entries()
     posted = len(entries) - earlier_entries
     return LedgerChecks(
         answer_key_ok=answer_key_ok,
@@ -79,11 +82,14 @@ class PaidChecks(NamedTuple):
     ok: bool
 
 
-def check_paid(ledger: LedgerReader, windows: LateWindows) -> PaidChecks:
-    entries = ledger.entries()
+def check_paid(ledger_reader_port: LedgerReaderPort, windows: LateWindows) -> PaidChecks:
+    entries = ledger_reader_port.list_entries()
     settlements = sum(entry.kind == "settlement" for entry in entries)
     entries_ok = _same_entries(entries, windows.paid_entries())
-    open_exceptions, waiting = len(ledger.exceptions()), len(ledger.waiting())
+    open_exceptions, waiting = (
+        len(ledger_reader_port.list_open_exceptions()),
+        len(ledger_reader_port.list_waiting_payments()),
+    )
     ok = entries_ok and not open_exceptions and not waiting
     return PaidChecks(settlements, open_exceptions, waiting, entries_ok, ok)
 
@@ -99,18 +105,21 @@ class FlagChecks(NamedTuple):
     ok: bool
 
 
-def check_flagged(ledger: LedgerReader, windows: LateWindows) -> FlagChecks:
-    entries_ok = _same_entries(ledger.entries(), windows.unpaid_entries())
-    exceptions, waiting = ledger.exceptions(), len(ledger.waiting())
+def check_flagged(ledger_reader_port: LedgerReaderPort, windows: LateWindows) -> FlagChecks:
+    entries_ok = _same_entries(ledger_reader_port.list_entries(), windows.unpaid_entries())
+    exceptions, waiting = (
+        ledger_reader_port.list_open_exceptions(),
+        len(ledger_reader_port.list_waiting_payments()),
+    )
     # Counted, so that an exception that is listed twice is noticed.
     ok = entries_ok and Counter(exceptions) == Counter(windows.flagged) and not waiting
     return FlagChecks(len(exceptions), waiting, entries_ok, ok)
 
 
-def _same_entries(found: list[Entry], expected: list[Entry]) -> bool:
+def _same_entries(found: list[JournalEntry], expected: list[JournalEntry]) -> bool:
     """Every part of every entry, and as often. The order does not count."""
 
-    def by_id(entry: Entry) -> str:
+    def by_id(entry: JournalEntry) -> str:
         return entry.entry_id
 
     return sorted(found, key=by_id) == sorted(expected, key=by_id)

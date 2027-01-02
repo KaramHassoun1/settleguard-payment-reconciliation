@@ -5,11 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
-from domain.models.digest import ledger_digest
-from domain.models.facts import Fact
-from domain.models.journal import STATUS_CHANGES, Entry, capture_entry, settlement_entry
-from domain.models.matching import Match, ReconException, match
-from domain.ports.ledger import LedgerReader
+from domain.models.fact import Fact
+from domain.models.journal_entry import (
+    STATUS_CHANGES,
+    JournalEntry,
+    build_capture_entry,
+    build_settlement_entry,
+)
+from domain.models.ledger_digest import calculate_ledger_digest
+from domain.models.payment_match import PaymentMatch, ReconciliationException, match_window
+from domain.ports.ledger_reader_port import LedgerReaderPort
 from handlers.aws_check.late import LatePayouts
 from handlers.aws_check.report import LedgerResult
 from handlers.reports import balances_to_zero
@@ -19,21 +24,21 @@ from synthetic.generator import Dataset
 class _Contents(NamedTuple):
     """What a ledger holds of one window."""
 
-    entries: Sequence[Entry]
+    entries: Sequence[JournalEntry]
     statuses: Mapping[str, str]
-    exceptions: Sequence[ReconException]
+    exceptions: Sequence[ReconciliationException]
     # The references on the waiting list.
     waiting: set[str]
 
     def digest(self) -> str:
-        return ledger_digest(self.entries, self.statuses, self.exceptions)
+        return calculate_ledger_digest(self.entries, self.statuses, self.exceptions)
 
 
 def check_ledger(
-    ledger: LedgerReader, data: Dataset, late: LatePayouts | None = None
+    ledger_reader_port: LedgerReaderPort, data: Dataset, late: LatePayouts | None = None
 ) -> LedgerResult:
     """`late` is the second window, if one was sent."""
-    expected, stored = _expected(data, late), _stored(ledger, data, late)
+    expected, stored = _expected(data, late), _stored(ledger_reader_port, data, late)
     return LedgerResult(
         expected_digest=expected.digest(),
         digest=stored.digest(),
@@ -50,20 +55,22 @@ def check_ledger(
 
 def _expected(data: Dataset, late: LatePayouts | None) -> _Contents:
     """From the generated data alone, so that the expectation does not come from the store."""
-    result = match(data.captures, data.rows)
+    result = match_window(data.captures, data.rows)
     # A late row is correct, so it settles the payment that it names.
     waiting = {capture.payment_ref: capture for capture in data.waiting}
-    paid = [Match(waiting.pop(row.payment_ref), row) for row in (late.rows if late else ())]
+    paid = [PaymentMatch(waiting.pop(row.payment_ref), row) for row in (late.rows if late else ())]
     entries = [
-        *map(capture_entry, result.postable_captures),
-        *map(settlement_entry, (*result.matches, *paid)),
+        *map(build_capture_entry, result.postable_captures),
+        *map(build_settlement_entry, (*result.matches, *paid)),
     ]
     # Settlements come last, so a payment ends with the status that its last entry leaves.
     statuses = {entry.payment_ref: STATUS_CHANGES[entry.kind][1] for entry in entries}
     return _Contents(entries, statuses, result.exceptions, set(waiting))
 
 
-def _stored(ledger: LedgerReader, data: Dataset, late: LatePayouts | None) -> _Contents:
+def _stored(
+    ledger_reader_port: LedgerReaderPort, data: Dataset, late: LatePayouts | None
+) -> _Contents:
     """Everything that belongs to the windows, whether or not it should be there.
 
     An entry does not name its window. It is found by its payment or by an event behind it, also
@@ -76,11 +83,15 @@ def _stored(ledger: LedgerReader, data: Dataset, late: LatePayouts | None) -> _C
     return _Contents(
         [
             entry
-            for entry in ledger.entries()
+            for entry in ledger_reader_port.list_entries()
             if entry.payment_ref in refs or not evidence.isdisjoint(entry.evidence)
         ],
-        {ref: status for ref, status in ledger.payment_statuses().items() if ref in refs},
-        [e for e in ledger.exceptions() if e.window_id in windows],
+        {
+            ref: status
+            for ref, status in ledger_reader_port.list_payment_statuses().items()
+            if ref in refs
+        },
+        [e for e in ledger_reader_port.list_open_exceptions() if e.window_id in windows],
         # The list holds the payments of other windows too.
-        {ref for _, ref in ledger.waiting() if ref in refs},
+        {ref for _, ref in ledger_reader_port.list_waiting_payments() if ref in refs},
     )

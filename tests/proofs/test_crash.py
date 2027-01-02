@@ -12,14 +12,14 @@ from typing import Literal, NamedTuple
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from domain.models.codec import to_json
-from domain.models.parts import all_posted
-from domain.services.drain_queue import DrainReport
-from external.dynamodb.adapters.facts import DynamoFactStore
-from external.dynamodb.adapters.ledger import DynamoLedger
-from external.sqlite.adapters.queue import SqliteQueue
+from domain.models.message_codec import event_to_json
+from domain.models.window_part import has_all_parts
+from domain.services.queue_draining_service import QueueDrainReport
+from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
+from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
 from synthetic.generator import generate
-from tests.assembly import drain_queue
+from tests.assembly import build_queue_draining_service
 from tests.conftest import temporary_table
 from tests.fakes import digest_of
 from tests.proofs.killing import (
@@ -47,8 +47,8 @@ def fill_queue(path: Path) -> None:
     """Every event of the data set, in the same shuffled order each time."""
     events = DATA.events()
     random.Random(0).shuffle(events)
-    with closing(SqliteQueue(path)) as queue:
-        queue.send(map(to_json, events))
+    with closing(MessageSqliteAdapter(path)) as queue:
+        queue.send(map(event_to_json, events))
 
 
 @pytest.fixture(scope="module")
@@ -60,13 +60,15 @@ def reference(client: DynamoDBClient, tmp_path_factory: pytest.TempPathFactory) 
     def count(point: str) -> None:
         hook_calls[point] += 1
 
-    with temporary_table(client) as table, closing(SqliteQueue(path)) as queue:
-        ledger = DynamoLedger(client, table, count)
-        report = drain_queue(queue, DynamoFactStore(client, table), ledger, workers=1, hook=count)()
+    with temporary_table(client) as table, closing(MessageSqliteAdapter(path)) as queue:
+        ledger = LedgerDynamoDbAdapter(client, table, count)
+        report = build_queue_draining_service(
+            queue, FactDynamoDbAdapter(client, table), ledger, workers=1, hook=count
+        ).drain_queue()
 
-        assert report == DrainReport(processed=len(DATA.events()), dead_lettered=0, waiting=0)
-        assert set(ledger.exceptions()) == DATA.answer_key
-        entries = ledger.entries()
+        assert report == QueueDrainReport(processed=len(DATA.events()), dead_lettered=0, waiting=0)
+        assert set(ledger.list_open_exceptions()) == DATA.answer_key
+        entries = ledger.list_entries()
         # The generator repeats no reference, so every capture posts.
         assert Counter(entry.kind for entry in entries)["capture"] == len(DATA.captures)
         return Reference(digest_of(ledger), len(entries), hook_calls)
@@ -80,15 +82,15 @@ def queue_path(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def ledger(client: DynamoDBClient, table_name: str) -> DynamoLedger:
+def ledger(client: DynamoDBClient, table_name: str) -> LedgerDynamoDbAdapter:
     """Reads what the workers have written."""
-    return DynamoLedger(client, table_name)
+    return LedgerDynamoDbAdapter(client, table_name)
 
 
 @pytest.fixture
-def facts(client: DynamoDBClient, table_name: str) -> DynamoFactStore:
+def facts(client: DynamoDBClient, table_name: str) -> FactDynamoDbAdapter:
     """Says what the workers have recorded as posted."""
-    return DynamoFactStore(client, table_name)
+    return FactDynamoDbAdapter(client, table_name)
 
 
 def worker_arguments(queue_path: Path, table: str, point: str, nth: int) -> list[object]:
@@ -98,22 +100,22 @@ def worker_arguments(queue_path: Path, table: str, point: str, nth: int) -> list
 def finish_and_check(
     queue_path: Path,
     table: str,
-    facts: DynamoFactStore,
-    ledger: DynamoLedger,
+    facts: FactDynamoDbAdapter,
+    ledger: LedgerDynamoDbAdapter,
     reference: Reference,
 ) -> None:
     """Start a worker that is left alone, and check that nothing was lost or posted twice."""
     worker = run_worker(worker_arguments(queue_path, table, "none", 0))
     assert worker.returncode == 0, worker.stderr
 
-    entries = ledger.entries()
+    entries = ledger.list_entries()
     # Before the digest, so that a double post is reported as one.
     assert len(entries) == reference.entry_count
     assert digest_of(ledger) == reference.digest
-    assert set(ledger.exceptions()) == DATA.answer_key
-    assert all_posted(facts.posted_parts(DATA.close.window_id))
+    assert set(ledger.list_open_exceptions()) == DATA.answer_key
+    assert has_all_parts(facts.list_posted_parts(DATA.close.window_id))
 
-    with closing(SqliteQueue(queue_path)) as queue:
+    with closing(MessageSqliteAdapter(queue_path)) as queue:
         assert queue.pending() == 0
         assert queue.dead_letters() == []
 
@@ -127,8 +129,8 @@ def test_kill_then_restart_gives_the_same_ledger(
     nth: int | Literal["last"],
     queue_path: Path,
     table_name: str,
-    facts: DynamoFactStore,
-    ledger: DynamoLedger,
+    facts: FactDynamoDbAdapter,
+    ledger: LedgerDynamoDbAdapter,
     reference: Reference,
 ) -> None:
     call = reference.hook_calls[point] if nth == "last" else nth
@@ -138,9 +140,9 @@ def test_kill_then_restart_gives_the_same_ledger(
     # The kill landed where it claims to, and what was written before it survived.
     written = {"before_post": call - 1, "after_post": call}
     if point in written:
-        assert len(ledger.entries()) == written[point]
+        assert len(ledger.list_entries()) == written[point]
         # So nobody takes the window for complete.
-        assert not all_posted(facts.posted_parts(DATA.close.window_id))
+        assert not has_all_parts(facts.list_posted_parts(DATA.close.window_id))
     else:
         # The message that was just handled is still there, and every one before it is gone.
         waiting = len(DATA.events()) - call
@@ -151,8 +153,8 @@ def test_kill_then_restart_gives_the_same_ledger(
 def test_repeated_kills_give_the_same_ledger(
     queue_path: Path,
     table_name: str,
-    facts: DynamoFactStore,
-    ledger: DynamoLedger,
+    facts: FactDynamoDbAdapter,
+    ledger: LedgerDynamoDbAdapter,
     reference: Reference,
 ) -> None:
     written = 0
@@ -160,6 +162,6 @@ def test_repeated_kills_give_the_same_ledger(
         kill_worker(worker_arguments(queue_path, table_name, "after_post", nth))
         # Only new writes reach the hook, so each restart gets this much further.
         written += nth
-        assert len(ledger.entries()) == written
+        assert len(ledger.list_entries()) == written
 
     finish_and_check(queue_path, table_name, facts, ledger, reference)

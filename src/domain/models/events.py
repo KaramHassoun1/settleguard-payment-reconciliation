@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 
-from domain.models.refs import is_valid_ref
+from domain.models.payment_ref import is_valid_ref
 
 CURRENCIES = frozenset({"USD", "EUR", "JPY"})
 
@@ -81,7 +81,7 @@ class Evidence:
 
 
 @dataclass(frozen=True, slots=True)
-class PaymentCaptured:
+class PaymentCapturedEvent:
     """A payment in our own books. Trusted, so validated strictly."""
 
     event_id: str
@@ -137,7 +137,7 @@ class SettlementRow:
 
 
 @dataclass(frozen=True, slots=True)
-class WindowClosed:
+class WindowClosedEvent:
     """The date of a window, and how many captures and rows it should hold."""
 
     event_id: str
@@ -158,7 +158,7 @@ class WindowClosed:
         """Captures, then rows."""
         return self.expected_captures, self.expected_rows
 
-    def agrees_with(self, other: "WindowClosed") -> bool:
+    def agrees_with(self, other: "WindowClosedEvent") -> bool:
         """Whether both say the same about their window. The event IDs may differ."""
         return (self.expected_counts, self.window_date) == (
             other.expected_counts,
@@ -167,7 +167,7 @@ class WindowClosed:
 
 
 @dataclass(frozen=True, slots=True)
-class DayStarted:
+class DayStartedEvent:
     """A day has begun, so some payments may have waited too long by now. Belongs to no window."""
 
     day: date
@@ -198,4 +198,4 @@ class Notice:
         _require_date(notice_date=self.notice_date)
 
 
-Event = PaymentCaptured | SettlementRow | WindowClosed | DayStarted | Notice
+Event = PaymentCapturedEvent | SettlementRow | WindowClosedEvent | DayStartedEvent | Notice

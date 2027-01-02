@@ -3,13 +3,13 @@
 from collections import defaultdict
 from collections.abc import Iterable
 
-from domain.models.journal import Entry, trial_balance
+from domain.models.journal_entry import JournalEntry, calculate_trial_balance
 
 
-def balances_to_zero(entries: Iterable[Entry]) -> bool:
+def balances_to_zero(entries: Iterable[JournalEntry]) -> bool:
     """Whether the accounts add up to zero in every currency."""
     totals: defaultdict[str, int] = defaultdict(int)
-    for (_, currency), balance in trial_balance(entries).items():
+    for (_, currency), balance in calculate_trial_balance(entries).items():
         totals[currency] += balance
     return not any(totals.values())
 

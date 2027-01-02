@@ -11,27 +11,27 @@ from contextlib import contextmanager
 from itertools import batched
 from typing import NamedTuple
 
-from domain.models.codec import part_from_json
-from domain.models.events import WindowClosed
-from domain.models.facts import Fact
-from domain.models.messages import OutgoingMessage
-from domain.ports.facts import FactRecorder
-from domain.ports.queues import MessageSender
-from domain.services.close_in_parts import CloseInParts
-from domain.services.close_window import CloseWindow
-from domain.services.flag_payment import FlagPayment
-from domain.services.post_facts import PostFacts
-from domain.services.post_part import PostPart
-from domain.services.reconcile_payment import ReconcilePayment
-from domain.services.record_fact import RecordFact
-from handlers.bench.wiring import Stores
+from domain.models.events import WindowClosedEvent
+from domain.models.fact import Fact
+from domain.models.message import OutgoingMessage
+from domain.models.message_codec import part_from_json
+from domain.ports.fact_recorder_port import FactRecorderPort
+from domain.ports.message_sender_port import MessageSenderPort
+from domain.services.fact_posting_service import FactPostingService
+from domain.services.fact_recording_service import FactRecordingService
+from domain.services.overdue_payment_service import OverduePaymentService
+from domain.services.payment_reconciliation_service import PaymentReconciliationService
+from domain.services.window_closing_in_parts_service import WindowClosingInPartsService
+from domain.services.window_closing_service import WindowClosingService
+from domain.services.window_part_posting_service import WindowPartPostingService
+from handlers.bench.wiring import BenchStores
 
 # Threads that write facts, and threads that post. Each of those writes is a transaction.
 WORKERS = 8
 PROGRESS_SECONDS = 10
 
 
-class Tally:
+class ProgressCounter:
     """A count that many threads add to."""
 
     def __init__(self) -> None:
@@ -48,7 +48,9 @@ class Timer:
 
 
 @contextmanager
-def stage(name: str, tally: Tally | None = None, total: int | None = None) -> Iterator[Timer]:
+def stage(
+    name: str, tally: ProgressCounter | None = None, total: int | None = None
+) -> Iterator[Timer]:
     """Time the block, and say on stderr how far it has got while it runs."""
     timer, finished = Timer(), threading.Event()
     start = time.perf_counter()
@@ -74,32 +76,32 @@ def stage(name: str, tally: Tally | None = None, total: int | None = None) -> It
         reporter.join()
 
 
-def record(facts: FactRecorder, window_id: str, events: Sequence[Fact]) -> float:
+def record(fact_recorder_port: FactRecorderPort, window_id: str, events: Sequence[Fact]) -> float:
     """Record the facts of a new window, and return the seconds it took."""
-    recorded = Tally()
-    record_fact = RecordFact(facts)
+    recorded = ProgressCounter()
+    fact_recording_service = FactRecordingService(fact_recorder_port)
     with (
         stage(f"record {window_id}", recorded, len(events)) as timer,
         ThreadPoolExecutor(WORKERS) as pool,
     ):
         # In batches, so that little is left to cancel after a failure or Ctrl-C.
         for batch in batched(events, 1000, strict=False):
-            for _ in pool.map(record_fact, batch):
+            for _ in pool.map(fact_recording_service.record_fact, batch):
                 recorded.add()
     return timer.seconds
 
 
-class Outbox(MessageSender):
+class MessageOutbox(MessageSenderPort):
     """Keeps the messages that are sent, in place of a queue."""
 
     def __init__(self) -> None:
         self.messages: list[OutgoingMessage] = []
 
-    def send(self, messages: Iterable[OutgoingMessage]) -> None:
+    def send_messages(self, messages: Iterable[OutgoingMessage]) -> None:
         self.messages.extend(messages)
 
 
-class Times(NamedTuple):
+class PostingTimes(NamedTuple):
     """The seconds of each step that a function on AWS does in one call."""
 
     # Closing the window, up to the messages for its parts.
@@ -107,38 +109,55 @@ class Times(NamedTuple):
     parts: list[float]
 
 
-def close(stores: Stores, event: WindowClosed, facts_per_part: int | None) -> Times:
+def close(
+    stores: BenchStores, event: WindowClosedEvent, facts_per_part: int | None
+) -> PostingTimes:
     """Reconcile the window, and return what each step took, if it went in parts.
 
     A part that is already posted is not sent again, so a second close may post nothing.
     """
     facts, ledger, calendar = stores
-    reconcile = ReconcilePayment(cards=ledger, rows=ledger, exceptions=ledger)
-    flag = FlagPayment(cards=ledger)
+    payment_reconciliation_service = PaymentReconciliationService(
+        payment_card_port=ledger, early_row_port=ledger, exception_writer_port=ledger
+    )
+    overdue_payment_service = OverduePaymentService(payment_card_port=ledger)
     # No day has started when a window is closed, so nothing is overdue.
-    post_facts = PostFacts(reconcile, flag, calendar, workers=WORKERS)
-    outbox = Outbox()
+    fact_posting_service = FactPostingService(
+        payment_reconciliation_service, overdue_payment_service, calendar, workers=WORKERS
+    )
+    outbox = MessageOutbox()
     close_seconds = 0.0
     if facts_per_part is None:
-        close_window = CloseWindow(
-            windows=facts, facts=facts, progress=facts, post_facts=post_facts
+        window_closing_service = WindowClosingService(
+            window_state_port=facts,
+            fact_reader_port=facts,
+            window_part_progress_port=facts,
+            fact_posting_service=fact_posting_service,
         )
-        closed = close_window(event)
+        closed = window_closing_service.close_window(event)
     else:
-        close_in_parts = CloseInParts(
-            windows=facts, progress=facts, parts=outbox, facts_per_part=facts_per_part
+        window_closing_in_parts_service = WindowClosingInPartsService(
+            window_state_port=facts,
+            window_part_progress_port=facts,
+            part_sender_port=outbox,
+            facts_per_part=facts_per_part,
         )
         start = time.perf_counter()
-        closed = close_in_parts(event)
+        closed = window_closing_in_parts_service.close_window(event)
         close_seconds = time.perf_counter() - start
     if not closed:
         raise RuntimeError(f"window {event.window_id} is missing facts that were recorded")
-    post_part = PostPart(windows=facts, facts=facts, progress=facts, post_facts=post_facts)
+    window_part_posting_service = WindowPartPostingService(
+        window_state_port=facts,
+        fact_reader_port=facts,
+        window_part_progress_port=facts,
+        fact_posting_service=fact_posting_service,
+    )
     seconds = []
     for message in outbox.messages:
         # Decoded from the message, so that the part is posted with only what the message carries.
         part = part_from_json(message.body)
         start = time.perf_counter()
-        post_part(part)
+        window_part_posting_service.post_part(part)
         seconds.append(time.perf_counter() - start)
-    return Times(close_seconds, seconds)
+    return PostingTimes(close_seconds, seconds)

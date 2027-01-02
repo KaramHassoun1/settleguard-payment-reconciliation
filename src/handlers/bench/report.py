@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from handlers.bench.environment import Environment
+from handlers.bench.environment import BenchEnvironment
 from handlers.reports import verdict
 
 # The time limits of the functions that close a window and that post a part. A test compares them
@@ -29,14 +29,14 @@ class StageResult:
 
 
 @dataclass(frozen=True)
-class LateResult:
+class LatePaymentResult:
     """What the stages for late payments left, and how long their steps took."""
 
     # Of each kind: paid in the next window, and never paid.
     payments: int
     # Of the three windows together, 0 if each was closed in one go. The next four are 0 then too.
     parts: int
-    # Of `CloseInParts` for one of the three windows, with nothing sent to SQS.
+    # Of `WindowClosingInPartsService` for one of the three windows, with nothing sent to SQS.
     slowest_close_seconds: float
     slowest_part_seconds: float
     # Of the waiting list, for the day message.
@@ -64,8 +64,8 @@ class BenchReport:
     workers: int
     # None if each window was closed in one go, and then the next three are 0.
     facts_per_part: int | None
-    # Of the sample window: the wall time of `CloseInParts`, with nothing sent to SQS, how many
-    # parts it gave, and the wall time of the slowest one.
+    # Of the sample window: the wall time of `WindowClosingInPartsService`, with nothing sent to
+    # SQS, how many parts it gave, and the wall time of the slowest one.
     close_in_parts_seconds: float
     parts: int
     slowest_part_seconds: float
@@ -86,9 +86,9 @@ class BenchReport:
     expected_entries: int
     posted_entries: int
     all_entries_posted: bool
-    environment: Environment
+    environment: BenchEnvironment
     # None if no late payments were asked for.
-    late: LateResult | None = None
+    late: LatePaymentResult | None = None
 
     @property
     def passed(self) -> bool:
@@ -139,7 +139,7 @@ def render(report: BenchReport) -> str:
     )
 
 
-def _render_late(late: LateResult | None) -> list[str]:
+def _render_late(late: LatePaymentResult | None) -> list[str]:
     if late is None:
         return []
     paid = (

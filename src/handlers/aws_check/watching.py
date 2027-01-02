@@ -9,15 +9,15 @@ from typing import NamedTuple
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from domain.models.parts import Part
+from domain.models.window_part import WindowPart
 from handlers.aws_check.report import one_line, say
-from handlers.aws_check.stack import CannotRun, Deployment, is_temporary
+from handlers.aws_check.stack import Deployment, DeploymentNotReadyError, is_temporary
 
 POLL_SECONDS = 2
 
 
 @dataclass
-class Patience:
+class RetryDeadline:
     """Calls AWS again while it is out of reach, up to a deadline."""
 
     window_id: str
@@ -26,7 +26,7 @@ class Patience:
     sleep: Callable[[float], None]
 
     def ask[T](self, call: Callable[[], T], at_deadline: str = "") -> T:
-        """What `call` returns. Raises CannotRun at the deadline, and a refusal at once.
+        """What `call` returns. Raises DeploymentNotReadyError at the deadline, a refusal at once.
 
         `at_deadline` is what to say then, if it is not that the end of the window is unknown.
         """
@@ -39,7 +39,7 @@ class Patience:
                     raise
                 if self.now() >= self.deadline:
                     outcome = at_deadline or f"so it is not known how window {self.window_id} ended"
-                    raise CannotRun(
+                    raise DeploymentNotReadyError(
                         f"AWS was out of reach until the timeout, {outcome}: {one_line(error)}"
                     ) from error
                 if not said:
@@ -48,7 +48,7 @@ class Patience:
             self.sleep(POLL_SECONDS)
 
 
-class Look(NamedTuple):
+class DeploymentSnapshot(NamedTuple):
     """What one look at the stack saw."""
 
     began: datetime
@@ -57,31 +57,31 @@ class Look(NamedTuple):
     posted: int
 
 
-class Wait(NamedTuple):
+class PartsWaitResult(NamedTuple):
     """How the wait for the parts ended."""
 
-    last: Look
+    last: DeploymentSnapshot
     # From the start of the wait until the last look ended, and until the look before it began.
     waited: timedelta
     waited_before: timedelta
 
 
 def look_at(
-    deployment: Deployment, window_id: str, parts: set[Part], now: Callable[[], datetime]
-) -> Look:
+    deployment: Deployment, window_id: str, parts: set[WindowPart], now: Callable[[], datetime]
+) -> DeploymentSnapshot:
     began = now()
-    posted = parts & deployment.facts.posted_parts(window_id)
-    return Look(began, deployment.dead_letters(), len(posted))
+    posted = parts & deployment.facts.list_posted_parts(window_id)
+    return DeploymentSnapshot(began, deployment.dead_letters(), len(posted))
 
 
 def wait_for_parts(
-    look: Callable[[], Look],
-    first: Look,
+    look: Callable[[], DeploymentSnapshot],
+    first: DeploymentSnapshot,
     parts: int,
     started: datetime,
     timeout: timedelta,
-    patience: Patience,
-) -> Wait:
+    patience: RetryDeadline,
+) -> PartsWaitResult:
     """Look until every part is posted, a dead letter shows or the time is up."""
     last = first
     waited = waited_before = timedelta()
@@ -97,4 +97,4 @@ def wait_for_parts(
             seconds = waited.total_seconds()
             say(f"{last.posted} of {parts} parts posted after {seconds:.0f} s")
             said = progress
-    return Wait(last, waited, waited_before)
+    return PartsWaitResult(last, waited, waited_before)

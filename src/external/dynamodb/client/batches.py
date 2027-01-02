@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 _KEYS_PER_BATCH = 100
 
 
-def get_items(
+def list_items_by_key(
     client: DynamoDBClient,
     table: str,
     keys: Sequence[Item],

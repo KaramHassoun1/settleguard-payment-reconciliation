@@ -5,126 +5,159 @@ Without a calendar, no day has started. Without a store for notices, they are no
 
 from collections.abc import Callable
 
-from domain.models.parts import FACTS_PER_PART
-from domain.models.waiting import WAITING_DAYS
-from domain.ports.calendar import Calendar
-from domain.ports.notices import NoticeRecorder
-from domain.ports.queues import MessageQueue, MessageSender
-from domain.services.close_in_parts import CloseInParts
-from domain.services.close_window import CloseWindow
-from domain.services.deliver_event import DeliverEvent
-from domain.services.deliver_part import DeliverPart
-from domain.services.drain_queue import DrainQueue
-from domain.services.flag_payment import FlagPayment
-from domain.services.flag_section import FlagSection
-from domain.services.handle_event import HandleEvent
-from domain.services.post_facts import PostFacts
-from domain.services.post_part import PostPart
-from domain.services.reconcile_payment import ReconcilePayment
-from domain.services.record_fact import RecordFact
-from domain.services.record_notice import RecordNotice
-from domain.services.start_day import StartDay
-from domain.services.start_day_in_sections import StartDayInSections
-from external.dynamodb.adapters.exceptions import DynamoExceptions
-from external.dynamodb.adapters.facts import DynamoFactStore
-from external.dynamodb.adapters.ledger import DynamoLedger
-from external.dynamodb.adapters.notices import DynamoNotices
+from domain.models.waiting_section import WAITING_DAYS
+from domain.models.window_part import FACTS_PER_PART
+from domain.ports.calendar_port import CalendarPort
+from domain.ports.message_queue_port import MessageQueuePort
+from domain.ports.message_sender_port import MessageSenderPort
+from domain.ports.notice_recorder_port import NoticeRecorderPort
+from domain.services.day_start_in_sections_service import DayStartInSectionsService
+from domain.services.day_start_service import DayStartService
+from domain.services.event_delivery_service import EventDeliveryService
+from domain.services.event_handling_service import EventHandlingService
+from domain.services.fact_posting_service import FactPostingService
+from domain.services.fact_recording_service import FactRecordingService
+from domain.services.notice_recording_service import NoticeRecordingService
+from domain.services.overdue_payment_service import OverduePaymentService
+from domain.services.overdue_section_service import OverdueSectionService
+from domain.services.payment_reconciliation_service import PaymentReconciliationService
+from domain.services.queue_draining_service import QueueDrainingService
+from domain.services.window_closing_in_parts_service import WindowClosingInPartsService
+from domain.services.window_closing_service import WindowClosingService
+from domain.services.window_part_delivery_service import WindowPartDeliveryService
+from domain.services.window_part_posting_service import WindowPartPostingService
+from external.dynamodb.adapters.exception_dynamodb_adapter import ExceptionDynamoDbAdapter
+from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
+from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from external.dynamodb.adapters.notice_dynamodb_adapter import NoticeDynamoDbAdapter
 from tests.fakes import (
-    InMemoryCalendar,
-    InMemoryExceptions,
-    InMemoryFactStore,
-    InMemoryLedger,
-    InMemoryNotices,
+    CalendarInMemoryAdapter,
+    ExceptionInMemoryAdapter,
+    FactInMemoryAdapter,
+    LedgerInMemoryAdapter,
+    NoticeInMemoryAdapter,
 )
 
-AnyFactStore = InMemoryFactStore | DynamoFactStore
-AnyLedger = InMemoryLedger | DynamoLedger
-AnyExceptions = InMemoryExceptions | DynamoExceptions
-AnyNotices = InMemoryNotices | DynamoNotices
+AnyFactStore = FactInMemoryAdapter | FactDynamoDbAdapter
+AnyLedger = LedgerInMemoryAdapter | LedgerDynamoDbAdapter
+AnyExceptions = ExceptionInMemoryAdapter | ExceptionDynamoDbAdapter
+AnyNotices = NoticeInMemoryAdapter | NoticeDynamoDbAdapter
 
 
-def post_facts(
+def build_fact_posting_service(
     ledger: AnyLedger,
     workers: int = 8,
-    calendar: Calendar | None = None,
+    calendar: CalendarPort | None = None,
     waiting_days: int = WAITING_DAYS,
-) -> PostFacts:
-    reconcile = ReconcilePayment(ledger, ledger, ledger)
-    calendar = calendar or InMemoryCalendar()
-    return PostFacts(reconcile, FlagPayment(ledger), calendar, waiting_days, workers)
+) -> FactPostingService:
+    payment_reconciliation_service = PaymentReconciliationService(ledger, ledger, ledger)
+    calendar = calendar or CalendarInMemoryAdapter()
+    return FactPostingService(
+        payment_reconciliation_service,
+        OverduePaymentService(ledger),
+        calendar,
+        waiting_days,
+        workers,
+    )
 
 
-def start_day(
+def build_day_start_service(
     ledger: AnyLedger,
-    calendar: Calendar | None = None,
+    calendar: CalendarPort | None = None,
     workers: int = 8,
     waiting_days: int = WAITING_DAYS,
-) -> StartDay:
-    flag_section = FlagSection(ledger, FlagPayment(ledger), waiting_days, workers)
-    return StartDay(calendar or InMemoryCalendar(), flag_section)
+) -> DayStartService:
+    overdue_section_service = OverdueSectionService(
+        ledger, OverduePaymentService(ledger), waiting_days, workers
+    )
+    return DayStartService(calendar or CalendarInMemoryAdapter(), overdue_section_service)
 
 
-def close_window(
-    facts: AnyFactStore, ledger: AnyLedger, workers: int = 8, calendar: Calendar | None = None
-) -> CloseWindow:
-    return CloseWindow(facts, facts, facts, post_facts(ledger, workers, calendar))
+def build_window_closing_service(
+    facts: AnyFactStore, ledger: AnyLedger, workers: int = 8, calendar: CalendarPort | None = None
+) -> WindowClosingService:
+    return WindowClosingService(
+        facts, facts, facts, build_fact_posting_service(ledger, workers, calendar)
+    )
 
 
-def close_in_parts(
-    facts: AnyFactStore, parts: MessageSender, facts_per_part: int = FACTS_PER_PART
-) -> CloseInParts:
-    return CloseInParts(facts, facts, parts, facts_per_part)
+def build_window_closing_in_parts_service(
+    facts: AnyFactStore, parts: MessageSenderPort, facts_per_part: int = FACTS_PER_PART
+) -> WindowClosingInPartsService:
+    return WindowClosingInPartsService(facts, facts, parts, facts_per_part)
 
 
-def post_part(
-    facts: AnyFactStore, ledger: AnyLedger, workers: int = 8, calendar: Calendar | None = None
-) -> PostPart:
-    return PostPart(facts, facts, facts, post_facts(ledger, workers, calendar))
+def build_window_part_posting_service(
+    facts: AnyFactStore, ledger: AnyLedger, workers: int = 8, calendar: CalendarPort | None = None
+) -> WindowPartPostingService:
+    return WindowPartPostingService(
+        facts, facts, facts, build_fact_posting_service(ledger, workers, calendar)
+    )
 
 
-def deliver_event(
+def build_event_delivery_service(
     facts: AnyFactStore,
-    events: MessageSender,
-    parts: MessageSender,
-    dead_letters: MessageSender,
+    events: MessageSenderPort,
+    parts: MessageSenderPort,
+    dead_letters: MessageSenderPort,
     facts_per_part: int = FACTS_PER_PART,
-    calendar: Calendar | None = None,
-    notices: NoticeRecorder | None = None,
-) -> DeliverEvent:
+    calendar: CalendarPort | None = None,
+    notices: NoticeRecorderPort | None = None,
+) -> EventDeliveryService:
     """For a function with a time limit, which hands on windows and days in parts."""
-    close = close_in_parts(facts, parts, facts_per_part)
-    in_sections = StartDayInSections(calendar or InMemoryCalendar(), parts)
-    record_notice = RecordNotice(notices or InMemoryNotices())
-    handle_event = HandleEvent(RecordFact(facts), record_notice, close, in_sections)
-    return DeliverEvent(handle_event, events, dead_letters)
+    window_closing_in_parts_service = build_window_closing_in_parts_service(
+        facts, parts, facts_per_part
+    )
+    day_start_in_sections_service = DayStartInSectionsService(
+        calendar or CalendarInMemoryAdapter(), parts
+    )
+    notice_recording_service = NoticeRecordingService(notices or NoticeInMemoryAdapter())
+    event_handling_service = EventHandlingService(
+        FactRecordingService(facts),
+        notice_recording_service,
+        window_closing_in_parts_service.close_window,
+        day_start_in_sections_service.start_day,
+    )
+    return EventDeliveryService(event_handling_service, events, dead_letters)
 
 
-def deliver_part(
+def build_window_part_delivery_service(
     facts: AnyFactStore,
     ledger: AnyLedger,
-    dead_letters: MessageSender,
+    dead_letters: MessageSenderPort,
     workers: int = 8,
-    calendar: Calendar | None = None,
-) -> DeliverPart:
-    flag_section = FlagSection(ledger, FlagPayment(ledger), workers=workers)
-    return DeliverPart(post_part(facts, ledger, workers, calendar), flag_section, dead_letters)
+    calendar: CalendarPort | None = None,
+) -> WindowPartDeliveryService:
+    overdue_section_service = OverdueSectionService(
+        ledger, OverduePaymentService(ledger), workers=workers
+    )
+    return WindowPartDeliveryService(
+        build_window_part_posting_service(facts, ledger, workers, calendar),
+        overdue_section_service,
+        dead_letters,
+    )
 
 
-def drain_queue(
-    queue: MessageQueue,
+def build_queue_draining_service(
+    queue: MessageQueuePort,
     facts: AnyFactStore,
     ledger: AnyLedger,
     workers: int = 8,
     hook: Callable[[str], None] | None = None,
-    calendar: Calendar | None = None,
-) -> DrainQueue:
+    calendar: CalendarPort | None = None,
+) -> QueueDrainingService:
     """The worker for a queue, which closes each window and starts each day in one go."""
     # One for both, so that a window sees the days that the same worker has started.
-    calendar = calendar or InMemoryCalendar()
-    close = close_window(facts, ledger, workers, calendar)
-    record_notice = RecordNotice(InMemoryNotices())
-    in_one_go = start_day(ledger, calendar, workers)
-    handle_event = HandleEvent(RecordFact(facts), record_notice, close, in_one_go)
+    calendar = calendar or CalendarInMemoryAdapter()
+    window_closing_service = build_window_closing_service(facts, ledger, workers, calendar)
+    notice_recording_service = NoticeRecordingService(NoticeInMemoryAdapter())
+    day_start_service = build_day_start_service(ledger, calendar, workers)
+    event_handling_service = EventHandlingService(
+        FactRecordingService(facts),
+        notice_recording_service,
+        window_closing_service.close_window,
+        day_start_service.start_day,
+    )
     if hook is None:
-        return DrainQueue(queue, handle_event)
-    return DrainQueue(queue, handle_event, hook)
+        return QueueDrainingService(queue, event_handling_service)
+    return QueueDrainingService(queue, event_handling_service, hook)

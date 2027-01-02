@@ -5,107 +5,115 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.models.events import Notice
-from domain.models.fees import FeeFormula
-from domain.models.grouping import FeePattern, PriceLine, Subject
-from domain.models.matching import ReasonCode
-from domain.models.proposals import (
+from domain.models.case_proposal import (
     MAX_QUOTES,
-    Cause,
-    Proposal,
-    Quote,
-    causes_for,
-    faults_of,
-    posts,
+    CaseCause,
+    CaseProposal,
+    NoticeQuote,
+    can_post,
+    list_causes_for_subject,
+    list_proposal_faults,
     read_proposal,
 )
+from domain.models.events import Notice
+from domain.models.exception_group import CaseSubject, FeePattern, FeePatternPrice
+from domain.models.fee_formula import FeeFormula
+from domain.models.payment_match import ExceptionReason
 
 DAY = date(2027, 1, 5)
 TEXT = "Dear customer,\n\nFrom 1 January the fee for EUR is 3.1% + 0.30.\nNothing else changes."
 NOTICE = Notice("N-12", date(2026, 12, 20), "New fee for EUR", TEXT)
 READ = {"N-12": NOTICE}
-QUOTE = Quote("N-12", "From 1 January the fee for EUR is 3.1% + 0.30.")
+QUOTE = NoticeQuote("N-12", "From 1 January the fee for EUR is 3.1% + 0.30.")
 
 NAMED = FeePattern(FeeFormula(310, 30), FeeFormula(290, 30))
-UNNAMED = FeePattern(None, None, (PriceLine(400, 10_000, 340, 320),))
+UNNAMED = FeePattern(None, None, (FeePatternPrice(400, 10_000, 340, 320),))
 
 
 def subject(
-    reason: ReasonCode, *, fee: FeePattern | None = None, sale_found: bool = False
-) -> Subject:
-    currency = "EUR" if reason is ReasonCode.FEE_MISMATCH else None
-    return Subject("w5", DAY, reason, currency, fee, sale_found)
+    reason: ExceptionReason, *, fee: FeePattern | None = None, sale_found: bool = False
+) -> CaseSubject:
+    currency = "EUR" if reason is ExceptionReason.FEE_MISMATCH else None
+    return CaseSubject("w5", DAY, reason, currency, fee, sale_found)
 
 
-NEW_FEE = subject(ReasonCode.FEE_MISMATCH, fee=NAMED)
-FOUND_SALE = subject(ReasonCode.GARBLED_REFERENCE, sale_found=True)
+NEW_FEE = subject(ExceptionReason.FEE_MISMATCH, fee=NAMED)
+FOUND_SALE = subject(ExceptionReason.GARBLED_REFERENCE, sale_found=True)
 
 
 @pytest.mark.parametrize(
     ("of", "causes"),
     [
-        pytest.param(NEW_FEE, {Cause.FEE_CHANGE, Cause.PROVIDER_ERROR}, id="fee-formula"),
+        pytest.param(NEW_FEE, {CaseCause.FEE_CHANGE, CaseCause.PROVIDER_ERROR}, id="fee-formula"),
         pytest.param(
-            subject(ReasonCode.FEE_MISMATCH, fee=UNNAMED),
-            {Cause.FEE_CHANGE, Cause.PROVIDER_ERROR},
+            subject(ExceptionReason.FEE_MISMATCH, fee=UNNAMED),
+            {CaseCause.FEE_CHANGE, CaseCause.PROVIDER_ERROR},
             id="several-fee-formulas",
         ),
-        pytest.param(subject(ReasonCode.FEE_MISMATCH), {Cause.PROVIDER_ERROR}, id="no-fee-formula"),
-        pytest.param(FOUND_SALE, {Cause.MISTYPED_REFERENCE, Cause.PROVIDER_ERROR}, id="sale-found"),
         pytest.param(
-            subject(ReasonCode.GARBLED_REFERENCE), {Cause.PROVIDER_ERROR}, id="no-sale-found"
+            subject(ExceptionReason.FEE_MISMATCH), {CaseCause.PROVIDER_ERROR}, id="no-fee-formula"
         ),
         pytest.param(
-            subject(ReasonCode.AMOUNT_MISMATCH),
-            {Cause.PROVIDER_ERROR, Cause.AMOUNT_WITHHELD},
+            FOUND_SALE, {CaseCause.MISTYPED_REFERENCE, CaseCause.PROVIDER_ERROR}, id="sale-found"
+        ),
+        pytest.param(
+            subject(ExceptionReason.GARBLED_REFERENCE),
+            {CaseCause.PROVIDER_ERROR},
+            id="no-sale-found",
+        ),
+        pytest.param(
+            subject(ExceptionReason.AMOUNT_MISMATCH),
+            {CaseCause.PROVIDER_ERROR, CaseCause.AMOUNT_WITHHELD},
             id="amount",
         ),
         pytest.param(
-            subject(ReasonCode.MISSING_IN_SETTLEMENT), {Cause.PAYOUT_DELAYED}, id="not-paid"
+            subject(ExceptionReason.MISSING_IN_SETTLEMENT),
+            {CaseCause.PAYOUT_DELAYED},
+            id="not-paid",
         ),
         *(
-            pytest.param(subject(reason), {Cause.PROVIDER_ERROR}, id=reason)
+            pytest.param(subject(reason), {CaseCause.PROVIDER_ERROR}, id=reason)
             for reason in (
-                ReasonCode.MISSING_IN_LEDGER,
-                ReasonCode.DUPLICATE_CAPTURE,
-                ReasonCode.DUPLICATE_ROW,
-                ReasonCode.CURRENCY_MISMATCH,
+                ExceptionReason.MISSING_IN_LEDGER,
+                ExceptionReason.DUPLICATE_CAPTURE,
+                ExceptionReason.DUPLICATE_ROW,
+                ExceptionReason.CURRENCY_MISMATCH,
             )
         ),
     ],
 )
-def test_the_causes_that_a_case_can_have(of: Subject, causes: set[Cause]) -> None:
-    allowed = causes_for(of)
+def test_the_causes_that_a_case_can_have(of: CaseSubject, causes: set[CaseCause]) -> None:
+    allowed = list_causes_for_subject(of)
 
-    assert set(allowed) == causes | {Cause.UNEXPLAINED}
+    assert set(allowed) == causes | {CaseCause.UNEXPLAINED}
     assert len(allowed) == len(set(allowed))
-    for cause in Cause:
-        faults = faults_of(Proposal(cause, (QUOTE,)), of, READ)
+    for cause in CaseCause:
+        faults = list_proposal_faults(CaseProposal(cause, (QUOTE,)), of, READ)
         assert (faults == ()) == (cause in allowed)
 
 
 def test_only_two_causes_post_something() -> None:
-    assert {cause for cause in Cause if posts(cause)} == {
-        Cause.FEE_CHANGE,
-        Cause.MISTYPED_REFERENCE,
+    assert {cause for cause in CaseCause if can_post(cause)} == {
+        CaseCause.FEE_CHANGE,
+        CaseCause.MISTYPED_REFERENCE,
     }
 
 
 @pytest.mark.parametrize(
     ("cause", "of", "needs_notice"),
     [
-        (Cause.FEE_CHANGE, NEW_FEE, True),
-        (Cause.MISTYPED_REFERENCE, FOUND_SALE, False),
-        (Cause.PROVIDER_ERROR, NEW_FEE, True),
-        (Cause.PAYOUT_DELAYED, subject(ReasonCode.MISSING_IN_SETTLEMENT), True),
-        (Cause.AMOUNT_WITHHELD, subject(ReasonCode.AMOUNT_MISMATCH), True),
-        (Cause.UNEXPLAINED, NEW_FEE, False),
+        (CaseCause.FEE_CHANGE, NEW_FEE, True),
+        (CaseCause.MISTYPED_REFERENCE, FOUND_SALE, False),
+        (CaseCause.PROVIDER_ERROR, NEW_FEE, True),
+        (CaseCause.PAYOUT_DELAYED, subject(ExceptionReason.MISSING_IN_SETTLEMENT), True),
+        (CaseCause.AMOUNT_WITHHELD, subject(ExceptionReason.AMOUNT_MISMATCH), True),
+        (CaseCause.UNEXPLAINED, NEW_FEE, False),
     ],
 )
 def test_a_cause_that_the_provider_has_to_tell_needs_a_notice(
-    cause: Cause, of: Subject, needs_notice: bool
+    cause: CaseCause, of: CaseSubject, needs_notice: bool
 ) -> None:
-    faults = faults_of(Proposal(cause, ()), of, READ)
+    faults = list_proposal_faults(CaseProposal(cause, ()), of, READ)
 
     assert faults == ((f"{cause} needs a quote from a notice",) if needs_notice else ())
 
@@ -134,7 +142,9 @@ def test_a_cause_that_the_provider_has_to_tell_needs_a_notice(
     ],
 )
 def test_a_quote_is_in_its_notice_word_for_word(quote: str, passes: bool) -> None:
-    faults = faults_of(Proposal(Cause.FEE_CHANGE, (Quote("N-12", quote),)), NEW_FEE, READ)
+    faults = list_proposal_faults(
+        CaseProposal(CaseCause.FEE_CHANGE, (NoticeQuote("N-12", quote),)), NEW_FEE, READ
+    )
 
     assert (faults == ()) == passes
 
@@ -179,7 +189,9 @@ FEE = "The fee is now 3.1% + 0.30."
 def test_a_quote_is_not_cut_inside_a_word_or_a_number(text: str, quote: str) -> None:
     read = {"N-1": Notice("N-1", DAY, "Fee", text)}
 
-    faults = faults_of(Proposal(Cause.FEE_CHANGE, (Quote("N-1", quote),)), NEW_FEE, read)
+    faults = list_proposal_faults(
+        CaseProposal(CaseCause.FEE_CHANGE, (NoticeQuote("N-1", quote),)), NEW_FEE, read
+    )
 
     assert quote in text
     assert faults == (
@@ -214,7 +226,12 @@ def test_a_quote_is_not_cut_inside_a_word_or_a_number(text: str, quote: str) -> 
 def test_a_quote_that_is_whole_in_one_place_passes(text: str, quote: str) -> None:
     read = {"N-1": Notice("N-1", DAY, "Fee", text)}
 
-    assert faults_of(Proposal(Cause.FEE_CHANGE, (Quote("N-1", quote),)), NEW_FEE, read) == ()
+    assert (
+        list_proposal_faults(
+            CaseProposal(CaseCause.FEE_CHANGE, (NoticeQuote("N-1", quote),)), NEW_FEE, read
+        )
+        == ()
+    )
 
 
 @pytest.mark.parametrize(
@@ -228,32 +245,34 @@ def test_a_quote_that_is_whole_in_one_place_passes(text: str, quote: str) -> Non
 def test_a_quote_has_300_characters_at_most(text: str, passes: bool) -> None:
     read = {"N-1": Notice("N-1", DAY, "Long", text)}
 
-    faults = faults_of(Proposal(Cause.FEE_CHANGE, (Quote("N-1", text),)), NEW_FEE, read)
+    faults = list_proposal_faults(
+        CaseProposal(CaseCause.FEE_CHANGE, (NoticeQuote("N-1", text),)), NEW_FEE, read
+    )
 
     assert faults == (() if passes else ("quote 1 has 301 characters, and 10 to 300 are allowed",))
 
 
 def test_a_notice_counts_only_if_it_was_read() -> None:
-    proposal = Proposal(Cause.FEE_CHANGE, (QUOTE,))
+    proposal = CaseProposal(CaseCause.FEE_CHANGE, (QUOTE,))
 
-    assert faults_of(proposal, NEW_FEE, {}) == (
+    assert list_proposal_faults(proposal, NEW_FEE, {}) == (
         "quote 1 is from notice 'N-12', which was not read in this case",
     )
-    assert faults_of(proposal, NEW_FEE, {"N-1": Notice("N-1", DAY, "Other", TEXT)}) != ()
+    assert list_proposal_faults(proposal, NEW_FEE, {"N-1": Notice("N-1", DAY, "Other", TEXT)}) != ()
 
 
 def test_a_cause_without_a_notice_still_has_to_quote_correctly() -> None:
-    wrong = Quote("N-12", "the fee for EUR is 3.2% + 0.30.")
+    wrong = NoticeQuote("N-12", "the fee for EUR is 3.2% + 0.30.")
 
-    for cause, of in ((Cause.UNEXPLAINED, NEW_FEE), (Cause.MISTYPED_REFERENCE, FOUND_SALE)):
-        assert faults_of(Proposal(cause, (QUOTE,)), of, READ) == ()
-        assert faults_of(Proposal(cause, (wrong,)), of, READ) != ()
+    for cause, of in ((CaseCause.UNEXPLAINED, NEW_FEE), (CaseCause.MISTYPED_REFERENCE, FOUND_SALE)):
+        assert list_proposal_faults(CaseProposal(cause, (QUOTE,)), of, READ) == ()
+        assert list_proposal_faults(CaseProposal(cause, (wrong,)), of, READ) != ()
 
 
 def test_every_fault_is_named_at_once() -> None:
-    quotes = (QUOTE, Quote("N-12", "3.2%"), Quote("N-99", QUOTE.text))
+    quotes = (QUOTE, NoticeQuote("N-12", "3.2%"), NoticeQuote("N-99", QUOTE.text))
 
-    assert faults_of(Proposal(Cause.PAYOUT_DELAYED, quotes), NEW_FEE, READ) == (
+    assert list_proposal_faults(CaseProposal(CaseCause.PAYOUT_DELAYED, quotes), NEW_FEE, READ) == (
         "payout_delayed is not possible for this case, only fee_change, provider_error, "
         "unexplained",
         "quote 2 has 4 characters, and 10 to 300 are allowed",
@@ -265,9 +284,9 @@ def test_every_fault_is_named_at_once() -> None:
 def test_a_fault_repeats_no_content_and_can_be_shown_and_stored() -> None:
     # The model may put anything into the ID, such as a notice, or what hides a line in a terminal.
     ids = [TEXT * 100, "\x1b[2K", "\ud800", "\u202e"]
-    quotes = tuple(Quote(notice_id, TEXT * 10) for notice_id in ids)
+    quotes = tuple(NoticeQuote(notice_id, TEXT * 10) for notice_id in ids)
 
-    faults = faults_of(Proposal(Cause.FEE_CHANGE, quotes), NEW_FEE, READ)
+    faults = list_proposal_faults(CaseProposal(CaseCause.FEE_CHANGE, quotes), NEW_FEE, READ)
 
     assert len(faults) == 8
     for fault in faults:
@@ -281,11 +300,11 @@ def quoted(**changes: Any) -> dict[str, Any]:
 
 
 def test_a_proposal_is_read() -> None:
-    assert read_proposal({"cause": "fee_change", "evidence": [quoted()]}) == Proposal(
-        Cause.FEE_CHANGE, (QUOTE,)
+    assert read_proposal({"cause": "fee_change", "evidence": [quoted()]}) == CaseProposal(
+        CaseCause.FEE_CHANGE, (QUOTE,)
     )
-    assert read_proposal({"evidence": [], "cause": "unexplained"}) == Proposal(
-        Cause.UNEXPLAINED, ()
+    assert read_proposal({"evidence": [], "cause": "unexplained"}) == CaseProposal(
+        CaseCause.UNEXPLAINED, ()
     )
 
 
@@ -294,7 +313,7 @@ def test_a_quote_is_kept_on_one_line() -> None:
 
     proposal = read_proposal({"cause": "fee_change", "evidence": [quoted(text=text)]})
 
-    assert proposal == Proposal(Cause.FEE_CHANGE, (QUOTE,))
+    assert proposal == CaseProposal(CaseCause.FEE_CHANGE, (QUOTE,))
 
 
 def nested(depth: int) -> list[Any]:
@@ -416,7 +435,7 @@ _quotes = _object(
     notice_id=st.just("N-12") | _any_json, text=st.sampled_from([QUOTE.text, TEXT]) | _any_json
 )
 _proposals = _object(
-    cause=st.sampled_from(Cause).map(str) | _any_json,
+    cause=st.sampled_from(CaseCause).map(str) | _any_json,
     evidence=st.lists(_quotes | _any_json, max_size=3) | _any_json,
 )
 
@@ -430,7 +449,7 @@ def test_whatever_a_model_writes_gives_a_proposal_or_a_reason(value: object) -> 
     else:
         assert isinstance(value, dict)
         assert value.keys() == {"cause", "evidence"}
-        texts = faults_of(proposal, NEW_FEE, READ)
+        texts = list_proposal_faults(proposal, NEW_FEE, READ)
     for text in texts:
         assert 0 < len(text) < 200
         assert text.isprintable()

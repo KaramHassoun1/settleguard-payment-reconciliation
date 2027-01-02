@@ -10,22 +10,22 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.models.events import PaymentCaptured, SettlementRow
-from domain.models.fees import FeeFormula
-from domain.models.grouping import (
+from domain.models.events import PaymentCapturedEvent, SettlementRow
+from domain.models.exception_group import (
     MAX_CURRENCIES,
     MAX_FORMULAS,
+    CaseMember,
+    CaseSubject,
+    CaseTotals,
+    ExceptionFinding,
+    ExceptionGroup,
     FeePattern,
-    Finding,
-    Group,
-    Member,
-    PriceLine,
-    Subject,
-    Totals,
-    group,
+    FeePatternPrice,
+    group_exceptions,
 )
-from domain.models.matching import ReasonCode, ReconException
-from domain.models.refs import make_ref
+from domain.models.fee_formula import FeeFormula
+from domain.models.payment_match import ExceptionReason, ReconciliationException
+from domain.models.payment_ref import make_ref
 
 DAY = date(2027, 1, 5)
 NEW = FeeFormula(310, 30)
@@ -35,19 +35,25 @@ AMOUNTS = random.Random(1).sample(range(1_000, 300_000), 5_000)
 
 
 def finding(
-    reason: ReasonCode,
-    capture: PaymentCaptured | None,
+    reason: ExceptionReason,
+    capture: PaymentCapturedEvent | None,
     row: SettlementRow | None,
     *,
     settled: bool = False,
-    sale: str | None = None,
-) -> Finding:
-    exception = ReconException("w5", reason, tuple(e.evidence for e in (capture, row) if e))
-    return Finding(exception.exception_id, exception, capture, row, settled, sale)
+    payment_ref: str | None = None,
+) -> ExceptionFinding:
+    exception = ReconciliationException(
+        "w5", reason, tuple(e.evidence for e in (capture, row) if e)
+    )
+    return ExceptionFinding(exception.exception_id, exception, capture, row, settled, payment_ref)
 
 
-def capture(number: int, amount: int, expected_fee: int, currency: str = "EUR") -> PaymentCaptured:
-    return PaymentCaptured(f"c{number}", "w5", make_ref(number), amount, currency, expected_fee)
+def capture(
+    number: int, amount: int, expected_fee: int, currency: str = "EUR"
+) -> PaymentCapturedEvent:
+    return PaymentCapturedEvent(
+        f"c{number}", "w5", make_ref(number), amount, currency, expected_fee
+    )
 
 
 def row(number: int, gross: int, fee: int, currency: str = "EUR") -> SettlementRow:
@@ -56,9 +62,9 @@ def row(number: int, gross: int, fee: int, currency: str = "EUR") -> SettlementR
 
 def fee_finding(
     number: int, amount: int, charged: int, expected: int, currency: str = "EUR"
-) -> Finding:
+) -> ExceptionFinding:
     return finding(
-        ReasonCode.FEE_MISMATCH,
+        ExceptionReason.FEE_MISMATCH,
         capture(number, amount, expected, currency),
         row(number, amount, charged, currency),
     )
@@ -71,55 +77,55 @@ def fee_findings(
     start: int = 0,
     expected: FeeFormula = USUAL,
     currency: str = "EUR",
-) -> list[Finding]:
+) -> list[ExceptionFinding]:
     """`start` keeps the sales of two calls apart."""
     return [
         fee_finding(
             number,
             AMOUNTS[number],
-            charged.fee_of(AMOUNTS[number]),
-            expected.fee_of(AMOUNTS[number]),
+            charged.calculate_fee(AMOUNTS[number]),
+            expected.calculate_fee(AMOUNTS[number]),
             currency,
         )
         for number in range(start, start + count)
     ]
 
 
-def single_price(count: int) -> list[Finding]:
+def single_price(count: int) -> list[ExceptionFinding]:
     return [fee_finding(number, 10_000, 340, 320) for number in range(count)]
 
 
-def groups_of(findings: Sequence[Finding], *known: FeePattern) -> list[Group]:
-    return group("w5", DAY, findings, {"EUR": known})
+def groups_of(findings: Sequence[ExceptionFinding], *known: FeePattern) -> list[ExceptionGroup]:
+    return group_exceptions("w5", DAY, findings, {"EUR": known})
 
 
-def ids(findings: Sequence[Finding]) -> list[str]:
+def ids(findings: Sequence[ExceptionFinding]) -> list[str]:
     return sorted(found.exception_id for found in findings)
 
 
-def member_ids(found: Group) -> list[str]:
+def member_ids(found: ExceptionGroup) -> list[str]:
     return [member.exception_id for member in found.members]
 
 
 def test_the_example_of_the_design() -> None:
     findings = fee_findings(NEW, 400)
 
-    [found] = group("w5", DAY, findings, known={})
+    [found] = group_exceptions("w5", DAY, findings, known={})
 
-    assert found.subject == Subject(
-        "w5", DAY, ReasonCode.FEE_MISMATCH, "EUR", FeePattern(NEW, USUAL)
+    assert found.subject == CaseSubject(
+        "w5", DAY, ExceptionReason.FEE_MISMATCH, "EUR", FeePattern(NEW, USUAL)
     )
     assert member_ids(found) == ids(findings)
     assert len(found.members) == 400
     sold = sum(AMOUNTS[:400])
     assert found.totals == (
-        Totals(
+        CaseTotals(
             currency="EUR",
             payments=400,
             sold_minor=sold,
             claimed_minor=sold,
-            charged_minor=sum(map(NEW.fee_of, AMOUNTS[:400])),
-            expected_minor=sum(map(USUAL.fee_of, AMOUNTS[:400])),
+            charged_minor=sum(map(NEW.calculate_fee, AMOUNTS[:400])),
+            expected_minor=sum(map(USUAL.calculate_fee, AMOUNTS[:400])),
         ),
     )
 
@@ -127,8 +133,8 @@ def test_the_example_of_the_design() -> None:
 def test_one_price_shows_itself_and_no_formula() -> None:
     [found] = groups_of(single_price(400))
 
-    assert found.subject.fee == FeePattern(None, None, (PriceLine(400, 10_000, 340, 320),))
-    assert found.totals == (Totals("EUR", 400, 4_000_000, 4_000_000, 136_000, 128_000),)
+    assert found.subject.fee == FeePattern(None, None, (FeePatternPrice(400, 10_000, 340, 320),))
+    assert found.totals == (CaseTotals("EUR", 400, 4_000_000, 4_000_000, 136_000, 128_000),)
 
 
 def test_the_ten_most_frequent_prices_are_shown() -> None:
@@ -193,7 +199,7 @@ def test_each_currency_is_searched_by_itself() -> None:
 def test_groups_are_sorted_by_reason_currency_and_formula() -> None:
     lower = FeeFormula(100, 5)
     runs = [
-        [finding(ReasonCode.AMOUNT_MISMATCH, None, row(500, 1_000, 61))],
+        [finding(ExceptionReason.AMOUNT_MISMATCH, None, row(500, 1_000, 61))],
         fee_findings(lower, 40),
         fee_findings(NEW, 100, start=40),
         [fee_finding(number, 10_000, 777, 320) for number in range(200, 230)],  # no single formula
@@ -232,7 +238,7 @@ def test_one_more_exception_joins_a_formula_that_is_known() -> None:
 
 
 def test_a_known_pattern_without_a_formula_changes_nothing() -> None:
-    unnamed = FeePattern(None, None, (PriceLine(400, 10_000, 340, 320),))
+    unnamed = FeePattern(None, None, (FeePatternPrice(400, 10_000, 340, 320),))
 
     assert groups_of(single_price(400), unnamed) == groups_of(single_price(400))
     assert groups_of(single_price(9), unnamed) == groups_of(single_price(9))
@@ -255,7 +261,7 @@ FREE = FeeFormula(0, 0)
 SMALL = FeeFormula(0, 30)
 
 
-def small_sale(amount: int, charged: int) -> Finding:
+def small_sale(amount: int, charged: int) -> ExceptionFinding:
     return fee_finding(1, amount, charged, 10)
 
 
@@ -267,7 +273,9 @@ def small_sale(amount: int, charged: int) -> Finding:
         pytest.param(small_sale(30, 30), SMALL, id="all-of-it"),
     ],
 )
-def test_what_can_be_settled_joins_its_formula(settleable: Finding, formula: FeeFormula) -> None:
+def test_what_can_be_settled_joins_its_formula(
+    settleable: ExceptionFinding, formula: FeeFormula
+) -> None:
     known = FeePattern(formula, None)
 
     [found] = groups_of([settleable], known)
@@ -283,7 +291,7 @@ def test_what_can_be_settled_joins_its_formula(settleable: Finding, formula: Fee
         pytest.param(small_sale(1_000, -1), FeeFormula(0, -1), id="below-0"),
         pytest.param(
             finding(
-                ReasonCode.FEE_MISMATCH,
+                ExceptionReason.FEE_MISMATCH,
                 capture(1, 1_000, 59),
                 replace(row(1, 1_000, 61), net_minor=900),
             ),
@@ -291,18 +299,20 @@ def test_what_can_be_settled_joins_its_formula(settleable: Finding, formula: Fee
             id="does-not-add-up",
         ),
         pytest.param(
-            finding(ReasonCode.FEE_MISMATCH, None, row(1, 1_000, 61)), NEW, id="no-capture"
+            finding(ExceptionReason.FEE_MISMATCH, None, row(1, 1_000, 61)), NEW, id="no-capture"
         ),
         pytest.param(
-            finding(ReasonCode.FEE_MISMATCH, capture(1, 1_000, 59), None), NEW, id="no-row"
+            finding(ExceptionReason.FEE_MISMATCH, capture(1, 1_000, 59), None), NEW, id="no-row"
         ),
     ],
 )
-def test_what_cannot_be_settled_has_no_pattern(stuck: Finding, formula: FeeFormula) -> None:
+def test_what_cannot_be_settled_has_no_pattern(
+    stuck: ExceptionFinding, formula: FeeFormula
+) -> None:
     # Although the formula is known, and would fit.
     [found] = groups_of([stuck], FeePattern(formula, None))
 
-    assert found.subject == Subject("w5", DAY, ReasonCode.FEE_MISMATCH, "EUR")
+    assert found.subject == CaseSubject("w5", DAY, ExceptionReason.FEE_MISMATCH, "EUR")
     assert len(found.members) == 1
 
 
@@ -322,9 +332,9 @@ FORMULAS = [FeeFormula(100 + 40 * step, 10 * step) for step in range(MAX_FORMULA
 SIZES = [round(10 * 1.4**step) for step in range(MAX_FORMULAS + 1)]
 
 
-def many_formulas() -> list[Finding]:
+def many_formulas() -> list[ExceptionFinding]:
     """One more than are kept, the one with the fewest sales first."""
-    findings: list[Finding] = []
+    findings: list[ExceptionFinding] = []
     for formula, size in zip(FORMULAS, SIZES, strict=False):
         findings += fee_findings(formula, size, start=len(findings), expected=FeeFormula(0, 1))
     return findings
@@ -367,32 +377,34 @@ def test_known_formulas_count_towards_the_ten(known: list[FeeFormula], searched:
 
 def test_garbled_references_with_and_without_a_sale_are_apart() -> None:
     rows = [row(number, 1_000, 59) for number in range(4)]
-    reason = ReasonCode.GARBLED_REFERENCE
-    with_sale = [finding(reason, None, one, sale=make_ref(77)) for one in rows[:2]]
+    reason = ExceptionReason.GARBLED_REFERENCE
+    with_sale = [finding(reason, None, one, payment_ref=make_ref(77)) for one in rows[:2]]
     without = [finding(reason, None, one) for one in rows[2:]]
 
     found = groups_of([*without, *with_sale])
 
     assert [(one.subject, one.members) for one in found] == [
         (
-            Subject("w5", DAY, reason, sale_found=True),
-            tuple(Member(exception_id, make_ref(77)) for exception_id in ids(with_sale)),
+            CaseSubject("w5", DAY, reason, sale_found=True),
+            tuple(CaseMember(exception_id, make_ref(77)) for exception_id in ids(with_sale)),
         ),
-        (Subject("w5", DAY, reason), tuple(Member(one) for one in ids(without))),
+        (CaseSubject("w5", DAY, reason), tuple(CaseMember(one) for one in ids(without))),
     ]
 
 
-OTHER_REASONS = sorted(set(ReasonCode) - {ReasonCode.FEE_MISMATCH, ReasonCode.GARBLED_REFERENCE})
+OTHER_REASONS = sorted(
+    set(ExceptionReason) - {ExceptionReason.FEE_MISMATCH, ExceptionReason.GARBLED_REFERENCE}
+)
 
 
 def test_a_garbled_reference_whose_sale_is_settled_by_now_has_no_sale() -> None:
-    reason = ReasonCode.GARBLED_REFERENCE
-    settled = finding(reason, None, row(1, 1_000, 59), settled=True, sale=make_ref(77))
+    reason = ExceptionReason.GARBLED_REFERENCE
+    settled = finding(reason, None, row(1, 1_000, 59), settled=True, payment_ref=make_ref(77))
 
     [found] = groups_of([settled])
 
-    assert found.subject == Subject("w5", DAY, reason)
-    assert found.members == (Member(settled.exception_id),)
+    assert found.subject == CaseSubject("w5", DAY, reason)
+    assert found.members == (CaseMember(settled.exception_id),)
 
 
 def test_any_other_reason_is_one_group() -> None:
@@ -403,7 +415,7 @@ def test_any_other_reason_is_one_group() -> None:
 
     found = groups_of(findings[::-1])
 
-    assert [one.subject for one in found] == [Subject("w5", DAY, one) for one in OTHER_REASONS]
+    assert [one.subject for one in found] == [CaseSubject("w5", DAY, one) for one in OTHER_REASONS]
     assert [member_ids(one) for one in found] == [
         ids(findings[2 * number : 2 * number + 2]) for number in range(len(OTHER_REASONS))
     ]
@@ -420,41 +432,41 @@ def test_a_member_has_the_id_that_it_was_found_by() -> None:
 
 def test_an_exception_of_another_window_is_refused() -> None:
     with pytest.raises(ValueError, match="w5"):
-        group("w6", DAY, single_price(1), known={})
+        group_exceptions("w6", DAY, single_price(1), known={})
 
 
 def test_nothing_gives_no_groups() -> None:
-    assert group("w5", DAY, [], known={"EUR": [FeePattern(NEW, USUAL)]}) == []
+    assert group_exceptions("w5", DAY, [], known={"EUR": [FeePattern(NEW, USUAL)]}) == []
 
 
 def totals_of(
-    reason: ReasonCode, *facts: tuple[PaymentCaptured | None, SettlementRow | None]
-) -> tuple[Totals, ...]:
+    reason: ExceptionReason, *facts: tuple[PaymentCapturedEvent | None, SettlementRow | None]
+) -> tuple[CaseTotals, ...]:
     [found] = groups_of([finding(reason, *one) for one in facts])
     return found.totals
 
 
 def test_a_sale_counts_in_its_currency_and_a_claim_in_its_own() -> None:
     assert totals_of(
-        ReasonCode.CURRENCY_MISMATCH,
+        ExceptionReason.CURRENCY_MISMATCH,
         (capture(1, 1_000, 59, "EUR"), row(1, 1_100, 61, "USD")),
         (capture(2, 2_000, 88, "EUR"), row(2, 2_200, 90, "USD")),
         (capture(3, 4_000, 99, "USD"), row(3, 4_400, 95, "GBP")),
     ) == (
-        Totals("USD", 3, 4_000, 3_300, 151, 99),
-        Totals("EUR", 2, 3_000, 0, 0, 147),
-        Totals("GBP", 1, 0, 4_400, 95, 0),
+        CaseTotals("USD", 3, 4_000, 3_300, 151, 99),
+        CaseTotals("EUR", 2, 3_000, 0, 0, 147),
+        CaseTotals("GBP", 1, 0, 4_400, 95, 0),
     )
 
 
 def test_what_is_missing_adds_nothing() -> None:
     assert totals_of(
-        ReasonCode.DUPLICATE_ROW,
+        ExceptionReason.DUPLICATE_ROW,
         (capture(1, 1_000, 59), None),
         (None, row(2, 2_000, 88)),
         (capture(3, 4_000, 99), row(3, 4_000, 100)),
         (None, None),
-    ) == (Totals("EUR", 3, 5_000, 6_000, 188, 158),)
+    ) == (CaseTotals("EUR", 3, 5_000, 6_000, 188, 158),)
 
 
 def test_a_sale_that_several_exceptions_name_adds_up_once() -> None:
@@ -462,8 +474,8 @@ def test_a_sale_that_several_exceptions_name_adds_up_once() -> None:
     sale = capture(1, 1_000, 59)
     second, third = (replace(row(1, 1_000, 59), event_id=event_id) for event_id in ("r2", "r3"))
 
-    assert totals_of(ReasonCode.DUPLICATE_ROW, (sale, second), (sale, third)) == (
-        Totals("EUR", 2, 1_000, 2_000, 118, 59),
+    assert totals_of(ExceptionReason.DUPLICATE_ROW, (sale, second), (sale, third)) == (
+        CaseTotals("EUR", 2, 1_000, 2_000, 118, 59),
     )
 
 
@@ -471,7 +483,7 @@ def test_totals_are_kept_for_the_currencies_with_the_most_payments() -> None:
     codes = ["".join(letters) for letters in product(ascii_uppercase, repeat=3)]
     currencies = [*codes[: MAX_CURRENCIES + 20], "ZZZ", "ZZZ"]
     findings = [
-        finding(ReasonCode.MISSING_IN_LEDGER, None, row(number, 1_000, 59, currency))
+        finding(ExceptionReason.MISSING_IN_LEDGER, None, row(number, 1_000, 59, currency))
         for number, currency in enumerate(currencies)
     ]
 
@@ -485,18 +497,18 @@ def test_totals_are_kept_for_the_currencies_with_the_most_payments() -> None:
 
 
 # Reasons with more than one group, so they come up more often.
-_DIVIDED = [ReasonCode.FEE_MISMATCH, ReasonCode.GARBLED_REFERENCE]
+_DIVIDED = [ExceptionReason.FEE_MISMATCH, ExceptionReason.GARBLED_REFERENCE]
 
 
 @st.composite
-def _findings(draw: st.DrawFn) -> list[Finding]:
+def _findings(draw: st.DrawFn) -> list[ExceptionFinding]:
     """Some runs of similar exceptions, a few of them long enough for a fee formula."""
     runs = draw(
         st.lists(
             st.tuples(
                 st.sampled_from([NEW, FeeFormula(100, 5), None]),
                 st.sampled_from(["EUR", "USD"]),
-                st.sampled_from([*ReasonCode, *_DIVIDED * 3]),
+                st.sampled_from([*ExceptionReason, *_DIVIDED * 3]),
                 st.integers(1, 25),
                 st.booleans(),  # one price, or widely varying ones
                 st.sampled_from([False, False, True]),  # settled by now
@@ -505,16 +517,18 @@ def _findings(draw: st.DrawFn) -> list[Finding]:
             max_size=5,
         )
     )
-    findings: list[Finding] = []
+    findings: list[ExceptionFinding] = []
     for formula, currency, reason, count, one_price, settled, has_sale in runs:
         for number in range(len(findings), len(findings) + count):
             amount = 10_000 if one_price else AMOUNTS[number]
-            fee = formula.fee_of(amount) if formula else draw(st.integers(-5, 60))
-            sale = capture(number, amount, USUAL.fee_of(amount), currency)
+            fee = formula.calculate_fee(amount) if formula else draw(st.integers(-5, 60))
+            sale = capture(number, amount, USUAL.calculate_fee(amount), currency)
             claim = row(number, amount, fee, currency)
-            if reason is ReasonCode.GARBLED_REFERENCE:
+            if reason is ExceptionReason.GARBLED_REFERENCE:
                 found_sale = make_ref(number + 1) if has_sale else None
-                findings.append(finding(reason, None, claim, settled=settled, sale=found_sale))
+                findings.append(
+                    finding(reason, None, claim, settled=settled, payment_ref=found_sale)
+                )
             else:
                 findings.append(finding(reason, sale, claim, settled=settled))
     return findings
@@ -522,7 +536,7 @@ def _findings(draw: st.DrawFn) -> list[Finding]:
 
 @given(_findings(), st.booleans(), st.randoms(use_true_random=False))
 def test_the_order_changes_nothing_and_every_finding_is_in_one_group(
-    findings: list[Finding], is_known: bool, rng: random.Random
+    findings: list[ExceptionFinding], is_known: bool, rng: random.Random
 ) -> None:
     known = [FeePattern(NEW, USUAL)] if is_known else []
     shuffled = findings.copy()
@@ -542,4 +556,6 @@ def test_the_order_changes_nothing_and_every_finding_is_in_one_group(
         # Only what an approval could settle has a pattern or a sale.
         if one.subject.fee or one.subject.sale_found:
             assert settled.isdisjoint(member_ids(one))
-        assert {member.sale is not None for member in one.members} == {one.subject.sale_found}
+        assert {member.payment_ref is not None for member in one.members} == {
+            one.subject.sale_found
+        }

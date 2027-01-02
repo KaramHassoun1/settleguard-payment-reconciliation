@@ -40,7 +40,7 @@ class BatchResponse(TypedDict):
     batchItemFailures: list[BatchItemFailure]
 
 
-def handle_each(
+def handle_messages(
     event: SqsEvent,
     handle: Callable[[SqsRecord], Counter[str]],
     outcomes: Iterable[str],

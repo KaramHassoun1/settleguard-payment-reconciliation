@@ -1,8 +1,8 @@
 import pytest
 
+from domain.models.amount_text import format_amount, format_fee_formula
 from domain.models.events import CURRENCIES
-from domain.models.fees import FeeFormula
-from domain.models.money import amount_text, formula_text
+from domain.models.fee_formula import FeeFormula
 
 
 @pytest.mark.parametrize(
@@ -22,12 +22,12 @@ from domain.models.money import amount_text, formula_text
     ],
 )
 def test_an_amount_is_written_as_its_currency_is(minor: int, currency: str, text: str) -> None:
-    assert amount_text(minor, currency) == text
+    assert format_amount(minor, currency) == text
 
 
 @pytest.mark.parametrize("currency", sorted(CURRENCIES))
 def test_the_decimals_of_every_currency_of_our_books_are_known(currency: str) -> None:
-    assert "minor units" not in amount_text(1, currency)
+    assert "minor units" not in format_amount(1, currency)
 
 
 @pytest.mark.parametrize(
@@ -46,4 +46,4 @@ def test_the_decimals_of_every_currency_of_our_books_are_known(currency: str) ->
 def test_a_formula_is_written_as_percentage_and_fixed_part(
     formula: FeeFormula, currency: str, text: str
 ) -> None:
-    assert formula_text(formula, currency) == text
+    assert format_fee_formula(formula, currency) == text

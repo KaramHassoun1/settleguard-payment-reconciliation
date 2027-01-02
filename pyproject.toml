@@ -103,7 +103,7 @@ source_modules = ["synthetic"]
 forbidden_modules = ["domain.ports", "domain.services"]
 
 # Handlers are handed what they work on. The exceptions are the wiring modules, which may import
-# any adapter, and the handler of split_files. Its exception is there for `created_names`, which
+# any adapter, and split_files.py. Its exception is there for `list_created_file_names`, which
 # reads the message format of S3, but covers that whole module.
 [[tool.importlinter.contracts]]
 name = "Only wiring chooses adapters"
@@ -115,7 +115,7 @@ ignored_imports = [
     "handlers.lambdas.*.wiring -> external.**",
     "handlers.bench.wiring -> external.**",
     "handlers.aws_check.stack -> external.**",
-    "handlers.lambdas.split_files.handler -> external.s3.adapters.files",
+    "handlers.lambdas.split_files.split_files -> external.s3.adapters.file_s3_adapter",
 ]
 
 # Each function changes for its own reasons, so none imports another. What they share is in

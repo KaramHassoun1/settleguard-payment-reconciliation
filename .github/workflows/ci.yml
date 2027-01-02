@@ -110,5 +110,5 @@ jobs:
         run: |
           uv run --isolated --no-project --with dist/*.whl \
             python -c "import handlers.aws_check.command, handlers.bench.command, \
-              handlers.lambdas.split_files.handler, handlers.lambdas.record_events.handler, \
-              handlers.lambdas.post_parts.handler"
+              handlers.lambdas.split_files.split_files, handlers.lambdas.record_events.record_events, \
+              handlers.lambdas.post_parts.post_parts"

@@ -4,7 +4,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.models.refs import is_valid_ref, make_ref, similar_refs
+from domain.models.payment_ref import is_valid_ref, list_similar_refs, make_ref
 
 # Where a reference has a digit, and where the next character is one too.
 DIGITS = [*range(4, 14), 15, 16]
@@ -83,12 +83,12 @@ def garblings(text: str) -> set[str]:
 @given(st.integers(0, 9_999_999_999))
 def test_the_original_is_similar_to_each_of_its_garblings(number: int) -> None:
     ref = make_ref(number)
-    assert [garbled for garbled in garblings(ref) if ref not in similar_refs(garbled)] == []
+    assert [garbled for garbled in garblings(ref) if ref not in list_similar_refs(garbled)] == []
 
 
 @given(st.from_regex(r"PAY-[0-9]{10}-[0-9]{2}", fullmatch=True))
 def test_only_valid_references_are_similar_and_they_are_sorted(text: str) -> None:
-    assert similar_refs(text) == tuple(sorted(filter(is_valid_ref, garblings(text))))
+    assert list_similar_refs(text) == tuple(sorted(filter(is_valid_ref, garblings(text))))
 
 
 @pytest.mark.parametrize(
@@ -107,12 +107,12 @@ def test_only_valid_references_are_similar_and_they_are_sorted(text: str) -> Non
     ],
 )
 def test_similar_references_of_a_text(text: str, similar: list[str]) -> None:
-    assert similar_refs(text) == tuple(similar)
+    assert list_similar_refs(text) == tuple(similar)
 
 
 @given(st.integers(0, 9_999_999_999))
 def test_a_valid_reference_is_similar_to_nothing_not_even_to_itself(number: int) -> None:
-    assert similar_refs(make_ref(number)) == ()
+    assert list_similar_refs(make_ref(number)) == ()
 
 
 @pytest.mark.parametrize(
@@ -129,4 +129,4 @@ def test_a_valid_reference_is_similar_to_nothing_not_even_to_itself(number: int)
     ],
 )
 def test_a_text_of_another_form_is_similar_to_nothing(text: str) -> None:
-    assert similar_refs(text) == ()
+    assert list_similar_refs(text) == ()

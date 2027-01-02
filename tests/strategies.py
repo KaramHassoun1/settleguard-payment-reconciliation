@@ -5,8 +5,14 @@ from itertools import chain
 
 from hypothesis import strategies as st
 
-from domain.models.events import DayStarted, Event, PaymentCaptured, SettlementRow, WindowClosed
-from domain.models.refs import make_ref
+from domain.models.events import (
+    DayStartedEvent,
+    Event,
+    PaymentCapturedEvent,
+    SettlementRow,
+    WindowClosedEvent,
+)
+from domain.models.payment_ref import make_ref
 from tests.fakes import WINDOW_DATE, window_of
 
 type _Payment = tuple[str, int, str, int]
@@ -41,12 +47,12 @@ def deliveries(draw: st.DrawFn) -> tuple[list[Event], list[Event]]:
     ]
     rows += draw(_NOISE)
     events: list[Event] = [
-        *(PaymentCaptured(f"c{i}", "w1", *fields) for i, fields in enumerate(captures)),
+        *(PaymentCapturedEvent(f"c{i}", "w1", *fields) for i, fields in enumerate(captures)),
         *(
             SettlementRow(f"r{i}", "w1", ref, gross, fee, gross - fee, currency)
             for i, (ref, gross, currency, fee) in enumerate(rows)
         ),
-        WindowClosed("close", "w1", len(captures), len(rows), WINDOW_DATE),
+        WindowClosedEvent("close", "w1", len(captures), len(rows), WINDOW_DATE),
     ]
     repeats = draw(st.lists(st.sampled_from(events), max_size=8))
     return events, draw(st.permutations(events + repeats))
@@ -94,7 +100,7 @@ def _steps(draw: st.DrawFn, captured_in_two: bool) -> list[Step]:
             dates[window_id],
             [
                 *(
-                    PaymentCaptured(f"c{i}", window_id, *fields)
+                    PaymentCapturedEvent(f"c{i}", window_id, *fields)
                     for i, fields in enumerate(captures[window_id], start=1)
                 ),
                 *(
@@ -105,7 +111,7 @@ def _steps(draw: st.DrawFn, captured_in_two: bool) -> list[Step]:
         )
         for window_id in _WINDOW_IDS
     ]
-    return [*windows, *((DayStarted(day),) for day in days)]
+    return [*windows, *((DayStartedEvent(day),) for day in days)]
 
 
 @st.composite

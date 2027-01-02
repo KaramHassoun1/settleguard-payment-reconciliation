@@ -25,22 +25,22 @@ _CONFIG = Config(
 )
 
 
-def dynamodb_client() -> DynamoDBClient:
+def build_dynamodb_client() -> DynamoDBClient:
     return boto3.client("dynamodb", config=_CONFIG)
 
 
-def sqs_client() -> SQSClient:
+def build_sqs_client() -> SQSClient:
     return boto3.client("sqs", config=_CONFIG)
 
 
-def s3_client() -> S3Client:
+def build_s3_client() -> S3Client:
     return boto3.client("s3", config=_CONFIG)
 
 
 # The clients below are for the check of a deployed stack. No function uses them.
 
 
-def upload_client() -> S3Client:
+def build_upload_client() -> S3Client:
     """For large files over the line of an office or a home, which can be slow or stall.
 
     The limit for connecting also holds for each piece that is sent. The one for reading holds for
@@ -49,17 +49,17 @@ def upload_client() -> S3Client:
     return boto3.client("s3", config=_CONFIG.merge(Config(connect_timeout=60, read_timeout=60)))
 
 
-def cloudformation_client() -> CloudFormationClient:
+def build_cloudformation_client() -> CloudFormationClient:
     return boto3.client("cloudformation", config=_CONFIG)
 
 
-def cloudwatch_client() -> CloudWatchClient:
+def build_cloudwatch_client() -> CloudWatchClient:
     return boto3.client("cloudwatch", config=_CONFIG)
 
 
-def logs_client() -> CloudWatchLogsClient:
+def build_logs_client() -> CloudWatchLogsClient:
     return boto3.client("logs", config=_CONFIG)
 
 
-def tagging_client() -> ResourceGroupsTaggingAPIClient:
+def build_tagging_client() -> ResourceGroupsTaggingAPIClient:
     return boto3.client("resourcegroupstaggingapi", config=_CONFIG)

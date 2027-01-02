@@ -30,7 +30,7 @@ type Item = Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
-class Refusal:
+class TransactionRefusal:
     """The action whose condition stopped a transaction."""
 
     action: int
@@ -39,11 +39,11 @@ class Refusal:
     stored: Item
 
 
-def transact(
+def write_transaction(
     client: DynamoDBClient,
     actions: Sequence[TransactWriteItemTypeDef],
     sleep: Callable[[float], None],
-) -> Refusal | None:
+) -> TransactionRefusal | None:
     """Write everything and return None, or write nothing and return what refused it.
 
     The first action is the one that tells a repeated write from a new one. A failed condition
@@ -58,12 +58,12 @@ def transact(
             reasons: list[Any] = error.response.get("CancellationReasons", [])
             codes = [reason["Code"] for reason in reasons]
             if codes and codes[0] == "ConditionalCheckFailed":
-                return Refusal(0, reasons[0].get("Item", {}))
+                return TransactionRefusal(0, reasons[0].get("Item", {}))
             # Checked before the other conditions, because these can hide a repeated write.
             if not _is_temporary(error, codes):
                 if "ConditionalCheckFailed" in codes and codes[0] == "None":
                     action = codes.index("ConditionalCheckFailed")
-                    return Refusal(action, reasons[action].get("Item", {}))
+                    return TransactionRefusal(action, reasons[action].get("Item", {}))
                 raise
             if attempt == MAX_ATTEMPTS:
                 raise

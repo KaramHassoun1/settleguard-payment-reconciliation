@@ -35,7 +35,7 @@ class LedgerResult:
 
 
 @dataclass(frozen=True)
-class Writes:
+class TableWriteReport:
     """What CloudWatch counted for the table during the run, next to the estimate."""
 
     # Why any of the next four is None, which means that it is not known.
@@ -52,7 +52,7 @@ class Writes:
 
 
 @dataclass(frozen=True)
-class LateResult:
+class LatePayoutResult:
     """The second window, which pays payments that the first one left waiting."""
 
     window_id: str
@@ -89,10 +89,10 @@ class CheckReport:
     # Why some of them were set aside, by the name of the queue. Not all of them say.
     dead_letter_reasons: dict[str, list[str]]
     # None if the first window was given up, or if no payment of it waits.
-    late: LateResult | None
+    late: LatePayoutResult | None
     # Both None if the wait was given up.
     ledger: LedgerResult | None
-    writes: Writes | None
+    writes: TableWriteReport | None
 
     @property
     def ledger_ok(self) -> bool:
@@ -187,7 +187,7 @@ def _render_late(report: CheckReport) -> list[str]:
     return lines
 
 
-def _why_not_posted(late: LateResult) -> str:
+def _why_not_posted(late: LatePayoutResult) -> str:
     if not late.sent:
         return "No time was left for late payouts. Run again with a larger --timeout-minutes."
     if late.dead_lettered:
@@ -205,7 +205,7 @@ def _why_not_posted(late: LateResult) -> str:
     )
 
 
-def _render_writes(writes: Writes) -> list[str]:
+def _render_writes(writes: TableWriteReport) -> list[str]:
     units = _or_not_reported(writes.units)
     if writes.cost_microdollars is not None:
         cost = _dollars(writes.cost_microdollars)

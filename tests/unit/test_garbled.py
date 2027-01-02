@@ -3,23 +3,23 @@ from datetime import date
 
 import pytest
 
-from domain.models.events import Evidence, PaymentCaptured, SettlementRow
-from domain.models.garbled import sales_of
-from domain.models.payments import Awaiting, Card
-from domain.models.refs import make_ref
+from domain.models.events import Evidence, PaymentCapturedEvent, SettlementRow
+from domain.models.garbled_reference import list_payments_for_garbled_rows
+from domain.models.payment_card import PaymentCard, WaitingStatus
+from domain.models.payment_ref import make_ref
 
 SALE = make_ref(1)  # PAY-0000000001-95
 OTHER_SALE = make_ref(2)  # PAY-0000000002-92
 GARBLED = "PAY-0000000001-96"  # similar to SALE alone
 BETWEEN = "PAY-0000000001-92"  # similar to both
 
-CAPTURE = PaymentCaptured("c1", "w1", SALE, 1000, "USD", 30)
-WAITING = Card(SALE, 1, CAPTURE, date(2027, 1, 1), "CAPTURED", Awaiting.WAITING)
-OVERDUE = replace(WAITING, revision=2, awaiting=Awaiting.OVERDUE)
+CAPTURE = PaymentCapturedEvent("c1", "w1", SALE, 1000, "USD", 30)
+WAITING = PaymentCard(SALE, 1, CAPTURE, date(2027, 1, 1), "CAPTURED", WaitingStatus.WAITING)
+OVERDUE = replace(WAITING, revision=2, awaiting=WaitingStatus.OVERDUE)
 HAD_A_ROW = replace(WAITING, revision=2, awaiting=None)
 SETTLED = replace(HAD_A_ROW, status="SETTLED", settled_by=Evidence("w1", "r9"))
-UNKNOWN = Card(SALE)
-NOTED = Card(SALE, revision=1, noted_windows=frozenset({"w1"}))
+UNKNOWN = PaymentCard(SALE)
+NOTED = PaymentCard(SALE, revision=1, noted_windows=frozenset({"w1"}))
 
 OTHER_CAPTURE = replace(CAPTURE, event_id="c2", payment_ref=OTHER_SALE)
 OTHER_WAITING = replace(WAITING, payment_ref=OTHER_SALE, capture=OTHER_CAPTURE)
@@ -33,8 +33,8 @@ ROW_BETWEEN = replace(ROW, event_id="r2", payment_ref=BETWEEN)
 
 
 @pytest.mark.parametrize("card", [WAITING, OVERDUE], ids=["waiting", "overdue"])
-def test_the_one_sale_that_fits_is_found(card: Card) -> None:
-    assert sales_of([ROW], {SALE: card}) == {ROW.evidence: SALE}
+def test_the_one_sale_that_fits_is_found(card: PaymentCard) -> None:
+    assert list_payments_for_garbled_rows([ROW], {SALE: card}) == {ROW.evidence: SALE}
 
 
 @pytest.mark.parametrize(
@@ -46,8 +46,8 @@ def test_the_one_sale_that_fits_is_found(card: Card) -> None:
         pytest.param(SETTLED, id="settled"),
     ],
 )
-def test_a_sale_that_waits_for_no_row_is_not_found(card: Card) -> None:
-    assert sales_of([ROW], {SALE: card}) == {}
+def test_a_sale_that_waits_for_no_row_is_not_found(card: PaymentCard) -> None:
+    assert list_payments_for_garbled_rows([ROW], {SALE: card}) == {}
 
 
 @pytest.mark.parametrize(
@@ -60,11 +60,11 @@ def test_a_sale_that_waits_for_no_row_is_not_found(card: Card) -> None:
     ],
 )
 def test_a_sale_with_other_terms_than_the_row_does_not_fit(row: SettlementRow) -> None:
-    assert sales_of([row], {SALE: WAITING}) == {}
+    assert list_payments_for_garbled_rows([row], {SALE: WAITING}) == {}
 
 
 def test_a_row_that_fits_two_sales_has_none() -> None:
-    assert sales_of([ROW_BETWEEN], BOTH) == {}
+    assert list_payments_for_garbled_rows([ROW_BETWEEN], BOTH) == {}
 
 
 @pytest.mark.parametrize(
@@ -76,9 +76,11 @@ def test_a_row_that_fits_two_sales_has_none() -> None:
     ],
 )
 @pytest.mark.parametrize("other", [OTHER_WAITING, OTHER_SETTLED], ids=["one-waits", "none-waits"])
-def test_a_sale_that_had_its_row_still_counts_as_one_that_fits(sale: Card, other: Card) -> None:
+def test_a_sale_that_had_its_row_still_counts_as_one_that_fits(
+    sale: PaymentCard, other: PaymentCard
+) -> None:
     # The provider sent the row of SALE twice, the second time garbled.
-    assert sales_of([ROW_BETWEEN], {SALE: sale, OTHER_SALE: other}) == {}
+    assert list_payments_for_garbled_rows([ROW_BETWEEN], {SALE: sale, OTHER_SALE: other}) == {}
 
 
 @pytest.mark.parametrize(
@@ -98,24 +100,24 @@ def test_a_sale_that_had_its_row_still_counts_as_one_that_fits(sale: Card, other
     ],
 )
 def test_a_similar_sale_with_other_terms_is_no_second_one(
-    other: Card, capture: PaymentCaptured
+    other: PaymentCard, capture: PaymentCapturedEvent
 ) -> None:
     cards = {SALE: WAITING, OTHER_SALE: replace(other, capture=capture)}
 
-    assert sales_of([ROW_BETWEEN], cards) == {ROW_BETWEEN.evidence: SALE}
+    assert list_payments_for_garbled_rows([ROW_BETWEEN], cards) == {ROW_BETWEEN.evidence: SALE}
 
 
 def test_a_similar_reference_that_nothing_is_known_of_is_no_second_sale() -> None:
-    cards = {SALE: WAITING, OTHER_SALE: Card(OTHER_SALE)}
+    cards = {SALE: WAITING, OTHER_SALE: PaymentCard(OTHER_SALE)}
 
-    assert sales_of([ROW_BETWEEN], cards) == {ROW_BETWEEN.evidence: SALE}
+    assert list_payments_for_garbled_rows([ROW_BETWEEN], cards) == {ROW_BETWEEN.evidence: SALE}
 
 
 @pytest.mark.parametrize(
     "ref", [pytest.param(SALE, id="valid"), pytest.param("ORDER 77", id="other-form")]
 )
 def test_a_row_without_a_garbled_reference_has_no_sale(ref: str) -> None:
-    assert sales_of([replace(ROW, payment_ref=ref)], BOTH) == {}
+    assert list_payments_for_garbled_rows([replace(ROW, payment_ref=ref)], BOTH) == {}
 
 
 @pytest.mark.parametrize(
@@ -127,29 +129,32 @@ def test_a_row_without_a_garbled_reference_has_no_sale(ref: str) -> None:
     ],
 )
 def test_two_rows_that_fit_one_sale_have_none(other: SettlementRow) -> None:
-    assert sales_of([ROW, other], BOTH) == {}
+    assert list_payments_for_garbled_rows([ROW, other], BOTH) == {}
 
 
 def test_a_row_that_fits_a_second_sale_too_still_counts_for_the_first() -> None:
-    assert sales_of([ROW], BOTH) == {ROW.evidence: SALE}
-    assert sales_of([ROW_BETWEEN, ROW], BOTH) == {}
-    assert sales_of([ROW, ROW_BETWEEN], BOTH) == {}
+    assert list_payments_for_garbled_rows([ROW], BOTH) == {ROW.evidence: SALE}
+    assert list_payments_for_garbled_rows([ROW_BETWEEN, ROW], BOTH) == {}
+    assert list_payments_for_garbled_rows([ROW, ROW_BETWEEN], BOTH) == {}
 
 
 def test_a_row_for_the_same_sale_that_does_not_fit_it_does_not_count() -> None:
     wrong = replace(ROW, event_id="r2", fee_minor=40, net_minor=960)
 
-    assert sales_of([ROW, wrong], BOTH) == {ROW.evidence: SALE}
+    assert list_payments_for_garbled_rows([ROW, wrong], BOTH) == {ROW.evidence: SALE}
 
 
 def test_a_row_that_comes_twice_counts_once() -> None:
-    assert sales_of([ROW, replace(ROW)], BOTH) == {ROW.evidence: SALE}
+    assert list_payments_for_garbled_rows([ROW, replace(ROW)], BOTH) == {ROW.evidence: SALE}
 
 
 def test_each_row_has_its_own_sale() -> None:
     other = replace(ROW, event_id="r2", payment_ref="PAY-0000000002-93")
 
-    assert sales_of([ROW, other], BOTH) == {ROW.evidence: SALE, other.evidence: OTHER_SALE}
+    assert list_payments_for_garbled_rows([ROW, other], BOTH) == {
+        ROW.evidence: SALE,
+        other.evidence: OTHER_SALE,
+    }
 
 
 def test_the_result_is_sorted_whatever_the_order_of_the_rows() -> None:
@@ -164,5 +169,5 @@ def test_the_result_is_sorted_whatever_the_order_of_the_rows() -> None:
         rows.append(SettlementRow(f"r{number}", "w2", garbled, amount, 30, amount - 30, "USD"))
 
     expected = [(Evidence("w2", f"r{number}"), make_ref(number)) for number in numbers]
-    assert list(sales_of(rows, cards).items()) == expected
-    assert list(sales_of(reversed(rows), cards).items()) == expected
+    assert list(list_payments_for_garbled_rows(rows, cards).items()) == expected
+    assert list(list_payments_for_garbled_rows(reversed(rows), cards).items()) == expected

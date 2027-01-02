@@ -7,39 +7,49 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from domain.models.fees import MAX_SEARCHED, MIN_ROWS, MIN_SHARE, Charge, FeeFormula, Fit, find_fit
+from domain.models.fee_formula import (
+    MAX_SEARCHED,
+    MIN_ROWS,
+    MIN_SHARE,
+    FeeCharge,
+    FeeFormula,
+    FeeFormulaFit,
+    find_fit,
+)
 
 NEW = FeeFormula(310, 30)
 OTHER = FeeFormula(250, 10)
 AMOUNTS = random.Random(1).sample(range(10_000, 300_000), 20_000)
 
 
-def charges(formula: FeeFormula, amounts: Iterable[int]) -> Counter[Charge]:
-    return Counter(Charge(amount, formula.fee_of(amount)) for amount in amounts)
+def charges(formula: FeeFormula, amounts: Iterable[int]) -> Counter[FeeCharge]:
+    return Counter(FeeCharge(amount, formula.calculate_fee(amount)) for amount in amounts)
 
 
-def random_errors(count: int) -> Counter[Charge]:
+def random_errors(count: int) -> Counter[FeeCharge]:
     """Fees that follow no formula, for amounts from the end of the list."""
     rng = random.Random(2)
     amounts = AMOUNTS[len(AMOUNTS) - count :]
-    return Counter(Charge(amount, rng.randint(0, amount // 10)) for amount in amounts)
+    return Counter(FeeCharge(amount, rng.randint(0, amount // 10)) for amount in amounts)
 
 
-def explained(formula: FeeFormula, rows: Iterable[Charge]) -> frozenset[Charge]:
-    return frozenset(c for c in rows if formula.fee_of(c.amount_minor) == c.fee_minor)
+def explained(formula: FeeFormula, rows: Iterable[FeeCharge]) -> frozenset[FeeCharge]:
+    return frozenset(c for c in rows if formula.calculate_fee(c.amount_minor) == c.fee_minor)
 
 
 @pytest.mark.parametrize(
     ("amount", "fee"), [(10_000, 340), (9_999, 339), (99, 33), (10**15 + 99, 31 * 10**12 + 33)]
 )
 def test_a_fee_is_exact_and_rounded_down(amount: int, fee: int) -> None:
-    assert NEW.fee_of(amount) == fee
+    assert NEW.calculate_fee(amount) == fee
 
 
 def test_a_formula_is_found_among_random_errors() -> None:
     rows = charges(NEW, AMOUNTS[:20])
 
-    assert find_fit(rows + random_errors(80)) == Fit(frozenset(rows), NEW)  # exactly a fifth
+    assert find_fit(rows + random_errors(80)) == FeeFormulaFit(
+        frozenset(rows), NEW
+    )  # exactly a fifth
 
 
 @pytest.mark.parametrize(
@@ -64,7 +74,7 @@ def test_too_few_rows_give_no_formula(fitting: int, others: int) -> None:
 def test_sales_that_fit_several_formulas_name_none(amounts: list[int]) -> None:
     rows = charges(NEW, amounts)
 
-    assert find_fit(rows) == Fit(frozenset(rows), None)
+    assert find_fit(rows) == FeeFormulaFit(frozenset(rows), None)
 
 
 @pytest.mark.parametrize("first", [OTHER, FeeFormula(310, 10)], ids=["percentage", "fixed-part"])
@@ -73,8 +83,8 @@ def test_two_formulas_for_different_sales_are_told_apart(first: FeeFormula) -> N
     lower = charges(first, AMOUNTS[30:80])
     higher = charges(NEW, AMOUNTS[:30] + AMOUNTS[80:100])
 
-    assert find_fit(higher + lower) == Fit(frozenset(lower), first)
-    assert find_fit(higher) == Fit(frozenset(higher), NEW)
+    assert find_fit(higher + lower) == FeeFormulaFit(frozenset(lower), first)
+    assert find_fit(higher) == FeeFormulaFit(frozenset(higher), NEW)
 
 
 def test_equal_counts_leave_a_name_if_the_sales_differ() -> None:
@@ -82,7 +92,7 @@ def test_equal_counts_leave_a_name_if_the_sales_differ() -> None:
     lower = charges(FeeFormula(250, 90), [10_000, *AMOUNTS[:20]])
     higher = charges(NEW, [10_000, *AMOUNTS[20:40]])
 
-    assert find_fit(lower | higher) == Fit(frozenset(lower), FeeFormula(250, 90))
+    assert find_fit(lower | higher) == FeeFormulaFit(frozenset(lower), FeeFormula(250, 90))
 
 
 @pytest.mark.parametrize("others", [1, 10])
@@ -91,15 +101,17 @@ def test_random_errors_give_one_price_no_name(others: int) -> None:
     price = charges(NEW, [10_000] * 400)
     chance = charges(FeeFormula(294, 46), [5_723])
 
-    assert find_fit(price + chance + random_errors(others - 1)) == Fit(frozenset(price), None)
+    assert find_fit(price + chance + random_errors(others - 1)) == FeeFormulaFit(
+        frozenset(price), None
+    )
 
 
 def test_sales_without_a_name_do_not_take_those_of_another_formula_along() -> None:
     price = charges(NEW, [10_000] * 400)
     others = charges(OTHER, AMOUNTS[:300])
 
-    assert find_fit(price + others) == Fit(frozenset(price), None)
-    assert find_fit(others) == Fit(frozenset(others), OTHER)
+    assert find_fit(price + others) == FeeFormulaFit(frozenset(price), None)
+    assert find_fit(others) == FeeFormulaFit(frozenset(others), OTHER)
 
 
 @pytest.mark.parametrize(("dearest", "formula"), [(200, None), (500, NEW)])
@@ -110,7 +122,7 @@ def test_low_prices_stay_together_and_the_lowest_have_no_name(
     # the formulas apart, and up to 2.00 too few.
     rows = charges(NEW, random.Random(4).choices(range(100, dearest + 1), k=400))
 
-    assert find_fit(rows) == Fit(frozenset(rows), formula)
+    assert find_fit(rows) == FeeFormulaFit(frozenset(rows), formula)
 
 
 def test_two_fees_that_are_nearly_the_same_at_low_prices_name_none() -> None:
@@ -130,7 +142,7 @@ def test_a_few_sales_at_other_prices_name_the_fee_of_a_frequent_one(others: int)
     amounts = random.Random(0).sample(range(500, 30_000), others)
     rows = charges(NEW, [10_000] * 400 + amounts)
 
-    assert find_fit(rows) == Fit(frozenset(rows), NEW)
+    assert find_fit(rows) == FeeFormulaFit(frozenset(rows), NEW)
 
 
 @pytest.mark.parametrize(
@@ -147,9 +159,13 @@ def test_four_other_sales_and_half_of_them_are_needed(
 ) -> None:
     price = charges(NEW, [10_000] * 400)
     same_fee = price + charges(NEW, AMOUNTS[:others])
-    unexplained = Counter(Charge(amount, -1) for amount in AMOUNTS[others : others + errors])
+    unexplained = Counter(FeeCharge(amount, -1) for amount in AMOUNTS[others : others + errors])
 
-    expected = Fit(frozenset(same_fee), NEW) if is_named else Fit(frozenset(price), None)
+    expected = (
+        FeeFormulaFit(frozenset(same_fee), NEW)
+        if is_named
+        else FeeFormulaFit(frozenset(price), None)
+    )
     assert find_fit(same_fee + unexplained) == expected
 
 
@@ -159,8 +175,8 @@ def test_many_sales_at_a_single_other_price_do_not_decide() -> None:
     other_fee = charges(OTHER, [30_000] * 20)
     same_fee = charges(NEW, AMOUNTS[:4])
 
-    assert find_fit(price + other_fee) == Fit(frozenset(price), None)
-    assert find_fit(price + other_fee + same_fee) == Fit(frozenset(price + same_fee), NEW)
+    assert find_fit(price + other_fee) == FeeFormulaFit(frozenset(price), None)
+    assert find_fit(price + other_fee + same_fee) == FeeFormulaFit(frozenset(price + same_fee), NEW)
 
 
 @pytest.mark.parametrize(("shared", "is_named"), [(9, False), (8, True)])
@@ -173,14 +189,14 @@ def test_a_formula_with_nine_tenths_of_the_other_sales_stays_close(
     dearer = [20_000, 25_000][: 10 - shared]
     rows = charges(NEW, [10_000] * 400 + prices + dearer)
 
-    assert find_fit(rows) == Fit(frozenset(rows), NEW if is_named else None)
+    assert find_fit(rows) == FeeFormulaFit(frozenset(rows), NEW if is_named else None)
 
 
 def test_other_sales_that_several_formulas_explain_name_none_but_stay() -> None:
     # Of the 341 formulas for the price, the ten from 3.01% to 3.10% explain the other four too.
     rows = charges(NEW, [10_000] * 400 + [9_000, 9_100, 9_200, 9_300])
 
-    assert find_fit(rows) == Fit(frozenset(rows), None)
+    assert find_fit(rows) == FeeFormulaFit(frozenset(rows), None)
 
 
 @pytest.mark.parametrize(("frequent", "is_close"), [(90, True), (89, False)])
@@ -190,7 +206,7 @@ def test_a_formula_is_close_from_nine_tenths_of_the_rows_on(frequent: int, is_cl
     both = price + charges(NEW, [20_000] * (100 - frequent))
 
     assert find_fit(both) == (
-        Fit(frozenset(price), None) if is_close else Fit(frozenset(both), NEW)
+        FeeFormulaFit(frozenset(price), None) if is_close else FeeFormulaFit(frozenset(both), NEW)
     )
 
 
@@ -200,44 +216,44 @@ def test_a_sale_belongs_to_a_group_without_a_name_from_a_quarter_on(
 ) -> None:
     # Each percentage up to the fee explains the sales of 100.00, which makes 400 or 401 formulas.
     # The 100 below 1% give the same fee for 101.00.
-    price = Charge(10_000, fee)
-    dearer = Charge(10_100, fee)
+    price = FeeCharge(10_000, fee)
+    dearer = FeeCharge(10_100, fee)
 
     fit = find_fit({price: 400, dearer: 1})
 
-    assert fit == Fit(frozenset([price, dearer] if is_kept else [price]), None)
+    assert fit == FeeFormulaFit(frozenset([price, dearer] if is_kept else [price]), None)
 
 
 def test_a_group_without_a_name_can_hold_what_the_best_formula_does_not_explain() -> None:
     # NEW is the best, as only it explains the five sales of 200.00. The 200 formulas below 2% give
     # 3.40 for 100.50 too, and NEW gives 3.41.
-    price = Charge(10_000, 340)
-    near = Charge(10_050, 340)
-    rows = Counter({price: 400, Charge(20_000, NEW.fee_of(20_000)): 5, near: 1})
+    price = FeeCharge(10_000, 340)
+    near = FeeCharge(10_050, 340)
+    rows = Counter({price: 400, FeeCharge(20_000, NEW.calculate_fee(20_000)): 5, near: 1})
 
-    assert find_fit(rows) == Fit(frozenset([price, near]), None)
+    assert find_fit(rows) == FeeFormulaFit(frozenset([price, near]), None)
 
 
 def test_a_high_percentage_is_found_although_few_fees_reach_it() -> None:
     high = charges(FeeFormula(900, 0), AMOUNTS[:30])
 
-    assert find_fit(high + charges(OTHER, AMOUNTS[30:55])) == Fit(
+    assert find_fit(high + charges(OTHER, AMOUNTS[30:55])) == FeeFormulaFit(
         frozenset(high), FeeFormula(900, 0)
     )
 
 
 def test_a_free_sale_has_a_formula_too() -> None:
-    rows = Counter({Charge(amount, 0): 1 for amount in AMOUNTS[:20]})
+    rows = Counter({FeeCharge(amount, 0): 1 for amount in AMOUNTS[:20]})
 
-    assert find_fit(rows) == Fit(frozenset(rows), FeeFormula(0, 0))
+    assert find_fit(rows) == FeeFormulaFit(frozenset(rows), FeeFormula(0, 0))
 
 
 def test_a_negative_fee_is_never_explained() -> None:
-    refunded = Counter({Charge(amount, -5): 1 for amount in AMOUNTS[:20]})
+    refunded = Counter({FeeCharge(amount, -5): 1 for amount in AMOUNTS[:20]})
     charged = charges(NEW, AMOUNTS[:20])
 
     assert find_fit(refunded) is None
-    assert find_fit(refunded + charged) == Fit(frozenset(charged), NEW)
+    assert find_fit(refunded + charged) == FeeFormulaFit(frozenset(charged), NEW)
 
 
 def test_percentages_end_at_ten() -> None:
@@ -253,10 +269,10 @@ def test_percentages_end_at_ten() -> None:
 # Few prices and low fees, so that many formulas share some of the sales, and many counts are equal.
 _amounts = st.sampled_from([100, 200, 300, 5_000, 10_000, 20_000]) | st.integers(1, 400)
 _charges = st.builds(
-    lambda amount, formula: Charge(amount, formula.fee_of(amount)),
+    lambda amount, formula: FeeCharge(amount, formula.calculate_fee(amount)),
     _amounts,
     st.sampled_from([NEW, OTHER]),
-) | st.builds(Charge, _amounts, st.integers(-2, 40))
+) | st.builds(FeeCharge, _amounts, st.integers(-2, 40))
 
 
 # In many groups one price is so frequent that the others decide about the name, and four to eight
@@ -269,10 +285,10 @@ _one_price = st.builds(
 
 @given(
     st.dictionaries(_charges, st.integers(1, 12), max_size=8).map(Counter),
-    st.just(Counter[Charge]()) | _one_price,
+    st.just(Counter[FeeCharge]()) | _one_price,
 )
 def test_the_search_finds_what_trying_every_formula_finds(
-    some: Counter[Charge], one_price: Counter[Charge]
+    some: Counter[FeeCharge], one_price: Counter[FeeCharge]
 ) -> None:
     rows = some + one_price
 
@@ -288,7 +304,7 @@ def test_groups_of_a_shop_get_what_trying_every_formula_gives_them(seed: int) ->
     rows = charges(NEW, rng.choices(prices, k=120)) + charges(
         other_fee, rng.choices(range(100, dearest), k=10)
     )
-    rows += Counter(Charge(rng.randint(100, dearest), rng.randint(0, 60)) for _ in range(5))
+    rows += Counter(FeeCharge(rng.randint(100, dearest), rng.randint(0, 60)) for _ in range(5))
 
     assert find_fit(rows) == by_definition(rows)
 
@@ -304,12 +320,12 @@ def test_groups_of_a_shop_get_what_trying_every_formula_gives_them(seed: int) ->
 )
 def test_rounding_is_exact_where_it_decides(rows: dict[tuple[int, int], int]) -> None:
     # In each group, leaving out some formulas that rounding just allows changes the result.
-    counts = Counter({Charge(*charge): count for charge, count in rows.items()})
+    counts = Counter({FeeCharge(*charge): count for charge, count in rows.items()})
 
     assert find_fit(counts) == by_definition(counts)
 
 
-def by_definition(rows: Counter[Charge]) -> Fit | None:
+def by_definition(rows: Counter[FeeCharge]) -> FeeFormulaFit | None:
     formulas = {
         FeeFormula(basis_points, fixed)
         for basis_points in range(1_001)
@@ -318,7 +334,7 @@ def by_definition(rows: Counter[Charge]) -> Fit | None:
     }
     fits = {formula: explained(formula, rows) for formula in formulas}
 
-    def count(charges: Iterable[Charge]) -> int:
+    def count(charges: Iterable[FeeCharge]) -> int:
         return sum(rows[charge] for charge in charges)
 
     best = min(formulas, key=lambda formula: (-count(fits[formula]), formula), default=None)
@@ -329,9 +345,9 @@ def by_definition(rows: Counter[Charge]) -> Fit | None:
         return None
     close = [f for f, fit in fits.items() if count(fit & own) * 10 >= count(own) * 9]
     if close == [best]:
-        return Fit(own, best)
+        return FeeFormulaFit(own, best)
 
-    def group(formulas: list[FeeFormula]) -> frozenset[Charge]:
+    def group(formulas: list[FeeFormula]) -> frozenset[FeeCharge]:
         explained_by = Counter(charge for formula in formulas for charge in fits[formula])
         return frozenset(c for c in rows if explained_by[c] * 4 >= len(formulas))
 
@@ -340,7 +356,7 @@ def by_definition(rows: Counter[Charge]) -> Fit | None:
     most = max(explains.values())
     if most >= 4 and most * 2 >= len(differing):
         close = [formula for formula in close if explains[formula] * 10 >= most * 9]
-    return Fit(group(close), close[0] if len(close) == 1 else None)
+    return FeeFormulaFit(group(close), close[0] if len(close) == 1 else None)
 
 
 @pytest.mark.parametrize("count", [200, MAX_SEARCHED + 1_000])
@@ -365,7 +381,7 @@ def test_a_large_group_is_searched_in_part_and_counted_in_full() -> None:
     fit = find_fit(rows)
     seconds = time.process_time() - started
 
-    assert fit == Fit(frozenset(rows), highest)
+    assert fit == FeeFormulaFit(frozenset(rows), highest)
     assert len(fit.charges) == 200_000
     assert seconds < 8
 
@@ -377,21 +393,25 @@ MANY_AMOUNTS = range(10_000, 10_000 + 2 * MAX_SEARCHED + 1)
 def test_a_frequent_price_is_found_among_many_different_charges() -> None:
     # It is one charge of 10,003, but a third of the rows. Every third charge would leave it out.
     price = charges(NEW, [200] * MAX_SEARCHED)
-    others = Counter(Charge(amount, -1) for amount in [100, *MANY_AMOUNTS])
+    others = Counter(FeeCharge(amount, -1) for amount in [100, *MANY_AMOUNTS])
 
-    assert find_fit(price + others) == Fit(frozenset(price), None)
+    assert find_fit(price + others) == FeeFormulaFit(frozenset(price), None)
 
 
 @pytest.mark.parametrize("frequent", [3_000, 9_000])
 def test_rows_decide_between_a_frequent_price_and_many_different_sales(frequent: int) -> None:
     # A price of 90.00 with a fee of 10.00. No formula explains both it and one of the 6,000 others,
     # as their fees are lower although their amounts are higher.
-    price = Counter({Charge(9_000, 1_000): frequent})
+    price = Counter({FeeCharge(9_000, 1_000): frequent})
     others = charges(NEW, MANY_AMOUNTS[:6_000])
 
     fit = find_fit(price + others)
 
-    assert fit == (Fit(frozenset(price), None) if frequent > 6_000 else Fit(frozenset(others), NEW))
+    assert fit == (
+        FeeFormulaFit(frozenset(price), None)
+        if frequent > 6_000
+        else FeeFormulaFit(frozenset(others), NEW)
+    )
 
 
 def test_formulas_that_are_hard_to_tell_apart_in_the_part_are_compared_on_all_rows() -> None:
@@ -400,16 +420,16 @@ def test_formulas_that_are_hard_to_tell_apart_in_the_part_are_compared_on_all_ro
     rows = charges(NEW, [100] * 2_000)
     for number, amount in enumerate(MANY_AMOUNTS, start=2_001):
         unexplained = 33 if number == 2_001 else -1
-        rows[Charge(amount, NEW.fee_of(amount) if number % 3 else unexplained)] += 1
+        rows[FeeCharge(amount, NEW.calculate_fee(amount) if number % 3 else unexplained)] += 1
 
-    assert find_fit(rows) == Fit(explained(NEW, rows), NEW)
+    assert find_fit(rows) == FeeFormulaFit(explained(NEW, rows), NEW)
 
 
 def test_formulas_that_are_equal_on_all_rows_name_none() -> None:
     prices = charges(NEW, [100, 200] * MAX_SEARCHED)
-    rows = prices + Counter(Charge(amount, -1) for amount in MANY_AMOUNTS)
+    rows = prices + Counter(FeeCharge(amount, -1) for amount in MANY_AMOUNTS)
 
-    assert find_fit(rows) == Fit(frozenset(prices), None)
+    assert find_fit(rows) == FeeFormulaFit(frozenset(prices), None)
 
 
 def test_formulas_that_win_only_in_the_part_do_not_hide_one_with_a_fifth_of_all_rows() -> None:
@@ -421,29 +441,29 @@ def test_formulas_that_win_only_in_the_part_do_not_hide_one_with_a_fifth_of_all_
     random.Random(5).shuffle(taken)
     random.Random(6).shuffle(others)
     rows = Counter(
-        Charge(amount, (others if number % 3 else taken).pop().fee_of(amount))
+        FeeCharge(amount, (others if number % 3 else taken).pop().calculate_fee(amount))
         for number, amount in enumerate(range(10_000, 22_500), start=1)
     )
 
-    assert find_fit(rows) == Fit(explained(last, rows), last)
+    assert find_fit(rows) == FeeFormulaFit(explained(last, rows), last)
 
 
 def test_one_price_with_less_than_a_fifth_does_not_use_up_all_tries() -> None:
     # 12,401 rows, of which every third is taken. In the part, each percentage explains the 800
     # rows of the price, and NEW only 556. But of all rows NEW has 2,502, and the price 2,400.
-    rows = Counter({Charge(9_000, 1_000): 2_400})
+    rows = Counter({FeeCharge(9_000, 1_000): 2_400})
     for number, amount in enumerate(MANY_AMOUNTS, start=2_401):
         is_new = number % 36 in {1, 2, 3, 4, 5, 6, 7, 8, 10}
-        rows[Charge(amount, NEW.fee_of(amount) if is_new else -1)] += 1
+        rows[FeeCharge(amount, NEW.calculate_fee(amount) if is_new else -1)] += 1
 
-    assert find_fit(rows) == Fit(explained(NEW, rows), NEW)
+    assert find_fit(rows) == FeeFormulaFit(explained(NEW, rows), NEW)
 
 
 def test_no_more_charges_are_searched_than_the_limit() -> None:
     # Of 9,999 rows every second is taken, and the formula explains only the others. So to find it
     # would mean that all of them were searched.
     rows = Counter(
-        Charge(amount, NEW.fee_of(amount) if number % 2 else -1)
+        FeeCharge(amount, NEW.calculate_fee(amount) if number % 2 else -1)
         for number, amount in enumerate(range(10_000, 19_999), start=1)
     )
 
@@ -454,10 +474,10 @@ def test_other_prices_name_the_fee_of_a_frequent_one_in_a_large_group_too() -> N
     # More than nine tenths of the sales have one price, so hundreds of formulas are close.
     price = charges(NEW, [10_000] * 10 * MAX_SEARCHED)
     others = charges(NEW, range(20_000, 20_000 + MAX_SEARCHED))
-    unexplained = Counter(Charge(amount, -1) for amount in MANY_AMOUNTS[:MAX_SEARCHED])
+    unexplained = Counter(FeeCharge(amount, -1) for amount in MANY_AMOUNTS[:MAX_SEARCHED])
 
-    assert find_fit(price + others + unexplained) == Fit(frozenset(price + others), NEW)
-    assert find_fit(price + unexplained) == Fit(frozenset(price), None)
+    assert find_fit(price + others + unexplained) == FeeFormulaFit(frozenset(price + others), NEW)
+    assert find_fit(price + unexplained) == FeeFormulaFit(frozenset(price), None)
 
 
 def test_few_charges_are_judged_exactly_however_many_rows_they_have() -> None:
@@ -465,13 +485,13 @@ def test_few_charges_are_judged_exactly_however_many_rows_they_have() -> None:
     # tenth. Of every fifth row they would miss 400 of 4,001, which is not too many.
     rows = charges(NEW, [10_000] * 18_005 + [20_000] * 2_001)
 
-    assert find_fit(rows) == Fit(frozenset(rows), NEW)
+    assert find_fit(rows) == FeeFormulaFit(frozenset(rows), NEW)
 
 
 def test_a_formula_that_explains_only_the_part_is_not_enough() -> None:
     # Every sixth row is taken, and the formula explains exactly those.
     rows = Counter(
-        Charge(amount, -1 if number % 6 else NEW.fee_of(amount))
+        FeeCharge(amount, -1 if number % 6 else NEW.calculate_fee(amount))
         for number, amount in enumerate(range(10_000, 10_000 + 5 * MAX_SEARCHED + 1), start=1)
     )
 

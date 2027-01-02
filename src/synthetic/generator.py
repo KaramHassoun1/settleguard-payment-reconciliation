@@ -8,9 +8,15 @@ import random
 from dataclasses import dataclass, replace
 from datetime import date
 
-from domain.models.events import CURRENCIES, Event, PaymentCaptured, SettlementRow, WindowClosed
-from domain.models.matching import ReasonCode, ReconException
-from domain.models.refs import make_ref
+from domain.models.events import (
+    CURRENCIES,
+    Event,
+    PaymentCapturedEvent,
+    SettlementRow,
+    WindowClosedEvent,
+)
+from domain.models.payment_match import ExceptionReason, ReconciliationException
+from domain.models.payment_ref import make_ref
 
 MIN_ROWS = 20
 
@@ -18,31 +24,31 @@ MIN_ROWS = 20
 _CURRENCIES = tuple(sorted(CURRENCIES))
 
 # A scenario is the problem given to one payment; None is a clean one.
-type Scenario = ReasonCode | None
+type Scenario = ExceptionReason | None
 
 _PROBLEMS = (
-    ReasonCode.GARBLED_REFERENCE,
-    ReasonCode.MISSING_IN_LEDGER,
-    ReasonCode.DUPLICATE_ROW,
-    ReasonCode.CURRENCY_MISMATCH,
-    ReasonCode.AMOUNT_MISMATCH,
-    ReasonCode.FEE_MISMATCH,
-    ReasonCode.MISSING_IN_SETTLEMENT,
+    ExceptionReason.GARBLED_REFERENCE,
+    ExceptionReason.MISSING_IN_LEDGER,
+    ExceptionReason.DUPLICATE_ROW,
+    ExceptionReason.CURRENCY_MISMATCH,
+    ExceptionReason.AMOUNT_MISMATCH,
+    ExceptionReason.FEE_MISMATCH,
+    ExceptionReason.MISSING_IN_SETTLEMENT,
 )
 _CLEAN_PERCENT = 100 - len(_PROBLEMS)  # each problem takes 1 percent of the rest
 
 # These leave a capture without a row that names it, so it waits for one from a later window.
-_WAITING = (ReasonCode.GARBLED_REFERENCE, ReasonCode.MISSING_IN_SETTLEMENT)
+_WAITING = (ExceptionReason.GARBLED_REFERENCE, ExceptionReason.MISSING_IN_SETTLEMENT)
 
 
 @dataclass(frozen=True, slots=True)
 class Dataset:
-    captures: tuple[PaymentCaptured, ...]
+    captures: tuple[PaymentCapturedEvent, ...]
     rows: tuple[SettlementRow, ...]
-    close: WindowClosed
-    answer_key: frozenset[ReconException]
+    close: WindowClosedEvent
+    answer_key: frozenset[ReconciliationException]
     # Captured without a row, which is not an exception. The answer key leaves them out.
-    waiting: frozenset[PaymentCaptured]
+    waiting: frozenset[PaymentCapturedEvent]
 
     def events(self) -> list[Event]:
         return [*self.captures, *self.rows, self.close]
@@ -62,16 +68,16 @@ def generate(
     if rows < MIN_ROWS:
         raise ValueError(f"rows must be at least {MIN_ROWS}: {rows}")
     rng = random.Random(seed)
-    captures: list[PaymentCaptured] = []
+    captures: list[PaymentCapturedEvent] = []
     settlement: list[SettlementRow] = []
-    answer_key: list[ReconException] = []
-    waiting: list[PaymentCaptured] = []
+    answer_key: list[ReconciliationException] = []
+    waiting: list[PaymentCapturedEvent] = []
 
     for number, scenario in enumerate(_plan(rng, rows), start=first_ref):
         capture = make_capture(rng, window_id, make_ref(number))
         claimed = make_rows(rng, capture, window_id, scenario)
         # An unknown payment is one the provider reports and our books do not hold.
-        if scenario is not ReasonCode.MISSING_IN_LEDGER:
+        if scenario is not ExceptionReason.MISSING_IN_LEDGER:
             captures.append(capture)
         settlement.extend(claimed)
         answer_key.extend(exceptions_for(scenario, capture, claimed))
@@ -80,7 +86,7 @@ def generate(
 
     rng.shuffle(captures)
     rng.shuffle(settlement)
-    close = WindowClosed(
+    close = WindowClosedEvent(
         f"{window_id}-close", window_id, len(captures), len(settlement), window_date
     )
     return Dataset(
@@ -109,9 +115,9 @@ def _plan(rng: random.Random, rows: int) -> list[Scenario]:
 
 
 def _row_count(scenario: Scenario) -> int:
-    if scenario is ReasonCode.MISSING_IN_SETTLEMENT:
+    if scenario is ExceptionReason.MISSING_IN_SETTLEMENT:
         return 0
-    return 2 if scenario is ReasonCode.DUPLICATE_ROW else 1
+    return 2 if scenario is ExceptionReason.DUPLICATE_ROW else 1
 
 
 def _event_id(rng: random.Random, window_id: str) -> str:
@@ -119,30 +125,30 @@ def _event_id(rng: random.Random, window_id: str) -> str:
     return f"{window_id}-{rng.getrandbits(64):016x}"
 
 
-def make_capture(rng: random.Random, window_id: str, ref: str) -> PaymentCaptured:
+def make_capture(rng: random.Random, window_id: str, ref: str) -> PaymentCapturedEvent:
     amount = rng.randint(100, 500_000)
     fee = min(amount, amount * 29 // 1000 + 30)
     currency = rng.choice(_CURRENCIES)
-    return PaymentCaptured(_event_id(rng, window_id), window_id, ref, amount, currency, fee)
+    return PaymentCapturedEvent(_event_id(rng, window_id), window_id, ref, amount, currency, fee)
 
 
 def make_rows(
-    rng: random.Random, capture: PaymentCaptured, window_id: str, scenario: Scenario
+    rng: random.Random, capture: PaymentCapturedEvent, window_id: str, scenario: Scenario
 ) -> list[SettlementRow]:
     """What the provider claims in that window about a payment in the given scenario."""
-    if scenario is ReasonCode.MISSING_IN_SETTLEMENT:
+    if scenario is ExceptionReason.MISSING_IN_SETTLEMENT:
         return []
 
     ref, currency = capture.payment_ref, capture.currency
     gross, fee = capture.amount_minor, capture.expected_fee_minor
     match scenario:
-        case ReasonCode.GARBLED_REFERENCE:
+        case ExceptionReason.GARBLED_REFERENCE:
             ref = _garble(rng, ref)
-        case ReasonCode.CURRENCY_MISMATCH:
+        case ExceptionReason.CURRENCY_MISMATCH:
             currency = rng.choice([c for c in _CURRENCIES if c != currency])
-        case ReasonCode.AMOUNT_MISMATCH:
+        case ExceptionReason.AMOUNT_MISMATCH:
             gross += rng.randint(1, 100)
-        case ReasonCode.FEE_MISMATCH:
+        case ExceptionReason.FEE_MISMATCH:
             fee += rng.randint(1, 50)
 
     row = SettlementRow(
@@ -154,7 +160,7 @@ def make_rows(
         gross - fee,
         currency,
     )
-    if scenario is ReasonCode.DUPLICATE_ROW:
+    if scenario is ExceptionReason.DUPLICATE_ROW:
         return [row, replace(row, event_id=_event_id(rng, window_id))]
     return [row]
 
@@ -167,17 +173,23 @@ def _garble(rng: random.Random, ref: str) -> str:
 
 
 def exceptions_for(
-    scenario: Scenario, capture: PaymentCaptured, rows: list[SettlementRow]
-) -> list[ReconException]:
+    scenario: Scenario, capture: PaymentCapturedEvent, rows: list[SettlementRow]
+) -> list[ReconciliationException]:
     """What a correct matcher must report for the rows of a payment in the given scenario."""
-    if scenario is None or scenario is ReasonCode.MISSING_IN_SETTLEMENT:
+    if scenario is None or scenario is ExceptionReason.MISSING_IN_SETTLEMENT:
         return []
 
-    def exception(reason: ReasonCode, *events: PaymentCaptured | SettlementRow) -> ReconException:
-        return ReconException(rows[0].window_id, reason, tuple(e.evidence for e in events))
+    def exception(
+        reason: ExceptionReason, *events: PaymentCapturedEvent | SettlementRow
+    ) -> ReconciliationException:
+        return ReconciliationException(rows[0].window_id, reason, tuple(e.evidence for e in events))
 
     match scenario:
-        case ReasonCode.GARBLED_REFERENCE | ReasonCode.MISSING_IN_LEDGER | ReasonCode.DUPLICATE_ROW:
+        case (
+            ExceptionReason.GARBLED_REFERENCE
+            | ExceptionReason.MISSING_IN_LEDGER
+            | ExceptionReason.DUPLICATE_ROW
+        ):
             return [exception(scenario, *rows)]
         case _:
             return [exception(scenario, capture, *rows)]

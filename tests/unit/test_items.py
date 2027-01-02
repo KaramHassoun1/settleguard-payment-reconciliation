@@ -1,14 +1,16 @@
 """What the format of the items promises by itself, without a table."""
 
 from domain.models.events import Evidence
-from domain.models.matching import ReasonCode, ReconException
+from domain.models.payment_match import ExceptionReason, ReconciliationException
 from external.dynamodb.adapters.items import from_exception
 
 
 def test_the_exceptions_of_one_window_are_spread_over_all_sections() -> None:
     row = Evidence("w1", "r")
     exceptions = (
-        ReconException("w1", ReasonCode.MISSING_IN_LEDGER, (row, Evidence("w1", str(n))))
+        ReconciliationException(
+            "w1", ExceptionReason.MISSING_IN_LEDGER, (row, Evidence("w1", str(n)))
+        )
         for n in range(1000)
     )
     sections = {from_exception(e)[-1]["open_section"]["S"] for e in exceptions}

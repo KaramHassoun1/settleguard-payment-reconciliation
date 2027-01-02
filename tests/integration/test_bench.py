@@ -11,23 +11,23 @@ from typing import TYPE_CHECKING
 import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from domain.models.events import PaymentCaptured, SettlementRow, WindowClosed
-from domain.models.journal import Entry
-from domain.models.matching import MatchResult, ReconException, match
-from domain.models.parts import Part
-from domain.models.payments import Card, Change
-from domain.models.waiting import SECTIONS, Section
-from domain.services.close_in_parts import CloseInParts
-from domain.services.close_window import CloseWindow
-from domain.services.flag_section import FlagSection
-from domain.services.post_part import PostPart
+from domain.models.events import PaymentCapturedEvent, SettlementRow, WindowClosedEvent
+from domain.models.journal_entry import JournalEntry
+from domain.models.payment_card import PaymentCard, PaymentChange
+from domain.models.payment_match import ReconciliationException, WindowMatchResult, match_window
+from domain.models.waiting_section import SECTIONS, WaitingSection
+from domain.models.window_part import WindowPart
+from domain.services.overdue_section_service import OverdueSectionService
+from domain.services.window_closing_in_parts_service import WindowClosingInPartsService
+from domain.services.window_closing_service import WindowClosingService
+from domain.services.window_part_posting_service import WindowPartPostingService
 from external.dynamodb.adapters.items import from_entry
-from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
 from external.dynamodb.adapters.table import create_table
 from handlers.bench import command as command_line
 from handlers.bench import late, measure, stages, wiring
-from handlers.bench.environment import Environment
-from handlers.bench.report import BenchReport, LateResult, StageResult
+from handlers.bench.environment import BenchEnvironment
+from handlers.bench.report import BenchReport, LatePaymentResult, StageResult
 from synthetic.generator import generate
 
 if TYPE_CHECKING:
@@ -64,18 +64,18 @@ def test_run_reports_every_stage_and_check() -> None:
 def test_posting_in_parts_passes_every_check(monkeypatch: pytest.MonkeyPatch) -> None:
     closes: list[tuple[str, str]] = []
 
-    class InOneGo(CloseWindow):
-        def __call__(self, event: WindowClosed) -> bool:
+    class InOneGo(WindowClosingService):
+        def close_window(self, event: WindowClosedEvent) -> bool:
             closes.append(("in one go", event.window_id))
-            return super().__call__(event)
+            return super().close_window(event)
 
-    class InParts(CloseInParts):
-        def __call__(self, event: WindowClosed) -> bool:
+    class InParts(WindowClosingInPartsService):
+        def close_window(self, event: WindowClosedEvent) -> bool:
             closes.append(("in parts", event.window_id))
-            return super().__call__(event)
+            return super().close_window(event)
 
-    monkeypatch.setattr(stages, "CloseWindow", InOneGo)
-    monkeypatch.setattr(stages, "CloseInParts", InParts)
+    monkeypatch.setattr(stages, "WindowClosingService", InOneGo)
+    monkeypatch.setattr(stages, "WindowClosingInPartsService", InParts)
 
     report = measure.run(rows=400, post_rows=100, seed=1, facts_per_part=50)
 
@@ -101,22 +101,22 @@ def test_the_close_and_the_slowest_part_of_the_sample_are_reported(
     jumped = 0.0
     for_parts = {0: 200.0, 1: 500.0, 2: 100.0, 3: 300.0}
 
-    class SlowClose(CloseInParts):
-        def __call__(self, event: WindowClosed) -> bool:
+    class SlowClose(WindowClosingInPartsService):
+        def close_window(self, event: WindowClosedEvent) -> bool:
             nonlocal jumped
             jumped += 50 if event.window_id == "sample" else 5000
-            return super().__call__(event)
+            return super().close_window(event)
 
-    class SlowPost(PostPart):
-        def __call__(self, part: Part) -> None:
+    class SlowPost(WindowPartPostingService):
+        def post_part(self, part: WindowPart) -> None:
             nonlocal jumped
             jumped += for_parts[part.index] if part.window_id == "sample" else 5000
-            super().__call__(part)
+            super().post_part(part)
 
     clock = SimpleNamespace(perf_counter=lambda: time.perf_counter() + jumped)
     monkeypatch.setattr(stages, "time", clock)
-    monkeypatch.setattr(stages, "CloseInParts", SlowClose)
-    monkeypatch.setattr(stages, "PostPart", SlowPost)
+    monkeypatch.setattr(stages, "WindowClosingInPartsService", SlowClose)
+    monkeypatch.setattr(stages, "WindowPartPostingService", SlowPost)
 
     report = measure.run(rows=100, post_rows=40, seed=1, facts_per_part=20)
 
@@ -155,12 +155,12 @@ def test_the_table_is_deleted_when_a_run_is_stopped(
         tables.append(name)
         create_table(client, name)
 
-    class Stops(CloseWindow):
-        def __call__(self, event: WindowClosed) -> bool:
+    class Stops(WindowClosingService):
+        def close_window(self, event: WindowClosedEvent) -> bool:
             raise failure
 
     monkeypatch.setattr(wiring, "create_table", remember)
-    monkeypatch.setattr(stages, "CloseWindow", Stops)
+    monkeypatch.setattr(stages, "WindowClosingService", Stops)
 
     with pytest.raises(failure):
         measure.run(rows=100, post_rows=40, seed=1)
@@ -170,25 +170,25 @@ def test_the_table_is_deleted_when_a_run_is_stopped(
         client.describe_table(TableName=tables[0])
 
 
-class SkipsASettlement(DynamoLedger):
+class SkipsASettlement(LedgerDynamoDbAdapter):
     """Says that one settlement of a window was posted, without writing it."""
 
     window_id = "sample"
     skipped = False
 
-    def apply(self, change: Change) -> bool:
+    def apply_payment_change(self, change: PaymentChange) -> bool:
         settled_by = change.after.settled_by
         if settled_by is not None and settled_by.window_id == self.window_id and not self.skipped:
             self.skipped = True
             return True
-        return super().apply(change)
+        return super().apply_payment_change(change)
 
 
-class PostsAgain(DynamoLedger):
+class PostsAgain(LedgerDynamoDbAdapter):
     """Writes a second copy of an entry that it is asked to post again."""
 
-    def apply(self, change: Change) -> bool:
-        written = super().apply(change)
+    def apply_payment_change(self, change: PaymentChange) -> bool:
+        written = super().apply_payment_change(change)
         if not written and change.entry is not None:
             item = from_entry(change.entry)
             copy = {**item, "pk": {"S": f"ENTRY#copy:{change.entry.entry_id}"}}
@@ -196,10 +196,10 @@ class PostsAgain(DynamoLedger):
         return written
 
 
-class PostsWithoutConditions(DynamoLedger):
+class PostsWithoutConditions(LedgerDynamoDbAdapter):
     """Overwrites whatever is there, so a repeated post is a write that adds no entry."""
 
-    def _actions_of(self, change: Change) -> "Sequence[TransactWriteItemTypeDef]":
+    def _actions_of(self, change: PaymentChange) -> "Sequence[TransactWriteItemTypeDef]":
         actions = deepcopy(super()._actions_of(change))
         for action in actions:
             if "Put" in action:
@@ -208,10 +208,12 @@ class PostsWithoutConditions(DynamoLedger):
         return actions
 
 
-class ForgetsTheWaitingList(DynamoLedger):
+class ForgetsTheWaitingList(LedgerDynamoDbAdapter):
     """Posts a payment without its line on the waiting list."""
 
-    def _waiting_actions(self, before: Card, after: Card) -> "list[TransactWriteItemTypeDef]":
+    def _waiting_actions(
+        self, before: PaymentCard, after: PaymentCard
+    ) -> "list[TransactWriteItemTypeDef]":
         return []
 
 
@@ -219,7 +221,7 @@ class ForgetsTheWaitingList(DynamoLedger):
 def test_a_settlement_that_is_never_written_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(wiring, "DynamoLedger", SkipsASettlement)
+    monkeypatch.setattr(wiring, "LedgerDynamoDbAdapter", SkipsASettlement)
 
     report = measure.run(rows=100, post_rows=40, seed=1)
 
@@ -234,7 +236,7 @@ def test_a_settlement_that_is_never_written_fails_the_run(
 def test_an_entry_posted_twice_is_counted_and_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(wiring, "DynamoLedger", PostsAgain)
+    monkeypatch.setattr(wiring, "LedgerDynamoDbAdapter", PostsAgain)
 
     report = measure.run(rows=100, post_rows=40, seed=1)
 
@@ -251,7 +253,7 @@ def test_an_entry_posted_twice_is_counted_and_fails_the_run(
 def test_posting_without_conditions_fails_the_run(
     facts_per_part: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(wiring, "DynamoLedger", PostsWithoutConditions)
+    monkeypatch.setattr(wiring, "LedgerDynamoDbAdapter", PostsWithoutConditions)
 
     report = measure.run(rows=100, post_rows=40, seed=1, facts_per_part=facts_per_part)
 
@@ -267,7 +269,7 @@ def test_posting_without_conditions_fails_the_run(
 def test_a_payment_that_is_missing_from_the_waiting_list_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(wiring, "DynamoLedger", ForgetsTheWaitingList)
+    monkeypatch.setattr(wiring, "LedgerDynamoDbAdapter", ForgetsTheWaitingList)
 
     report = measure.run(rows=100, post_rows=40, seed=1)
 
@@ -283,14 +285,14 @@ def test_a_matcher_that_leaves_a_paid_payment_waiting_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def leave_one_waiting(
-        captures: Iterable[PaymentCaptured], rows: Iterable[SettlementRow]
-    ) -> MatchResult:
-        result = match(captures, rows)
+        captures: Iterable[PaymentCapturedEvent], rows: Iterable[SettlementRow]
+    ) -> WindowMatchResult:
+        result = match_window(captures, rows)
         first, *matches = result.matches
         return replace(result, matches=tuple(matches), waiting=(*result.waiting, first.capture))
 
     # Only where matching is measured. What the ledger should hold is worked out in `checks`.
-    monkeypatch.setattr(measure, "match", leave_one_waiting)
+    monkeypatch.setattr(measure, "match_window", leave_one_waiting)
 
     report = measure.run(rows=100, post_rows=40, seed=1)
 
@@ -319,9 +321,9 @@ PASSING = BenchReport(
     expected_entries=196,
     posted_entries=196,
     all_entries_posted=True,
-    environment=Environment("3.13.0", "test machine", 4, "3.3.2"),
+    environment=BenchEnvironment("3.13.0", "test machine", 4, "3.3.2"),
 )
-LATE = LateResult(
+LATE = LatePaymentResult(
     payments=40,
     parts=0,
     slowest_close_seconds=0.0,
@@ -437,12 +439,12 @@ def test_late_payments_are_timed_and_checked(
 ) -> None:
     sections: list[int] = []
 
-    class Counted(FlagSection):
-        def __call__(self, section: Section) -> None:
+    class Counted(OverdueSectionService):
+        def flag_section(self, section: WaitingSection) -> None:
             sections.append(section.index)
-            super().__call__(section)
+            super().flag_section(section)
 
-    monkeypatch.setattr(late, "FlagSection", Counted)
+    monkeypatch.setattr(late, "OverdueSectionService", Counted)
     path = tmp_path / "report.json"
     options = ["--rows", "100", "--post-rows", "40", "--late-payments", "40", "--json", str(path)]
     if facts_per_part is not None:
@@ -501,30 +503,30 @@ def test_the_slowest_late_close_part_and_section_are_reported(
 
     closes = {"late-sales": 10.0, "late-payouts": 40.0, "late-unpaid": 20.0}
 
-    class SlowClose(CloseInParts):
-        def __call__(self, event: WindowClosed) -> bool:
+    class SlowClose(WindowClosingInPartsService):
+        def close_window(self, event: WindowClosedEvent) -> bool:
             nonlocal jumped
             jumped += closes.get(event.window_id, 5000)
-            return super().__call__(event)
+            return super().close_window(event)
 
-    class SlowPost(PostPart):
-        def __call__(self, part: Part) -> None:
+    class SlowPost(WindowPartPostingService):
+        def post_part(self, part: WindowPart) -> None:
             nonlocal jumped
             jumped += for_windows.get(part.window_id, 5000)
-            super().__call__(part)
+            super().post_part(part)
 
-    class SlowFlag(FlagSection):
-        def __call__(self, section: Section) -> None:
+    class SlowFlag(OverdueSectionService):
+        def flag_section(self, section: WaitingSection) -> None:
             nonlocal jumped
             jumped += 900 if section.index == 3 else 100
-            super().__call__(section)
+            super().flag_section(section)
 
     clock = SimpleNamespace(perf_counter=lambda: time.perf_counter() + jumped)
     monkeypatch.setattr(stages, "time", clock)
     monkeypatch.setattr(late, "time", clock)
-    monkeypatch.setattr(stages, "CloseInParts", SlowClose)
-    monkeypatch.setattr(stages, "PostPart", SlowPost)
-    monkeypatch.setattr(late, "FlagSection", SlowFlag)
+    monkeypatch.setattr(stages, "WindowClosingInPartsService", SlowClose)
+    monkeypatch.setattr(stages, "WindowPartPostingService", SlowPost)
+    monkeypatch.setattr(late, "OverdueSectionService", SlowFlag)
 
     report = measure.run(rows=100, post_rows=40, seed=1, facts_per_part=100, late_payments=40)
 
@@ -538,16 +540,16 @@ class SkipsALateSettlement(SkipsASettlement):
     window_id = "late-payouts"
 
 
-class SkipsAFlag(DynamoLedger):
+class SkipsAFlag(LedgerDynamoDbAdapter):
     """Says that one payment was flagged, without writing it."""
 
     skipped = False
 
-    def apply(self, change: Change) -> bool:
+    def apply_payment_change(self, change: PaymentChange) -> bool:
         if change.opens is not None and not self.skipped:
             self.skipped = True
             return True
-        return super().apply(change)
+        return super().apply_payment_change(change)
 
 
 @pytest.mark.db
@@ -556,14 +558,14 @@ class SkipsAFlag(DynamoLedger):
     [(SkipsALateSettlement, False, True), (SkipsAFlag, True, False)],
 )
 def test_a_late_payment_that_goes_missing_fails_the_run(
-    ledger: type[DynamoLedger],
+    ledger: type[LedgerDynamoDbAdapter],
     paid_ok: bool,
     flagged_ok: bool,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(wiring, "DynamoLedger", ledger)
+    monkeypatch.setattr(wiring, "LedgerDynamoDbAdapter", ledger)
     path = tmp_path / "report.json"
     options = ["--rows", "100", "--post-rows", "40", "--late-payments", "40", "--json", str(path)]
 
@@ -578,27 +580,27 @@ def test_a_late_payment_that_goes_missing_fails_the_run(
     assert "FAILED (" in capsys.readouterr().out
 
 
-class ChangesOneEntry(DynamoLedger):
+class ChangesOneEntry(LedgerDynamoDbAdapter):
     """Writes one entry of a late window otherwise than it was asked to, and still balanced."""
 
     window_id: str
     changed = False
 
-    def wrong(self, entry: Entry) -> Entry:
+    def wrong(self, entry: JournalEntry) -> JournalEntry:
         raise NotImplementedError
 
-    def apply(self, change: Change) -> bool:
+    def apply_payment_change(self, change: PaymentChange) -> bool:
         entry = change.entry
         if entry and entry.evidence[-1].window_id == self.window_id and not self.changed:
             self.changed = True
             change = replace(change, entry=self.wrong(entry))
-        return super().apply(change)
+        return super().apply_payment_change(change)
 
 
 class SwapsNetAndFee(ChangesOneEntry):
     window_id = "late-payouts"
 
-    def wrong(self, entry: Entry) -> Entry:
+    def wrong(self, entry: JournalEntry) -> JournalEntry:
         cash, fees, receivable = entry.lines
         swapped = (
             replace(cash, amount_minor=fees.amount_minor),
@@ -611,7 +613,7 @@ class SwapsNetAndFee(ChangesOneEntry):
 class NamesAnotherRow(ChangesOneEntry):
     window_id = "late-payouts"
 
-    def wrong(self, entry: Entry) -> Entry:
+    def wrong(self, entry: JournalEntry) -> JournalEntry:
         capture, row = entry.evidence
         return replace(entry, evidence=(capture, replace(row, event_id="another")))
 
@@ -619,7 +621,7 @@ class NamesAnotherRow(ChangesOneEntry):
 class PostsAnotherAmountForAnUnpaidSale(ChangesOneEntry):
     window_id = "late-unpaid"
 
-    def wrong(self, entry: Entry) -> Entry:
+    def wrong(self, entry: JournalEntry) -> JournalEntry:
         lines = tuple(replace(line, amount_minor=line.amount_minor + 1) for line in entry.lines)
         return replace(entry, lines=lines)
 
@@ -630,13 +632,13 @@ class PostsAnotherAmountForAnUnpaidSale(ChangesOneEntry):
     [(SwapsNetAndFee, False), (NamesAnotherRow, False), (PostsAnotherAmountForAnUnpaidSale, True)],
 )
 def test_a_late_entry_that_is_not_as_expected_fails_the_run(
-    ledger: type[DynamoLedger],
+    ledger: type[LedgerDynamoDbAdapter],
     paid_ok: bool,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(wiring, "DynamoLedger", ledger)
+    monkeypatch.setattr(wiring, "LedgerDynamoDbAdapter", ledger)
     path = tmp_path / "report.json"
     options = ["--rows", "100", "--post-rows", "40", "--late-payments", "40", "--json", str(path)]
 
@@ -650,15 +652,15 @@ def test_a_late_entry_that_is_not_as_expected_fails_the_run(
     assert "entries differ from the expected" in capsys.readouterr().out
 
 
-class ListsAnExceptionTwice(DynamoLedger):
-    def exceptions(self) -> list[ReconException]:
-        found = super().exceptions()
+class ListsAnExceptionTwice(LedgerDynamoDbAdapter):
+    def list_open_exceptions(self) -> list[ReconciliationException]:
+        found = super().list_open_exceptions()
         return found + found[:1]
 
 
 @pytest.mark.db
 def test_an_exception_that_is_listed_twice_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(wiring, "DynamoLedger", ListsAnExceptionTwice)
+    monkeypatch.setattr(wiring, "LedgerDynamoDbAdapter", ListsAnExceptionTwice)
 
     report = measure.run(rows=100, post_rows=40, seed=1, late_payments=40)
 

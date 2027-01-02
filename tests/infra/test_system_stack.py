@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from config import settings
-from domain.models.codec import from_json
-from domain.models.events import DayStarted
-from domain.models.waiting import WAITING_DAYS
+from domain.models.events import DayStartedEvent
+from domain.models.message_codec import event_from_json
+from domain.models.waiting_section import WAITING_DAYS
 from external.dynamodb.adapters.table import create_table
 from handlers.aws_check import command as aws_check
 from handlers.aws_check import stack as deployed_stack
@@ -673,7 +673,7 @@ def test_the_day_message_is_read_as_the_day_it_was_sent(system: SynthesizedStack
     body = schedule["Target"]["Input"].replace(
         "<aws.scheduler.scheduled-time>", "2027-01-08T06:00:00Z"
     )
-    assert from_json(body) == DayStarted(date(2027, 1, 8))
+    assert event_from_json(body) == DayStartedEvent(date(2027, 1, 8))
 
 
 def test_the_schedule_may_send_to_the_two_queues_and_do_nothing_else(
@@ -708,9 +708,9 @@ def test_the_schedule_is_in_the_stack_of_the_queue_it_writes_to(
 @pytest.mark.parametrize(
     ("function", "wiring"),
     [
-        ("split_files", split_files_wiring.split_file),
-        ("record_events", record_events_wiring.deliver_event),
-        ("post_parts", post_parts_wiring.deliver_part),
+        ("split_files", split_files_wiring.build_file_splitting_service),
+        ("record_events", record_events_wiring.build_event_delivery_service),
+        ("post_parts", post_parts_wiring.build_window_part_delivery_service),
     ],
     ids=FUNCTIONS,
 )
@@ -740,7 +740,7 @@ def test_functions_get_the_environment_the_handlers_read(
         # The one setting that is not a name, so the function has to be able to read it.
         return str(resources[name]) if name == settings.WAITING_DAYS else "set"
 
-    monkeypatch.setattr(settings, "read", read_setting)
+    monkeypatch.setattr(settings, "read_setting", read_setting)
     # Past the cache, which would keep this use case for the tests that follow.
     build: Callable[[], object] = wiring.__wrapped__
     build()
@@ -751,7 +751,7 @@ def test_functions_get_the_environment_the_handlers_read(
 
 def test_every_handler_name_is_a_real_function(system: SynthesizedStacks) -> None:
     for name, (_, properties) in system.functions().items():
-        assert properties["Handler"] == f"handlers.lambdas.{name}.handler.{name}"
+        assert properties["Handler"] == f"handlers.lambdas.{name}.{name}.{name}"
         module, _, attribute = properties["Handler"].rpartition(".")
         assert inspect.isfunction(getattr(importlib.import_module(module), attribute))
 

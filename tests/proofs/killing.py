@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from domain.models.journal import Entry, trial_balance
+from domain.models.journal_entry import JournalEntry, calculate_trial_balance
 
 # The repository root, from which a worker can import the tests package.
 _ROOT = Path(__file__).parents[2]
@@ -37,18 +37,18 @@ def kill_worker(arguments: Sequence[object]) -> None:
 
 
 def stored_messages(queue_path: Path) -> Counter[str]:
-    """Messages of a SqliteQueue by state, read from the file itself.
+    """Messages of a MessageSqliteAdapter by state, read from the file itself.
 
-    Opening it as a SqliteQueue would release the message that the killed worker held.
+    Opening it as a MessageSqliteAdapter would release the message that the killed worker held.
     """
     with closing(sqlite3.connect(queue_path)) as connection:
         states = connection.execute("SELECT in_flight FROM messages").fetchall()
     return Counter("in flight" if in_flight else "waiting" for (in_flight,) in states)
 
 
-def assert_balanced_and_settled_once(entries: list[Entry]) -> None:
+def assert_balanced_and_settled_once(entries: list[JournalEntry]) -> None:
     totals: defaultdict[str, int] = defaultdict(int)
-    for (_, currency), balance in trial_balance(entries).items():
+    for (_, currency), balance in calculate_trial_balance(entries).items():
         totals[currency] += balance
     assert not any(totals.values()), totals
 

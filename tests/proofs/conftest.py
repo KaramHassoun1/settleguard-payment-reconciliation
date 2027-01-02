@@ -7,7 +7,7 @@ import pytest
 from mypy_boto3_dynamodb import DynamoDBClient
 
 from domain.models.events import Event
-from external.sqlite.adapters.queue import SqliteQueue
+from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
 from tests.conftest import temporary_table
 from tests.proofs.books import Books, Run, deliver, dynamo_books, memory_books
 
@@ -28,7 +28,7 @@ def run(tmp_path: Path) -> Run:
     numbers = count()
 
     def run(books: Books, events: Sequence[Event]) -> str:
-        with closing(SqliteQueue(tmp_path / f"queue-{next(numbers)}.db")) as queue:
+        with closing(MessageSqliteAdapter(tmp_path / f"queue-{next(numbers)}.db")) as queue:
             return deliver(books, queue, events)
 
     return run

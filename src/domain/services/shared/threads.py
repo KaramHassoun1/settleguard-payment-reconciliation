@@ -8,7 +8,7 @@ from itertools import batched
 _BATCH_SIZE = 1000
 
 
-def for_each[T](action: Callable[[T], object], items: Iterable[T], workers: int) -> None:
+def run_for_each[T](action: Callable[[T], object], items: Iterable[T], workers: int) -> None:
     """Run the action on every item. The first failure is raised once running actions end."""
     if workers == 1:
         for item in items:

@@ -11,13 +11,20 @@ from typing import NamedTuple
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from domain.models.codec import to_json
-from domain.models.parts import split
+from domain.models.message_codec import event_to_json
+from domain.models.window_part import split_window
 from handlers.aws_check.checks import check_ledger
 from handlers.aws_check.late import LatePayouts, late_payouts, send_late_payouts
-from handlers.aws_check.report import CheckReport, LedgerResult, Writes, describe, one_line, say
-from handlers.aws_check.stack import METRICS, CannotRun, Deployment
-from handlers.aws_check.watching import Patience, look_at, wait_for_parts
+from handlers.aws_check.report import (
+    CheckReport,
+    LedgerResult,
+    TableWriteReport,
+    describe,
+    one_line,
+    say,
+)
+from handlers.aws_check.stack import METRICS, Deployment, DeploymentNotReadyError
+from handlers.aws_check.watching import RetryDeadline, look_at, wait_for_parts
 from handlers.reports import verdict
 from synthetic.generator import Dataset, generate
 
@@ -38,7 +45,7 @@ NANODOLLARS_PER_WRITE_UNIT = {"us-east-1": 625, "eu-north-1": 670}
 DEFAULT_PRICE_REGION = "us-east-1"
 
 
-class Window(NamedTuple):
+class CheckWindow(NamedTuple):
     """A generated window, and what it was generated from besides its size and its ID."""
 
     data: Dataset
@@ -46,19 +53,19 @@ class Window(NamedTuple):
     first_ref: int
 
 
-def new_window(rows: int, seed: int, now: datetime) -> Window:
+def new_window(rows: int, seed: int, now: datetime) -> CheckWindow:
     """A window with an ID of its own, and payments that hardly any other run can have used."""
     # Out of ten billion references, of which a window uses fewer than 2 * rows.
     first_ref = secrets.randbelow(10**10 - 2 * rows)
     # Dated with the day of the run, so that no day message finds its payments overdue already.
     today = now.astimezone(UTC).date()
     data = generate(seed, rows, f"check-{now:%Y%m%dT%H%M%S.%fZ}", first_ref, today)
-    return Window(data, seed, first_ref)
+    return CheckWindow(data, seed, first_ref)
 
 
 def check(
     deployment: Deployment,
-    window: Window,
+    window: CheckWindow,
     timeout: timedelta,
     now: Callable[[], datetime],
     sleep: Callable[[float], None],
@@ -69,7 +76,7 @@ def check(
     """
     data = window.data
     window_id = data.close.window_id
-    parts = set(split(data.close))
+    parts = set(split_window(data.close))
 
     look = partial(look_at, deployment, window_id, parts, now)
     uploaded = 0
@@ -77,7 +84,7 @@ def check(
     # Asked while nothing is uploaded, because a refusal costs nothing yet.
     deployment.metrics(started - timedelta(minutes=1), started)
     first = look()
-    patience = Patience(window_id, started + timeout, now, sleep)
+    patience = RetryDeadline(window_id, started + timeout, now, sleep)
     if not first.dead_letters:
         source = describe(window_id, len(data.rows), window.seed, window.first_ref)
         say(f"uploading window {source}")
@@ -121,7 +128,7 @@ def _reasons(deployment: Deployment, queues: Collection[str]) -> dict[str, list[
         return {}
 
 
-def _upload(deployment: Deployment, window: Window, patience: Patience) -> int:
+def _upload(deployment: Deployment, window: CheckWindow, patience: RetryDeadline) -> int:
     """Upload the events with some repeats, shuffled over a few files, and return how many."""
     window_id = window.data.close.window_id
     # The seed has to give the same order again.
@@ -133,7 +140,7 @@ def _upload(deployment: Deployment, window: Window, patience: Patience) -> int:
     def put(number: int) -> None:
         # The lines are made anew for every attempt, because an attempt uses them up. A file that
         # arrives twice only repeats its events.
-        lines = map(to_json, events[number::FILES])
+        lines = map(event_to_json, events[number::FILES])
         deployment.put(f"inbox/{window_id}-{number + 1}.jsonl", lines)
 
     for number in range(FILES):
@@ -148,8 +155,8 @@ def _inspect(
     data: Dataset,
     payouts: LatePayouts | None,
     started: datetime,
-    patience: Patience,
-) -> tuple[dict[str, int], LedgerResult, Writes]:
+    patience: RetryDeadline,
+) -> tuple[dict[str, int], LedgerResult, TableWriteReport]:
     """What the run left: the dead letters, the ledger of the window and the writes."""
     say(f"waiting {METRICS_DELAY_SECONDS} s for the metrics")
     patience.sleep(METRICS_DELAY_SECONDS)
@@ -171,7 +178,7 @@ def _inspect(
             lambda: deployment.metrics(started, patience.now()),
             at_deadline="so the writes of this run are not known",
         )
-    except (BotoCoreError, ClientError, CannotRun) as error:
+    except (BotoCoreError, ClientError, DeploymentNotReadyError) as error:
         # The result for the ledger stands without them.
         problem = one_line(error)
     writes = _writes(metrics, problem, data, payouts, ledger.expected_entries, deployment.region)
@@ -185,7 +192,7 @@ def _writes(
     payouts: LatePayouts | None,
     expected_entries: int,
     region: str,
-) -> Writes:
+) -> TableWriteReport:
     incomplete = [name for id, name in METRICS.items() if id not in metrics]
     if incomplete and problem is None:
         problem = f"CloudWatch gave no complete answer for {', '.join(incomplete)}"
@@ -204,7 +211,7 @@ def _writes(
         + WRITE_UNITS_PER_WAITING_LINE * lines
     )
     price_region = region if region in NANODOLLARS_PER_WRITE_UNIT else DEFAULT_PRICE_REGION
-    return Writes(
+    return TableWriteReport(
         problem=problem,
         conflicts=_count(metrics, "conflicts"),
         throttled=_count(metrics, "throttled"),

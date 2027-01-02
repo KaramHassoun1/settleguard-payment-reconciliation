@@ -24,29 +24,29 @@ from mypy_boto3_dynamodb import DynamoDBClient
 from mypy_boto3_s3 import S3Client
 from mypy_boto3_sqs import SQSClient
 
-from domain.models.codec import from_json
 from domain.models.events import (
-    DayStarted,
+    DayStartedEvent,
     Event,
     Evidence,
     Notice,
-    PaymentCaptured,
+    PaymentCapturedEvent,
     SettlementRow,
-    WindowClosed,
+    WindowClosedEvent,
 )
-from domain.models.journal import Entry
-from domain.models.matching import ReasonCode, ReconException
-from domain.models.refs import is_valid_ref, make_ref
+from domain.models.journal_entry import JournalEntry
+from domain.models.message_codec import event_from_json
+from domain.models.payment_match import ExceptionReason, ReconciliationException
+from domain.models.payment_ref import is_valid_ref, make_ref
 from external.aws import client as clients
-from external.dynamodb.adapters.facts import DynamoFactStore
-from external.dynamodb.adapters.ledger import DynamoLedger
-from external.s3.adapters.files import S3Files
+from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
+from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from external.s3.adapters.file_s3_adapter import FileS3Adapter
 from handlers.aws_check import checks, measure, watching
 from handlers.aws_check import command as command_line
 from handlers.aws_check import stack as deployed_stack
 from synthetic.generator import Dataset, generate
 from tests.assembly import AnyFactStore, AnyLedger
-from tests.fakes import InMemoryFactStore, InMemoryLedger, digest_of
+from tests.fakes import FactInMemoryAdapter, LedgerInMemoryAdapter, digest_of
 from tests.simulated_aws import Pipeline
 
 # For every test here, so that a mistake cannot reach a real stack.
@@ -75,12 +75,12 @@ STACKS = {
     "settleguard-dev-split-files": ["InboxName", "FilesDeadLettersUrl"],
 }
 
-type WindowEvent = PaymentCaptured | SettlementRow | WindowClosed
+type WindowEvent = PaymentCapturedEvent | SettlementRow | WindowClosedEvent
 
 
 def window_event(line: str) -> WindowEvent:
-    event = from_json(line)
-    assert not isinstance(event, DayStarted | Notice)  # which the check never uploads
+    event = event_from_json(line)
+    assert not isinstance(event, DayStartedEvent | Notice)  # which the check never uploads
     return event
 
 
@@ -151,25 +151,28 @@ class ImitatedStack:
         # answer. An upload has its content by then, so the lines it was made from are used up.
         self.before_read: Callable[[str], None] = lambda name: None
 
-        self._s3: S3Client = clients.s3_client()
+        self._s3: S3Client = clients.build_s3_client()
         region = self._s3.meta.region_name
         # S3 has to be told the Region, except for us-east-1, which it refuses to hear.
         where: Any = {"CreateBucketConfiguration": {"LocationConstraint": region}}
         self._s3.create_bucket(Bucket=INBOX, **({} if region == "us-east-1" else where))
-        self.sqs: SQSClient = clients.sqs_client()
+        self.sqs: SQSClient = clients.build_sqs_client()
         self.urls = {
             output: self.sqs.create_queue(QueueName=name)["QueueUrl"]
             for output, name in DEAD_LETTERS.items()
         }
-        cloudformation, cloudwatch = clients.cloudformation_client(), clients.cloudwatch_client()
+        cloudformation, cloudwatch = (
+            clients.build_cloudformation_client(),
+            clients.build_cloudwatch_client(),
+        )
         self._cloudformation, self._cloudwatch = Stubber(cloudformation), Stubber(cloudwatch)
         self._cloudformation.activate()
         self._cloudwatch.activate()
-        monkeypatch.setattr(clients, "cloudformation_client", lambda: cloudformation)
-        monkeypatch.setattr(clients, "cloudwatch_client", lambda: cloudwatch)
-        upload = clients.upload_client()
-        monkeypatch.setattr(clients, "upload_client", lambda: upload)
-        monkeypatch.setattr(clients, "sqs_client", lambda: self.sqs)
+        monkeypatch.setattr(clients, "build_cloudformation_client", lambda: cloudformation)
+        monkeypatch.setattr(clients, "build_cloudwatch_client", lambda: cloudwatch)
+        upload = clients.build_upload_client()
+        monkeypatch.setattr(clients, "build_upload_client", lambda: upload)
+        monkeypatch.setattr(clients, "build_sqs_client", lambda: self.sqs)
         for client, operation in (
             (upload, "s3.PutObject"),
             (self.sqs, "sqs.GetQueueAttributes"),
@@ -184,7 +187,7 @@ class ImitatedStack:
         # How long each read of a dead-letter queue asked to wait for a message.
         self.waits: list[int] = []
         self.sqs.meta.events.register("provide-client-params.sqs.ReceiveMessage", self._not_waiting)
-        for name, port in (("DynamoFactStore", facts), ("DynamoLedger", ledger)):
+        for name, port in (("FactDynamoDbAdapter", facts), ("LedgerDynamoDbAdapter", ledger)):
             announced = Announced(port, lambda read: self.before_read(read))
             monkeypatch.setattr(deployed_stack, name, lambda client, table, port=announced: port)
         self._report = report
@@ -361,14 +364,14 @@ def make_stack(aws: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ma
     """Makes a stack that keeps its table in memory."""
 
     def make(ledger: AnyLedger) -> ImitatedStack:
-        return ImitatedStack(monkeypatch, tmp_path / "report.json", InMemoryFactStore(), ledger)
+        return ImitatedStack(monkeypatch, tmp_path / "report.json", FactInMemoryAdapter(), ledger)
 
     return make
 
 
 @pytest.fixture
 def stack(make_stack: MakeStack) -> ImitatedStack:
-    return make_stack(InMemoryLedger())
+    return make_stack(LedgerInMemoryAdapter())
 
 
 @pytest.mark.db
@@ -380,7 +383,10 @@ def test_a_correct_pipeline_passes(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
+    facts, ledger = (
+        FactDynamoDbAdapter(client, table_name),
+        LedgerDynamoDbAdapter(client, table_name),
+    )
     stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, ledger, table_name)
 
     assert stack.check() == 0
@@ -391,17 +397,19 @@ def test_a_correct_pipeline_passes(
     assert report["dead_letters"] == {}
     # The table holds nothing else, so the digest of all of it is that of the window.
     assert report["ledger"]["digest"] == report["ledger"]["expected_digest"] == digest_of(ledger)
-    assert report["ledger"]["entries"] == len(ledger.entries()) > 40
-    assert report["ledger"]["exceptions"] == len(ledger.exceptions()) > 0
+    assert report["ledger"]["entries"] == len(ledger.list_entries()) > 40
+    assert report["ledger"]["exceptions"] == len(ledger.list_open_exceptions()) > 0
     # The table holds nothing else, so every line of its list is of this window.
     assert report["ledger"]["waiting"] == report["ledger"]["expected_waiting"]
-    assert report["ledger"]["waiting"] == len(ledger.waiting())
+    assert report["ledger"]["waiting"] == len(ledger.list_waiting_payments())
     assert report["late"]["window_id"] == f"{report['window_id']}-late"
     assert report["late"]["posted"] is True
     assert report["late"]["rows"] > 0
     # Taken off the list, which the rows of the first window never do.
-    assert len(unpaid(stack.uploaded())) == report["late"]["rows"] + len(ledger.waiting())
-    statuses = ledger.payment_statuses()
+    assert len(unpaid(stack.uploaded())) == report["late"]["rows"] + len(
+        ledger.list_waiting_payments()
+    )
+    statuses = ledger.list_payment_statuses()
     paid = [event.payment_ref for event in stack.late() if isinstance(event, SettlementRow)]
     assert {statuses[ref] for ref in paid} == {"SETTLED"}
     printed = capsys.readouterr().out
@@ -429,11 +437,11 @@ def test_the_files_go_up_with_time_for_a_slow_line(
 ) -> None:
     limits = []
 
-    def files(client: Any, bucket: str) -> S3Files:
+    def files(client: Any, bucket: str) -> FileS3Adapter:
         limits.append((client.meta.config.connect_timeout, client.meta.config.read_timeout))
-        return S3Files(client, bucket)
+        return FileS3Adapter(client, bucket)
 
-    monkeypatch.setattr(deployed_stack, "S3Files", files)
+    monkeypatch.setattr(deployed_stack, "FileS3Adapter", files)
 
     assert stack.check() == 0
 
@@ -457,7 +465,7 @@ def test_two_runs_on_one_stack_both_pass(stack: ImitatedStack) -> None:
     # The ledger holds both windows now, and each run counts its own.
     assert stack.report["ledger"]["entries"] == first["ledger"]["entries"]
     refs = [
-        {event.payment_ref for event in file if isinstance(event, PaymentCaptured)}
+        {event.payment_ref for event in file if isinstance(event, PaymentCapturedEvent)}
         for file in stack.window_files()
     ]
     assert set.union(*refs[:4]).isdisjoint(set.union(*refs[4:]))
@@ -519,7 +527,7 @@ def test_the_time_runs_from_the_start_of_the_run_to_the_last_part(stack: Imitate
 def test_the_last_part_can_be_posted_while_the_check_still_looks(stack: ImitatedStack) -> None:
     def before_read(name: str) -> None:
         # A look asks for the parts and for three queues, so it takes 4 seconds.
-        if name in ("posted_parts", "GetQueueAttributes"):
+        if name in ("list_posted_parts", "GetQueueAttributes"):
             stack.seconds += 1
 
     looks: list[float] = []
@@ -557,35 +565,43 @@ def test_by_default_the_wait_ends_after_three_hours(
 
 def unknown_payment(uploaded: Sequence[Event]) -> str:
     """The reference of a payment that is in a row but not in our books."""
-    captured = {event.payment_ref for event in uploaded if isinstance(event, PaymentCaptured)}
+    captured = {event.payment_ref for event in uploaded if isinstance(event, PaymentCapturedEvent)}
     claimed = {event.payment_ref for event in uploaded if isinstance(event, SettlementRow)}
     return min(filter(is_valid_ref, claimed - captured))
 
 
-def last_settlement(entries: Sequence[Entry]) -> Entry:
+def last_settlement(entries: Sequence[JournalEntry]) -> JournalEntry:
     return [entry for entry in entries if entry.kind == "settlement"][-1]
 
 
-def without_an_entry(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+def without_an_entry(entries: list[JournalEntry], uploaded: Sequence[Event]) -> list[JournalEntry]:
     return entries[1:]
 
 
-def with_a_second_settlement(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+def with_a_second_settlement(
+    entries: list[JournalEntry], uploaded: Sequence[Event]
+) -> list[JournalEntry]:
     settlement = last_settlement(entries)
     return [*entries, replace(settlement, entry_id=f"{settlement.entry_id}:again")]
 
 
-def with_an_unknown_payment(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+def with_an_unknown_payment(
+    entries: list[JournalEntry], uploaded: Sequence[Event]
+) -> list[JournalEntry]:
     ref = unknown_payment(uploaded)
     return [*entries, replace(entries[0], entry_id=f"capture:{ref}", payment_ref=ref)]
 
 
-def with_a_foreign_reference(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+def with_a_foreign_reference(
+    entries: list[JournalEntry], uploaded: Sequence[Event]
+) -> list[JournalEntry]:
     # It cites an event of this window, which is all that ties it to the window.
     return [*entries, replace(entries[0], entry_id="capture:other", payment_ref=make_ref(0))]
 
 
-def with_another_amount(entries: list[Entry], uploaded: Sequence[Event]) -> list[Entry]:
+def with_another_amount(
+    entries: list[JournalEntry], uploaded: Sequence[Event]
+) -> list[JournalEntry]:
     first, *others = entries
     lines = tuple(replace(line, amount_minor=line.amount_minor + 1) for line in first.lines)
     return [replace(first, lines=lines), *others]
@@ -605,33 +621,35 @@ def with_the_status_of_an_unknown_payment(
 
 
 def without_an_exception(
-    exceptions: list[ReconException], uploaded: Sequence[Event]
-) -> list[ReconException]:
+    exceptions: list[ReconciliationException], uploaded: Sequence[Event]
+) -> list[ReconciliationException]:
     return exceptions[1:]
 
 
 def with_another_exception(
-    exceptions: list[ReconException], uploaded: Sequence[Event]
-) -> list[ReconException]:
+    exceptions: list[ReconciliationException], uploaded: Sequence[Event]
+) -> list[ReconciliationException]:
     window_id = exceptions[0].window_id
     return [
         *exceptions,
-        ReconException(window_id, ReasonCode.FEE_MISMATCH, (Evidence(window_id, "other"),)),
+        ReconciliationException(
+            window_id, ExceptionReason.FEE_MISMATCH, (Evidence(window_id, "other"),)
+        ),
     ]
 
 
 @pytest.mark.parametrize(
     ("read", "change"),
     [
-        ("entries", without_an_entry),
-        ("entries", with_a_second_settlement),
-        ("entries", with_an_unknown_payment),
-        ("entries", with_a_foreign_reference),
-        ("entries", with_another_amount),
-        ("payment_statuses", with_a_payment_not_settled),
-        ("payment_statuses", with_the_status_of_an_unknown_payment),
-        ("exceptions", without_an_exception),
-        ("exceptions", with_another_exception),
+        ("list_entries", without_an_entry),
+        ("list_entries", with_a_second_settlement),
+        ("list_entries", with_an_unknown_payment),
+        ("list_entries", with_a_foreign_reference),
+        ("list_entries", with_another_amount),
+        ("list_payment_statuses", with_a_payment_not_settled),
+        ("list_payment_statuses", with_the_status_of_an_unknown_payment),
+        ("list_open_exceptions", without_an_exception),
+        ("list_open_exceptions", with_another_exception),
     ],
 )
 def test_a_wrong_ledger_fails_the_check(
@@ -641,7 +659,7 @@ def test_a_wrong_ledger_fails_the_check(
     read: str,
     change: Callable[[Any, Sequence[Event]], Any],
 ) -> None:
-    ledger = InMemoryLedger()
+    ledger = LedgerInMemoryAdapter()
     stack = make_stack(ledger)
     correct = getattr(ledger, read)
     monkeypatch.setattr(ledger, read, lambda: change(correct(), stack.uploaded()))
@@ -658,7 +676,7 @@ def test_a_wrong_ledger_fails_the_check(
 def unpaid(uploaded: Sequence[Event]) -> set[str]:
     """The references of the captured payments that no row names, which wait for a payout."""
     claimed = {event.payment_ref for event in uploaded if isinstance(event, SettlementRow)}
-    captured = {event.payment_ref for event in uploaded if isinstance(event, PaymentCaptured)}
+    captured = {event.payment_ref for event in uploaded if isinstance(event, PaymentCapturedEvent)}
     return captured - claimed
 
 
@@ -705,10 +723,12 @@ def test_a_wrong_waiting_list_fails_the_check(
     capsys: pytest.CaptureFixture[str],
     change: Callable[[Lines, Sequence[Event]], Lines],
 ) -> None:
-    ledger = InMemoryLedger()
+    ledger = LedgerInMemoryAdapter()
     stack = make_stack(ledger)
-    correct = ledger.waiting
-    monkeypatch.setattr(ledger, "waiting", lambda: change(correct(), stack.uploaded()))
+    correct = ledger.list_waiting_payments
+    monkeypatch.setattr(
+        ledger, "list_waiting_payments", lambda: change(correct(), stack.uploaded())
+    )
 
     assert stack.check(rows=None) == 1
 
@@ -721,10 +741,12 @@ def test_a_wrong_waiting_list_fails_the_check(
 def test_payments_of_others_on_the_waiting_list_do_not_count(
     make_stack: MakeStack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ledger = InMemoryLedger()
+    ledger = LedgerInMemoryAdapter()
     stack = make_stack(ledger)
-    correct = ledger.waiting
-    monkeypatch.setattr(ledger, "waiting", lambda: correct() | {(START.date(), make_ref(0))})
+    correct = ledger.list_waiting_payments
+    monkeypatch.setattr(
+        ledger, "list_waiting_payments", lambda: correct() | {(START.date(), make_ref(0))}
+    )
 
     assert stack.check() == 0
 
@@ -752,7 +774,7 @@ def test_the_late_payouts_pay_the_first_ten_waiting_payments_in_a_file_of_their_
     *rows, close = stack.late()
     first_ten = sorted(unpaid(stack.uploaded()))[:10]
     assert len(unpaid(stack.uploaded())) > len(first_ten) == 10
-    captures = {e.payment_ref: e for e in stack.uploaded() if isinstance(e, PaymentCaptured)}
+    captures = {e.payment_ref: e for e in stack.uploaded() if isinstance(e, PaymentCapturedEvent)}
     paid = {}
     for row in rows:
         assert isinstance(row, SettlementRow)
@@ -761,8 +783,8 @@ def test_the_late_payouts_pay_the_first_ten_waiting_payments_in_a_file_of_their_
         ref: (captures[ref].amount_minor, captures[ref].expected_fee_minor, captures[ref].currency)
         for ref in first_ten
     }
-    assert isinstance(close, WindowClosed)
-    assert close == WindowClosed(close.event_id, close.window_id, 0, 10, START.date())
+    assert isinstance(close, WindowClosedEvent)
+    assert close == WindowClosedEvent(close.event_id, close.window_id, 0, 10, START.date())
     late = stack.report["late"]
     assert (late["rows"], late["posted"]) == (10, True)
     line = f"late payouts    ok (10 rows in window {window_id}-late, posted after 2 s)"
@@ -784,7 +806,10 @@ def test_a_refused_delete_fails_the_check_after_ten_minutes(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    facts, ledger = DynamoFactStore(client, table_name), DynamoLedger(client, table_name)
+    facts, ledger = (
+        FactDynamoDbAdapter(client, table_name),
+        LedgerDynamoDbAdapter(client, table_name),
+    )
     stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, ledger, table_name)
     # As SQS does, for 6 times the time limit of the function.
     stack.pipeline.parts.hides_failed_for = 30 * 60
@@ -815,15 +840,15 @@ def test_a_refused_delete_fails_the_check_after_ten_minutes(
 def test_a_late_payment_that_still_waits_fails_the_check(
     make_stack: MakeStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    ledger = InMemoryLedger()
+    ledger = LedgerInMemoryAdapter()
     stack = make_stack(ledger)
-    correct = ledger.waiting
+    correct = ledger.list_waiting_payments
 
     def waiting() -> Lines:
         late = [event for event in stack.late() if isinstance(event, SettlementRow)]
         return correct() | {(START.date(), late[0].payment_ref)}
 
-    monkeypatch.setattr(ledger, "waiting", waiting)
+    monkeypatch.setattr(ledger, "list_waiting_payments", waiting)
 
     assert stack.check() == 1
 
@@ -837,13 +862,13 @@ def test_late_payouts_that_are_not_posted_fail_the_check_although_the_ledger_is_
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    facts = InMemoryFactStore()
-    correct = facts.posted_parts
+    facts = FactInMemoryAdapter()
+    correct = facts.list_posted_parts
     # Its entries are written, but not the record that its part is done.
     monkeypatch.setattr(
-        facts, "posted_parts", lambda id: set() if id.endswith("-late") else correct(id)
+        facts, "list_posted_parts", lambda id: set() if id.endswith("-late") else correct(id)
     )
-    stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, InMemoryLedger())
+    stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, LedgerInMemoryAdapter())
 
     assert stack.check() == 1
 
@@ -889,12 +914,12 @@ def test_a_dead_letter_that_shows_after_the_wait_for_late_payouts_did_not_end_it
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    facts = InMemoryFactStore()
-    correct = facts.posted_parts
+    facts = FactInMemoryAdapter()
+    correct = facts.list_posted_parts
     monkeypatch.setattr(
-        facts, "posted_parts", lambda id: set() if id.endswith("-late") else correct(id)
+        facts, "list_posted_parts", lambda id: set() if id.endswith("-late") else correct(id)
     )
-    stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, InMemoryLedger())
+    stack = ImitatedStack(monkeypatch, tmp_path / "report.json", facts, LedgerInMemoryAdapter())
 
     def sleep(seconds: float) -> None:
         ImitatedStack.sleep(stack, seconds)
@@ -916,7 +941,7 @@ def test_a_dead_letter_that_shows_after_the_wait_for_late_payouts_did_not_end_it
 def test_the_report_shows_why_the_dead_letters_are_there(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    why = "PostingConflict: PAY-1 cannot be changed,\nalthough its card has not moved"
+    why = "PostingConflictError: PAY-1 cannot be changed,\nalthough its card has not moved"
     stack.set_aside("a part", "PartsDeadLettersUrl", {"reason": why})
     # Moved there by SQS, which gives no reason.
     stack.set_aside("another", "PartsDeadLettersUrl")
@@ -994,7 +1019,7 @@ def first_window_posted_at(stack: ImitatedStack, seconds: float) -> None:
     """The look that sees the first window as posted takes until then. Late payouts stay."""
 
     def before_read(name: str) -> None:
-        if name == "posted_parts" and stack.seconds >= 32 and stack.works:
+        if name == "list_posted_parts" and stack.seconds >= 32 and stack.works:
             stack.seconds = seconds
             stack.works = False
 
@@ -1042,7 +1067,7 @@ def test_a_dropout_during_the_wait_for_late_payouts_does_not_end_the_run(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def before_read(name: str) -> None:
-        if name == "posted_parts" and stack.seconds > 32 and stack.seconds < 60:
+        if name == "list_posted_parts" and stack.seconds > 32 and stack.seconds < 60:
             raise OUT_OF_REACH
 
     stack.before_read = before_read
@@ -1056,7 +1081,7 @@ def test_a_dropout_during_the_wait_for_late_payouts_does_not_end_the_run(
 def test_late_payouts_out_of_sight_until_their_time_is_up_end_the_run(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    out_of_order(stack, OUT_OF_REACH, 33, 9999, "posted_parts")
+    out_of_order(stack, OUT_OF_REACH, 33, 9999, "list_posted_parts")
 
     assert stack.check(measured=None) == 2
 
@@ -1115,7 +1140,7 @@ def test_a_dead_letter_beside_a_posted_window_is_why_late_payouts_are_not_tried(
 ) -> None:
     def before_read(name: str) -> None:
         # In the look that sees the window as posted.
-        if name == "posted_parts" and stack.seconds >= 32:
+        if name == "list_posted_parts" and stack.seconds >= 32:
             stack.set_aside("beside")
 
     stack.before_read = before_read
@@ -1163,7 +1188,7 @@ def out_of_order(
     stack.before_read = before_read
 
 
-@pytest.mark.parametrize("read", ["GetQueueAttributes", "posted_parts"])
+@pytest.mark.parametrize("read", ["GetQueueAttributes", "list_posted_parts"])
 @pytest.mark.parametrize(
     "error",
     [
@@ -1195,7 +1220,14 @@ def test_a_dropout_during_the_wait_does_not_end_the_run(
 
 @pytest.mark.parametrize(
     "read",
-    ["GetQueueAttributes", "entries", "payment_statuses", "exceptions", "waiting", "GetMetricData"],
+    [
+        "GetQueueAttributes",
+        "list_entries",
+        "list_payment_statuses",
+        "list_open_exceptions",
+        "list_waiting_payments",
+        "GetMetricData",
+    ],
 )
 def test_a_dropout_after_the_wait_does_not_end_the_run(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str], read: str
@@ -1301,7 +1333,7 @@ def test_a_run_that_cannot_see_the_window_until_the_timeout_names_it(
 def test_a_run_that_cannot_read_the_ledger_until_the_timeout_names_the_window(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    out_of_order(stack, OUT_OF_REACH, 200, 9999, "entries")
+    out_of_order(stack, OUT_OF_REACH, 200, 9999, "list_entries")
 
     assert stack.check("--timeout-minutes", "2", measured=None) == 2
 
@@ -1346,16 +1378,18 @@ def test_the_verdict_is_said_before_the_metrics_are_asked_for(
     wrong: str,
     verdict: str,
 ) -> None:
-    ledger = InMemoryLedger()
+    ledger = LedgerInMemoryAdapter()
     stack = make_stack(ledger)
     if wrong == "ledger":
-        monkeypatch.setattr(ledger, "exceptions", list)
+        monkeypatch.setattr(ledger, "list_open_exceptions", list)
     elif wrong == "trial balance":
         monkeypatch.setattr(checks, "balances_to_zero", lambda entries: False)
     elif wrong == "waiting list":
-        correct = ledger.waiting
+        correct = ledger.list_waiting_payments
         monkeypatch.setattr(
-            ledger, "waiting", lambda: with_a_settled_payment(correct(), stack.uploaded())
+            ledger,
+            "list_waiting_payments",
+            lambda: with_a_settled_payment(correct(), stack.uploaded()),
         )
 
     def sleep(seconds: float) -> None:
@@ -1396,7 +1430,7 @@ def test_only_an_answer_that_passes_with_time_is_temporary(code: str, temporary:
 
 
 @pytest.mark.parametrize("code", ["ExpiredTokenException", "AccessDeniedException"])
-@pytest.mark.parametrize(("read", "start"), [("posted_parts", 10), ("entries", 230)])
+@pytest.mark.parametrize(("read", "start"), [("list_posted_parts", 10), ("list_entries", 230)])
 def test_a_refusal_ends_the_run_at_once(
     stack: ImitatedStack, capsys: pytest.CaptureFixture[str], code: str, read: str, start: int
 ) -> None:
@@ -1469,7 +1503,7 @@ def test_the_cost_names_the_region_whose_price_it_uses(
     dollars: str,
 ) -> None:
     monkeypatch.setenv("AWS_DEFAULT_REGION", region)
-    stack = make_stack(InMemoryLedger())
+    stack = make_stack(LedgerInMemoryAdapter())
 
     assert stack.check(measured={**MEASURED, "write_units": [1_600_000.0]}) == 0
 
@@ -1535,10 +1569,10 @@ def test_a_refusal_of_the_metrics_at_the_end_leaves_the_result_of_the_ledger(
     capsys: pytest.CaptureFixture[str],
     status: int,
 ) -> None:
-    ledger = InMemoryLedger()
+    ledger = LedgerInMemoryAdapter()
     stack = make_stack(ledger)
     if status == 1:
-        monkeypatch.setattr(ledger, "exceptions", list)
+        monkeypatch.setattr(ledger, "list_open_exceptions", list)
 
     assert stack.check(measured=refusal("AccessDenied")) == status
 
@@ -1561,7 +1595,7 @@ class Account:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._stubs = {}
-        for name in ("cloudformation_client", "tagging_client", "logs_client"):
+        for name in ("build_cloudformation_client", "build_tagging_client", "build_logs_client"):
             client = getattr(clients, name)()
             self._stubs[name] = Stubber(client)
             self._stubs[name].activate()
@@ -1579,7 +1613,7 @@ class Account:
         `stacks` has the status of each stack that is there.
         """
         names = [name.replace("-dev-", f"-{environment or 'dev'}-") for name in STACKS]
-        cloudformation = self._stubs["cloudformation_client"]
+        cloudformation = self._stubs["build_cloudformation_client"]
         for name in names:
             asked = {"StackName": name}
             if stacks and name in stacks:
@@ -1595,22 +1629,22 @@ class Account:
             ]
         }
         resources = [{"ResourceARN": arn} for arn in tagged]
-        self._stubs["tagging_client"].add_response(
+        self._stubs["build_tagging_client"].add_response(
             "get_resources",
             {"ResourceTagMappingList": resources[:1], "PaginationToken": "more"},
             request,
         )
-        self._stubs["tagging_client"].add_response(
+        self._stubs["build_tagging_client"].add_response(
             "get_resources",
             {"ResourceTagMappingList": resources[1:]},
             {**request, "PaginationToken": "more"},
         )
         request = {"logGroupNamePrefix": f"/aws/lambda/settleguard-{environment or 'dev'}-"}
         groups = [{"logGroupName": group} for group in logs]
-        self._stubs["logs_client"].add_response(
+        self._stubs["build_logs_client"].add_response(
             "describe_log_groups", {"logGroups": groups[:1], "nextToken": "more"}, request
         )
-        self._stubs["logs_client"].add_response(
+        self._stubs["build_logs_client"].add_response(
             "describe_log_groups", {"logGroups": groups[1:]}, {**request, "nextToken": "more"}
         )
 
@@ -1776,8 +1810,8 @@ def test_what_cloudformation_refuses_is_one_line(
     message: str,
     shown: str,
 ) -> None:
-    cloudformation = clients.cloudformation_client()
-    monkeypatch.setattr(clients, "cloudformation_client", lambda: cloudformation)
+    cloudformation = clients.build_cloudformation_client()
+    monkeypatch.setattr(clients, "build_cloudformation_client", lambda: cloudformation)
     with Stubber(cloudformation) as stub:
         stub.add_client_error("describe_stacks", code, message)
 
@@ -1789,8 +1823,8 @@ def test_what_cloudformation_refuses_is_one_line(
 def test_a_stack_that_is_not_finished_is_named_with_its_status(
     aws: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    cloudformation = clients.cloudformation_client()
-    monkeypatch.setattr(clients, "cloudformation_client", lambda: cloudformation)
+    cloudformation = clients.build_cloudformation_client()
+    monkeypatch.setattr(clients, "build_cloudformation_client", lambda: cloudformation)
     with Stubber(cloudformation) as stub:
         alerts, storage, *_ = STACKS
         stub.add_response("describe_stacks", stack_description({}, name=alerts))
@@ -1807,8 +1841,8 @@ def test_a_stack_that_is_not_finished_is_named_with_its_status(
 def test_a_refusal_during_the_run_is_reported_without_a_traceback(
     stack: ImitatedStack, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    sqs = clients.sqs_client()
-    monkeypatch.setattr(clients, "sqs_client", lambda: sqs)
+    sqs = clients.build_sqs_client()
+    monkeypatch.setattr(clients, "build_sqs_client", lambda: sqs)
     with Stubber(sqs) as stub:
         stub.add_client_error("get_queue_attributes", "AccessDenied", "User is not authorized")
 

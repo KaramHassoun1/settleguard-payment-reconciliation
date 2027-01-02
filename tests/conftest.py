@@ -9,21 +9,26 @@ from botocore.exceptions import BotoCoreError
 from moto import mock_aws
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from domain.ports.calendar import Calendar
-from external.dynamodb.adapters.calendar import DynamoCalendar
-from external.dynamodb.adapters.exceptions import DynamoExceptions
-from external.dynamodb.adapters.facts import DynamoFactStore
-from external.dynamodb.adapters.ledger import DynamoLedger
-from external.dynamodb.adapters.notices import DynamoNotices
+from domain.ports.calendar_port import CalendarPort
+from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from external.dynamodb.adapters.exception_dynamodb_adapter import ExceptionDynamoDbAdapter
+from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
+from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from external.dynamodb.adapters.notice_dynamodb_adapter import NoticeDynamoDbAdapter
 from external.dynamodb.adapters.table import create_table
-from external.dynamodb.client.local import make_client
+from external.dynamodb.client.local import build_local_dynamodb_client
 from tests.assembly import AnyExceptions, AnyFactStore, AnyLedger, AnyNotices
-from tests.fakes import InMemoryCalendar, InMemoryFactStore, InMemoryLedger, InMemoryNotices
+from tests.fakes import (
+    CalendarInMemoryAdapter,
+    FactInMemoryAdapter,
+    LedgerInMemoryAdapter,
+    NoticeInMemoryAdapter,
+)
 
 
 @pytest.fixture(scope="session")
 def client() -> DynamoDBClient:
-    client = make_client()
+    client = build_local_dynamodb_client()
     with suppress(BotoCoreError):
         client.list_tables()
         return client
@@ -51,17 +56,19 @@ def table_name(client: DynamoDBClient) -> Iterator[str]:
 @pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
 def ledger(request: pytest.FixtureRequest) -> AnyLedger:
     if request.param == "memory":
-        return InMemoryLedger()
+        return LedgerInMemoryAdapter()
     # Looked up here so that the in-memory runs do not need Docker.
-    return DynamoLedger(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
+    return LedgerDynamoDbAdapter(
+        request.getfixturevalue("client"), request.getfixturevalue("table_name")
+    )
 
 
 @pytest.fixture
 def exceptions(request: pytest.FixtureRequest, ledger: AnyLedger) -> AnyExceptions:
     """Those that `ledger` opens and closes."""
-    if isinstance(ledger, InMemoryLedger):
+    if isinstance(ledger, LedgerInMemoryAdapter):
         return ledger.exception_store
-    return DynamoExceptions(
+    return ExceptionDynamoDbAdapter(
         request.getfixturevalue("client"), request.getfixturevalue("table_name")
     )
 
@@ -69,22 +76,28 @@ def exceptions(request: pytest.FixtureRequest, ledger: AnyLedger) -> AnyExceptio
 @pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
 def facts(request: pytest.FixtureRequest) -> AnyFactStore:
     if request.param == "memory":
-        return InMemoryFactStore()
-    return DynamoFactStore(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
+        return FactInMemoryAdapter()
+    return FactDynamoDbAdapter(
+        request.getfixturevalue("client"), request.getfixturevalue("table_name")
+    )
 
 
 @pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
-def calendar(request: pytest.FixtureRequest) -> Calendar:
+def calendar(request: pytest.FixtureRequest) -> CalendarPort:
     if request.param == "memory":
-        return InMemoryCalendar()
-    return DynamoCalendar(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
+        return CalendarInMemoryAdapter()
+    return CalendarDynamoDbAdapter(
+        request.getfixturevalue("client"), request.getfixturevalue("table_name")
+    )
 
 
 @pytest.fixture(params=["memory", pytest.param("dynamodb", marks=pytest.mark.db)])
 def notices(request: pytest.FixtureRequest) -> AnyNotices:
     if request.param == "memory":
-        return InMemoryNotices()
-    return DynamoNotices(request.getfixturevalue("client"), request.getfixturevalue("table_name"))
+        return NoticeInMemoryAdapter()
+    return NoticeDynamoDbAdapter(
+        request.getfixturevalue("client"), request.getfixturevalue("table_name")
+    )
 
 
 @pytest.fixture

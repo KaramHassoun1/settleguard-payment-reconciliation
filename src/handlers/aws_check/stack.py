@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING
 from botocore.exceptions import ClientError, HTTPClientError
 from botocore.exceptions import ConnectionError as NoConnection
 
-from domain.models.messages import REASON
-from domain.ports.facts import PartProgress
-from domain.ports.ledger import LedgerReader
+from domain.models.message import REASON
+from domain.ports.ledger_reader_port import LedgerReaderPort
+from domain.ports.window_part_progress_port import WindowPartProgressPort
 from external.aws import client as aws
-from external.dynamodb.adapters.facts import DynamoFactStore
-from external.dynamodb.adapters.ledger import DynamoLedger
-from external.s3.adapters.files import S3Files
+from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
+from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from external.s3.adapters.file_s3_adapter import FileS3Adapter
 
 if TYPE_CHECKING:
     from mypy_boto3_cloudformation import CloudFormationClient
@@ -64,7 +64,7 @@ _PASSING = {
 }
 
 
-class CannotRun(Exception):
+class DeploymentNotReadyError(Exception):
     """A stack is not there, not ready to be checked, or was out of reach for too long."""
 
 
@@ -75,8 +75,8 @@ class Deployment:
     region: str
     # Writes a file, given its name and lines.
     put: Callable[[str, Iterable[str]], None]
-    facts: PartProgress
-    ledger: LedgerReader
+    facts: WindowPartProgressPort
+    ledger: LedgerReaderPort
     # How many messages each dead-letter queue holds, without the empty ones.
     dead_letters: Callable[[], dict[str, int]]
     # Why some messages of the named queues were set aside, by the name of the queue. A queue from
@@ -120,18 +120,18 @@ def _prefix(environment: str) -> str:
 
 def connect(environment: str) -> Deployment:
     """The ports of an environment, found through the outputs of its stacks."""
-    cloudformation = aws.cloudformation_client()
+    cloudformation = aws.build_cloudformation_client()
     outputs: dict[str, str] = {}
     for part, needed in OUTPUTS.items():
         outputs |= _read_outputs(cloudformation, stack_name(part, environment), needed)
-    dynamodb, table = aws.dynamodb_client(), outputs["TableName"]
-    sqs, cloudwatch = aws.sqs_client(), aws.cloudwatch_client()
+    dynamodb, table = aws.build_dynamodb_client(), outputs["TableName"]
+    sqs, cloudwatch = aws.build_sqs_client(), aws.build_cloudwatch_client()
     dead_letter_urls = [outputs[name] for name in DEAD_LETTER_OUTPUTS]
     return Deployment(
         region=cloudformation.meta.region_name,
-        put=S3Files(aws.upload_client(), outputs["InboxName"]).put,
-        facts=DynamoFactStore(dynamodb, table),
-        ledger=DynamoLedger(dynamodb, table),
+        put=FileS3Adapter(aws.build_upload_client(), outputs["InboxName"]).save_file,
+        facts=FactDynamoDbAdapter(dynamodb, table),
+        ledger=LedgerDynamoDbAdapter(dynamodb, table),
         dead_letters=lambda: _count_messages(sqs, dead_letter_urls),
         dead_letter_reasons=lambda queues: _read_reasons(
             sqs, [url for url in dead_letter_urls if _queue_name(url) in queues]
@@ -143,16 +143,18 @@ def connect(environment: str) -> Deployment:
 def _read_outputs(
     cloudformation: CloudFormationClient, stack: str, needed: Iterable[str]
 ) -> dict[str, str]:
-    """All outputs of a stack. Raises CannotRun if it is not there or lacks one that is needed."""
+    """All outputs of a stack. Raises DeploymentNotReadyError if it or a needed one is missing."""
     description = _find_stack(cloudformation, stack)
     if description is None:
-        raise CannotRun(f"there is no stack {stack} in {cloudformation.meta.region_name}")
+        raise DeploymentNotReadyError(
+            f"there is no stack {stack} in {cloudformation.meta.region_name}"
+        )
     outputs = {
         output["OutputKey"]: output["OutputValue"] for output in description.get("Outputs", [])
     }
     missing = set(needed) - set(outputs)
     if missing:
-        raise CannotRun(
+        raise DeploymentNotReadyError(
             f"stack {stack} is {description['StackStatus']} "
             f"and has no output {', '.join(sorted(missing))}"
         )
@@ -252,12 +254,12 @@ def _sum_metrics(
 
 
 def find_leftovers(environment: str) -> Leftovers:
-    cloudformation = aws.cloudformation_client()
+    cloudformation = aws.build_cloudformation_client()
     names = [stack_name(part, environment) for part in OUTPUTS]
     found = {name: _find_stack(cloudformation, name) for name in names}
     tagged = [
         resource["ResourceARN"]
-        for page in aws.tagging_client()
+        for page in aws.build_tagging_client()
         .get_paginator("get_resources")
         .paginate(
             TagFilters=[
@@ -269,7 +271,7 @@ def find_leftovers(environment: str) -> Leftovers:
     ]
     log_groups = [
         group["logGroupName"]
-        for page in aws.logs_client()
+        for page in aws.build_logs_client()
         .get_paginator("describe_log_groups")
         .paginate(logGroupNamePrefix=f"/aws/lambda/{_prefix(environment)}")
         for group in page["logGroups"]

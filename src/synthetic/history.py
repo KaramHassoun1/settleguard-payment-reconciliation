@@ -13,16 +13,21 @@ from enum import Enum, auto
 from itertools import chain, combinations, product
 
 from domain.models.events import (
-    DayStarted,
+    DayStartedEvent,
     Event,
     Evidence,
-    PaymentCaptured,
+    PaymentCapturedEvent,
     SettlementRow,
-    WindowClosed,
+    WindowClosedEvent,
 )
-from domain.models.journal import Entry, capture_entry, settlement_entry
-from domain.models.matching import Match, ReasonCode, ReconException, missing_in_settlement
-from domain.models.refs import make_ref
+from domain.models.journal_entry import JournalEntry, build_capture_entry, build_settlement_entry
+from domain.models.payment_match import (
+    ExceptionReason,
+    PaymentMatch,
+    ReconciliationException,
+    build_missing_in_settlement_exception,
+)
+from domain.models.payment_ref import make_ref
 from synthetic.generator import MIN_ROWS, Scenario, exceptions_for, make_capture, make_rows
 
 MIN_PAYMENTS = 30
@@ -64,9 +69,9 @@ _TOO_LATE = [pair for pair in _LATER if pair not in _IN_TIME]
 _IN_TWO_WINDOWS = [(a, b, c) for a, b, c in product(_WINDOWS, repeat=3) if a <= b < c]
 
 _MISMATCHES = (
-    ReasonCode.CURRENCY_MISMATCH,
-    ReasonCode.AMOUNT_MISMATCH,
-    ReasonCode.FEE_MISMATCH,
+    ExceptionReason.CURRENCY_MISMATCH,
+    ExceptionReason.AMOUNT_MISMATCH,
+    ExceptionReason.FEE_MISMATCH,
 )
 
 _STORIES = (
@@ -82,19 +87,19 @@ _STORIES = (
     *(_Story(_LATER, (problem,), _End.PAID_WRONGLY) for problem in _MISMATCHES),
     *(_Story(_IN_TWO_WINDOWS, (problem, None), _End.SETTLED) for problem in _MISMATCHES),
     # Paid twice, in one window and in two.
-    _Story(_OWN, (ReasonCode.DUPLICATE_ROW,), _End.SETTLED),
+    _Story(_OWN, (ExceptionReason.DUPLICATE_ROW,), _End.SETTLED),
     _Story(_IN_TWO_WINDOWS, (None, None), _End.SETTLED),
     # A row whose capture never comes. The first window is that of the capture there would be.
-    _Story(_OWN, (ReasonCode.MISSING_IN_LEDGER,), _End.NEVER_CAPTURED),
+    _Story(_OWN, (ExceptionReason.MISSING_IN_LEDGER,), _End.NEVER_CAPTURED),
     # A garbled reference, so nothing tells that the payment was paid.
     _Story(
         [(a, b) for a, b in _OWN + _LATER if a in _LONG_AGO],
-        (ReasonCode.GARBLED_REFERENCE,),
+        (ExceptionReason.GARBLED_REFERENCE,),
         _End.OVERDUE,
     ),
     _Story(
         [(a, b) for a, b in _OWN + _LATER if a in _RECENT],
-        (ReasonCode.GARBLED_REFERENCE,),
+        (ExceptionReason.GARBLED_REFERENCE,),
         _End.WAITING,
     ),
 )
@@ -103,10 +108,10 @@ _STORIES = (
 @dataclass(frozen=True, slots=True)
 class History:
     windows: tuple[tuple[Event, ...], ...]  # every event of each window, its close event last
-    days: tuple[DayStarted, ...]
+    days: tuple[DayStartedEvent, ...]
     statuses: Mapping[str, str]
     waiting: frozenset[str]  # references that still wait after the last day
-    exceptions: frozenset[ReconException]  # open at the end, without those for paid_twice
+    exceptions: frozenset[ReconciliationException]  # open at the end, without those for paid_twice
     # The correct rows of each payment that is paid in two windows. The first one processed settles
     # it, and the other is a duplicate_row, so what they are named in depends on the order.
     paid_twice: Mapping[str, frozenset[Evidence]]
@@ -128,11 +133,11 @@ def generate_history(seed: int, payments: int, start: date = date(2027, 1, 1)) -
     # So that a reference does not tell its story.
     rng.shuffle(stories)
 
-    captures: list[list[PaymentCaptured]] = [[] for _ in _WINDOWS]
+    captures: list[list[PaymentCapturedEvent]] = [[] for _ in _WINDOWS]
     rows: list[list[SettlementRow]] = [[] for _ in _WINDOWS]
     statuses: dict[str, str] = {}
     waiting: set[str] = set()
-    exceptions: list[ReconException] = []
+    exceptions: list[ReconciliationException] = []
     paid_twice: dict[str, frozenset[Evidence]] = {}
 
     for number, story in enumerate(stories, start=1):
@@ -147,7 +152,9 @@ def generate_history(seed: int, payments: int, start: date = date(2027, 1, 1)) -
         if story.end is _End.OVERDUE:
             evidence = (capture.evidence,)
             exceptions.append(
-                ReconException(capture.window_id, ReasonCode.MISSING_IN_SETTLEMENT, evidence)
+                ReconciliationException(
+                    capture.window_id, ExceptionReason.MISSING_IN_SETTLEMENT, evidence
+                )
             )
 
         correct: list[Evidence] = []
@@ -166,7 +173,7 @@ def generate_history(seed: int, payments: int, start: date = date(2027, 1, 1)) -
     )
     return History(
         windows,
-        tuple(DayStarted(start + timedelta(days)) for days in range(_LAST_DAY + 1)),
+        tuple(DayStartedEvent(start + timedelta(days)) for days in range(_LAST_DAY + 1)),
         statuses,
         frozenset(waiting),
         frozenset(exceptions),
@@ -182,12 +189,14 @@ def _window(
     rng: random.Random,
     window_id: str,
     window_date: date,
-    captures: Sequence[PaymentCaptured],
+    captures: Sequence[PaymentCapturedEvent],
     rows: Sequence[SettlementRow],
 ) -> tuple[Event, ...]:
-    facts: list[PaymentCaptured | SettlementRow] = [*captures, *rows]
+    facts: list[PaymentCapturedEvent | SettlementRow] = [*captures, *rows]
     rng.shuffle(facts)
-    close = WindowClosed(f"{window_id}-close", window_id, len(captures), len(rows), window_date)
+    close = WindowClosedEvent(
+        f"{window_id}-close", window_id, len(captures), len(rows), window_date
+    )
     return (*facts, close)
 
 
@@ -195,8 +204,8 @@ def _window(
 class LateWindow:
     """One window of one kind of fact, and its close event."""
 
-    facts: tuple[PaymentCaptured | SettlementRow, ...]
-    close: WindowClosed
+    facts: tuple[PaymentCapturedEvent | SettlementRow, ...]
+    close: WindowClosedEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,8 +215,8 @@ class LateWindows:
     sales: LateWindow
     payouts: LateWindow  # pays every sale
     unpaid: LateWindow  # sales that no window pays
-    day: DayStarted  # the first on which the unpaid ones are overdue
-    flagged: frozenset[ReconException]  # what the day should open, and nothing else
+    day: DayStartedEvent  # the first on which the unpaid ones are overdue
+    flagged: frozenset[ReconciliationException]  # what the day should open, and nothing else
 
     def each(self) -> tuple[LateWindow, ...]:
         """In the order to post them."""
@@ -216,19 +225,19 @@ class LateWindows:
     # The entries are built when they are asked for, so that a run does not hold them while it is
     # timed.
 
-    def paid_entries(self) -> list[Entry]:
+    def paid_entries(self) -> list[JournalEntry]:
         """What the sales and the window that pays them should leave in the ledger."""
         captures = {capture.payment_ref: capture for capture in _captures(self.sales)}
         matches = (
-            Match(captures[row.payment_ref], row)
+            PaymentMatch(captures[row.payment_ref], row)
             for row in self.payouts.facts
             if isinstance(row, SettlementRow)
         )
-        return [*map(capture_entry, captures.values()), *map(settlement_entry, matches)]
+        return [*map(build_capture_entry, captures.values()), *map(build_settlement_entry, matches)]
 
-    def unpaid_entries(self) -> list[Entry]:
+    def unpaid_entries(self) -> list[JournalEntry]:
         """What the sales that no window pays should leave in the ledger."""
-        return [*map(capture_entry, _captures(self.unpaid))]
+        return [*map(build_capture_entry, _captures(self.unpaid))]
 
 
 def late_windows(seed: int, payments: int, first_ref: int) -> LateWindows:
@@ -241,7 +250,7 @@ def late_windows(seed: int, payments: int, first_ref: int) -> LateWindows:
     rng = random.Random(seed)
     start = date(2027, 1, 1)
 
-    def sales(window_id: str, first: int) -> list[PaymentCaptured]:
+    def sales(window_id: str, first: int) -> list[PaymentCapturedEvent]:
         numbers = range(first, first + payments)
         return [make_capture(rng, window_id, make_ref(number)) for number in numbers]
 
@@ -254,24 +263,24 @@ def late_windows(seed: int, payments: int, first_ref: int) -> LateWindows:
         sales=_late_window(rng, "late-sales", start, sold),
         payouts=_late_window(rng, "late-payouts", start + timedelta(days=1), rows),
         unpaid=_late_window(rng, "late-unpaid", start, unpaid),
-        day=DayStarted(start + timedelta(days=_WAITING_DAYS)),
-        flagged=frozenset(map(missing_in_settlement, unpaid)),
+        day=DayStartedEvent(start + timedelta(days=_WAITING_DAYS)),
+        flagged=frozenset(map(build_missing_in_settlement_exception, unpaid)),
     )
 
 
-def _captures(window: LateWindow) -> Iterator[PaymentCaptured]:
-    return (fact for fact in window.facts if isinstance(fact, PaymentCaptured))
+def _captures(window: LateWindow) -> Iterator[PaymentCapturedEvent]:
+    return (fact for fact in window.facts if isinstance(fact, PaymentCapturedEvent))
 
 
 def _late_window(
     rng: random.Random,
     window_id: str,
     window_date: date,
-    facts: Sequence[PaymentCaptured | SettlementRow],
+    facts: Sequence[PaymentCapturedEvent | SettlementRow],
 ) -> LateWindow:
     shuffled = rng.sample(facts, len(facts))
-    captures = sum(isinstance(fact, PaymentCaptured) for fact in facts)
-    close = WindowClosed(
+    captures = sum(isinstance(fact, PaymentCapturedEvent) for fact in facts)
+    close = WindowClosedEvent(
         f"{window_id}-close", window_id, captures, len(facts) - captures, window_date
     )
     return LateWindow(tuple(shuffled), close)

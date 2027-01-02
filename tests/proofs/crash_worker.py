@@ -11,22 +11,22 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from domain.services.close_window import CloseWindow
-from domain.services.drain_queue import DrainQueue
-from domain.services.flag_payment import FlagPayment
-from domain.services.flag_section import FlagSection
-from domain.services.handle_event import HandleEvent
-from domain.services.post_facts import PostFacts
-from domain.services.reconcile_payment import ReconcilePayment
-from domain.services.record_fact import RecordFact
-from domain.services.record_notice import RecordNotice
-from domain.services.start_day import StartDay
-from external.dynamodb.adapters.calendar import DynamoCalendar
-from external.dynamodb.adapters.facts import DynamoFactStore
-from external.dynamodb.adapters.ledger import DynamoLedger
-from external.dynamodb.adapters.notices import DynamoNotices
-from external.dynamodb.client.local import make_client
-from external.sqlite.adapters.queue import SqliteQueue
+from domain.services.day_start_service import DayStartService
+from domain.services.event_handling_service import EventHandlingService
+from domain.services.fact_posting_service import FactPostingService
+from domain.services.fact_recording_service import FactRecordingService
+from domain.services.notice_recording_service import NoticeRecordingService
+from domain.services.overdue_payment_service import OverduePaymentService
+from domain.services.overdue_section_service import OverdueSectionService
+from domain.services.payment_reconciliation_service import PaymentReconciliationService
+from domain.services.queue_draining_service import QueueDrainingService
+from domain.services.window_closing_service import WindowClosingService
+from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
+from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
+from external.dynamodb.adapters.notice_dynamodb_adapter import NoticeDynamoDbAdapter
+from external.dynamodb.client.local import build_local_dynamodb_client
+from external.sqlite.adapters.message_sqlite_adapter import MessageSqliteAdapter
 
 
 def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:
@@ -41,17 +41,30 @@ def main(queue_path: Path, table: str, crash_point: str, nth: int) -> None:
             # SIGKILL cannot be caught, so no cleanup of any kind runs.
             os.kill(os.getpid(), signal.SIGKILL)
 
-    client = make_client()
-    facts, ledger = DynamoFactStore(client, table), DynamoLedger(client, table, crash)
-    calendar, flag = DynamoCalendar(client, table), FlagPayment(ledger)
+    client = build_local_dynamodb_client()
+    facts, ledger = FactDynamoDbAdapter(client, table), LedgerDynamoDbAdapter(client, table, crash)
+    calendar = CalendarDynamoDbAdapter(client, table)
+    overdue_payment_service = OverduePaymentService(ledger)
     # One thread, so that the nth call is the same write on every run.
-    post_facts = PostFacts(ReconcilePayment(ledger, ledger, ledger), flag, calendar, workers=1)
-    close_window = CloseWindow(facts, facts, facts, post_facts)
-    start_day = StartDay(calendar, FlagSection(ledger, flag, workers=1))
-    record_notice = RecordNotice(DynamoNotices(client, table))
-    handle_event = HandleEvent(RecordFact(facts), record_notice, close_window, start_day)
-    with closing(SqliteQueue(queue_path)) as queue:
-        DrainQueue(queue, handle_event, crash)()
+    fact_posting_service = FactPostingService(
+        PaymentReconciliationService(ledger, ledger, ledger),
+        overdue_payment_service,
+        calendar,
+        workers=1,
+    )
+    window_closing_service = WindowClosingService(facts, facts, facts, fact_posting_service)
+    day_start_service = DayStartService(
+        calendar, OverdueSectionService(ledger, overdue_payment_service, workers=1)
+    )
+    notice_recording_service = NoticeRecordingService(NoticeDynamoDbAdapter(client, table))
+    event_handling_service = EventHandlingService(
+        FactRecordingService(facts),
+        notice_recording_service,
+        window_closing_service.close_window,
+        day_start_service.start_day,
+    )
+    with closing(MessageSqliteAdapter(queue_path)) as queue:
+        QueueDrainingService(queue, event_handling_service, crash).drain_queue()
 
 
 if __name__ == "__main__":

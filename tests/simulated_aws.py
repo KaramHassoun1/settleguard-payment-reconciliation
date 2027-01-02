@@ -12,19 +12,24 @@ from threading import Lock
 from typing import NamedTuple, cast
 from urllib.parse import quote_plus
 
-from domain.models.messages import OutgoingMessage
-from domain.models.parts import FACTS_PER_PART
-from domain.ports.calendar import Calendar
-from domain.ports.files import FileStore
-from domain.ports.queues import MessageSender
-from domain.services.split_file import SplitFile
-from external.sqs.adapters.sender import SendFailed
+from domain.models.message import OutgoingMessage
+from domain.models.window_part import FACTS_PER_PART
+from domain.ports.calendar_port import CalendarPort
+from domain.ports.file_reader_port import FileReaderPort
+from domain.ports.message_sender_port import MessageSenderPort
+from domain.services.file_splitting_service import FileSplittingService
+from external.sqs.adapters.message_sqs_adapter import MessageSendError
 from handlers.lambdas.batch import BatchResponse, SqsEvent, SqsRecord
-from handlers.lambdas.post_parts.handler import handle_parts
-from handlers.lambdas.record_events.handler import handle_events
-from handlers.lambdas.split_files.handler import handle_files
-from tests.assembly import AnyFactStore, AnyLedger, deliver_event, deliver_part
-from tests.fakes import InMemoryCalendar
+from handlers.lambdas.post_parts.post_parts import handle_parts
+from handlers.lambdas.record_events.record_events import handle_events
+from handlers.lambdas.split_files.split_files import handle_files
+from tests.assembly import (
+    AnyFactStore,
+    AnyLedger,
+    build_event_delivery_service,
+    build_window_part_delivery_service,
+)
+from tests.fakes import CalendarInMemoryAdapter
 
 MAX_RECEIVES = 5
 
@@ -99,7 +104,7 @@ class QueuedMessage:
     repeated: bool = False
 
 
-class StandardQueue(MessageSender):
+class StandardQueue(MessageSenderPort):
     """A standard SQS queue in memory.
 
     Messages arrive in random order. A share of them, `repeats`, arrives again after it was
@@ -139,7 +144,7 @@ class StandardQueue(MessageSender):
         # How many messages were ever sent to it.
         self.sent = 0
         # The sends that fail for a passing reason, numbered from 1. A send of nothing has no
-        # number, as SqsSender makes no request for it.
+        # number, as MessageSqsAdapter makes no request for it.
         self.failing_sends: Collection[int] = ()
         self._sends = 0
         # How many of them have failed so far.
@@ -151,10 +156,10 @@ class StandardQueue(MessageSender):
         """How many messages it holds, delayed ones included."""
         return len(self._messages)
 
-    def send(self, messages: Iterable[OutgoingMessage]) -> None:
+    def send_messages(self, messages: Iterable[OutgoingMessage]) -> None:
         """Raises Refused at the first message that SQS does not take. Those before it are sent.
 
-        Raises SendFailed for a send that is to fail, after some of its messages were sent, or
+        Raises MessageSendError for a send that is to fail, after some of its messages were sent, or
         none, but never all.
         """
         outgoing = list(messages)
@@ -169,7 +174,7 @@ class StandardQueue(MessageSender):
                 self._accept(message)
             if fails:
                 self.failed_sends += 1
-                raise SendFailed(f"{len(outgoing) - accepted} messages were not sent")
+                raise MessageSendError(f"{len(outgoing) - accepted} messages were not sent")
 
     def next_visible_at(self) -> int:
         """When the first of its messages can be received, which may be in the past."""
@@ -205,7 +210,7 @@ class StandardQueue(MessageSender):
 
     def move_to(self, queue: StandardQueue) -> None:
         """Send every message to another queue, as is done with dead letters after a repair."""
-        queue.send(self.messages())
+        queue.send_messages(self.messages())
         self._messages.clear()
 
     def _accept(self, message: OutgoingMessage) -> None:
@@ -220,8 +225,8 @@ def _outgoing(message: QueuedMessage) -> OutgoingMessage:
 
 
 def _refuse_if_invalid(message: OutgoingMessage) -> None:
-    # Stricter than the port on purpose: SqsSender shortens a longer delay without a word, so only
-    # this refusal shows that a wait of our own has grown beyond what SQS allows.
+    # Stricter than the port on purpose: MessageSqsAdapter shortens a longer delay without a word,
+    # so only this refusal shows that a wait of our own has grown beyond what SQS allows.
     if not 0 <= message.delay_seconds <= _MAX_DELAY_SECONDS:
         raise Refused(f"a delay of {message.delay_seconds} seconds")
     if len(message.attributes) > _MAX_ATTRIBUTES:
@@ -238,14 +243,14 @@ def _refuse_if_invalid(message: OutgoingMessage) -> None:
         raise Refused(f"{size} bytes")
 
 
-class InMemoryFiles(FileStore):
+class FileInMemoryAdapter(FileReaderPort):
     def __init__(self) -> None:
         self._files: dict[str, bytes] = {}
 
     def put(self, name: str, content: bytes) -> None:
         self._files[name] = content
 
-    def lines(self, name: str) -> Iterator[bytes]:
+    def list_file_lines(self, name: str) -> Iterator[bytes]:
         for line in BytesIO(self._files[name]):
             yield line.removesuffix(b"\n")
 
@@ -277,7 +282,7 @@ class Pipeline:
         facts_per_part: int = FACTS_PER_PART,
         workers: int = 1,
         repeats: float = 0.1,
-        calendar: Calendar | None = None,
+        calendar: CalendarPort | None = None,
     ) -> None:
         self._rng = random.Random(seed)
         self.clock = Clock()
@@ -291,25 +296,33 @@ class Pipeline:
         self.files = queue("files", self.files_dead_letters)
         self.events = queue("events", self.events_dead_letters)
         self.parts = queue("parts", self.parts_dead_letters)
-        self._inbox = InMemoryFiles()
-        split_file = SplitFile(self._inbox, self.events, self.events_dead_letters)
+        self._inbox = FileInMemoryAdapter()
+        file_splitting_service = FileSplittingService(
+            self._inbox, self.events, self.events_dead_letters
+        )
         # One for both, as the table of the functions is.
-        calendar = calendar or InMemoryCalendar()
-        record = deliver_event(
+        calendar = calendar or CalendarInMemoryAdapter()
+        event_delivery_service = build_event_delivery_service(
             facts, self.events, self.parts, self.events_dead_letters, facts_per_part, calendar
         )
-        post = deliver_part(facts, ledger, self.parts_dead_letters, workers, calendar)
+        window_part_delivery_service = build_window_part_delivery_service(
+            facts, ledger, self.parts_dead_letters, workers, calendar
+        )
         self._functions = [
-            _Function(self.files, 1, lambda event: handle_files(event, split_file)),
-            _Function(self.events, 10, lambda event: handle_events(event, record, workers)),
-            _Function(self.parts, 1, lambda event: handle_parts(event, post)),
+            _Function(self.files, 1, lambda event: handle_files(event, file_splitting_service)),
+            _Function(
+                self.events, 10, lambda event: handle_events(event, event_delivery_service, workers)
+            ),
+            _Function(
+                self.parts, 1, lambda event: handle_parts(event, window_part_delivery_service)
+            ),
         ]
-        self.files.send([OutgoingMessage(S3_TEST_MESSAGE)])
+        self.files.send_messages([OutgoingMessage(S3_TEST_MESSAGE)])
 
     def upload(self, name: str, content: bytes) -> None:
         """Put a file in the inbox, which sends its notification."""
         self._inbox.put(name, content)
-        self.files.send([OutgoingMessage(notification(name))])
+        self.files.send_messages([OutgoingMessage(notification(name))])
 
     def run(self, until: int | None = None) -> None:
         """Deliver messages until the three queues are empty. Dead letters stay where they are.

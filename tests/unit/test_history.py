@@ -10,10 +10,20 @@ from typing import NamedTuple
 
 import pytest
 
-from domain.models.events import DayStarted, Evidence, PaymentCaptured, SettlementRow, WindowClosed
-from domain.models.journal import capture_entry, settlement_entry
-from domain.models.matching import Match, ReasonCode, missing_in_settlement
-from domain.models.refs import is_valid_ref, make_ref
+from domain.models.events import (
+    DayStartedEvent,
+    Evidence,
+    PaymentCapturedEvent,
+    SettlementRow,
+    WindowClosedEvent,
+)
+from domain.models.journal_entry import build_capture_entry, build_settlement_entry
+from domain.models.payment_match import (
+    ExceptionReason,
+    PaymentMatch,
+    build_missing_in_settlement_exception,
+)
+from domain.models.payment_ref import is_valid_ref, make_ref
 from synthetic.history import History, generate_history, late_windows
 from tests.comparing import answer_key_of
 from tests.model import expected_result, interchangeable_rows
@@ -65,14 +75,14 @@ def days_until_paid(payment: Told) -> int:
 
 
 def payments_of(history: History) -> dict[str, Told]:
-    captures: dict[str, tuple[int, PaymentCaptured]] = {}
+    captures: dict[str, tuple[int, PaymentCapturedEvent]] = {}
     rows: dict[str, list[tuple[int, SettlementRow]]] = {}
     for window in history.windows:
         *facts, close = window
-        assert isinstance(close, WindowClosed)
+        assert isinstance(close, WindowClosedEvent)
         day = (close.window_date - START).days
         for fact in facts:
-            if isinstance(fact, PaymentCaptured):
+            if isinstance(fact, PaymentCapturedEvent):
                 assert fact.payment_ref not in captures
                 captures[fact.payment_ref] = (day, fact)
             elif isinstance(fact, SettlementRow) and is_valid_ref(fact.payment_ref):
@@ -81,7 +91,7 @@ def payments_of(history: History) -> dict[str, Told]:
     overdue = {
         evidence
         for e in history.exceptions
-        if e.reason is ReasonCode.MISSING_IN_SETTLEMENT
+        if e.reason is ExceptionReason.MISSING_IN_SETTLEMENT
         for evidence in e.evidence
     }
 
@@ -98,7 +108,7 @@ def payments_of(history: History) -> dict[str, Told]:
     return {ref: tell(ref) for ref in captures.keys() | rows.keys()}
 
 
-def is_right(capture: PaymentCaptured | None, row: SettlementRow) -> bool:
+def is_right(capture: PaymentCapturedEvent | None, row: SettlementRow) -> bool:
     if capture is None:
         return False
     amount, fee = capture.amount_minor, capture.expected_fee_minor
@@ -140,7 +150,7 @@ def test_the_smallest_history_tells_every_story(seed: int) -> None:
     assert counts.total() == len(payments) == 30
     reasons = Counter(e.reason for e in history.exceptions)
     # Two captures of one payment are left out, because their result can depend on the order.
-    assert set(reasons) == set(ReasonCode) - {ReasonCode.DUPLICATE_CAPTURE}
+    assert set(reasons) == set(ExceptionReason) - {ExceptionReason.DUPLICATE_CAPTURE}
     assert len(history.paid_twice) == counts["paid twice in different windows"]
 
 
@@ -176,10 +186,10 @@ def test_five_windows_and_eleven_days() -> None:
     history = generate_history(1, 50, start=date(2027, 3, 1))
 
     closes = [window[-1] for window in history.windows]
-    dates = [close.window_date for close in closes if isinstance(close, WindowClosed)]
+    dates = [close.window_date for close in closes if isinstance(close, WindowClosedEvent)]
     assert dates == [date(2027, 3, day) for day in (1, 2, 3, 6, 11)]
     assert history.days == tuple(
-        DayStarted(date(2027, 3, 1) + timedelta(days=days)) for days in range(11)
+        DayStartedEvent(date(2027, 3, 1) + timedelta(days=days)) for days in range(11)
     )
     in_windows = [event for window in history.windows for event in window]
     assert history.events() == [*in_windows, *history.days]
@@ -191,8 +201,8 @@ def test_each_window_ends_with_its_close_event_which_counts_its_facts() -> None:
     names = set[Evidence]()
     for window in history.windows:
         *facts, close = window
-        assert isinstance(close, WindowClosed)
-        captures = [fact for fact in facts if isinstance(fact, PaymentCaptured)]
+        assert isinstance(close, WindowClosedEvent)
+        captures = [fact for fact in facts if isinstance(fact, PaymentCapturedEvent)]
         rows = [fact for fact in facts if isinstance(fact, SettlementRow)]
         assert close.expected_counts == (len(captures), len(rows))
         assert len(captures) + len(rows) == len(facts)
@@ -216,21 +226,22 @@ def test_fewer_than_30_payments_are_rejected() -> None:
 def test_late_windows_pay_the_first_sales_and_never_the_last() -> None:
     windows = late_windows(seed=1, payments=40, first_ref=100)
 
-    captures = [e for e in windows.sales.facts if isinstance(e, PaymentCaptured)]
+    captures = [e for e in windows.sales.facts if isinstance(e, PaymentCapturedEvent)]
     rows = [e for e in windows.payouts.facts if isinstance(e, SettlementRow)]
-    unpaid = [e for e in windows.unpaid.facts if isinstance(e, PaymentCaptured)]
+    unpaid = [e for e in windows.unpaid.facts if isinstance(e, PaymentCapturedEvent)]
     assert (len(captures), len(rows), len(unpaid)) == (40, 40, 40)
     assert (len(windows.sales.facts), len(windows.payouts.facts)) == (40, 40)
     refs = {capture.payment_ref for capture in captures}
     assert refs == {row.payment_ref for row in rows}
     # What each story should leave in the ledger, built from the sales and the rows that pay them.
     by_ref = {row.payment_ref: row for row in rows}
-    matches = [Match(capture, by_ref[capture.payment_ref]) for capture in captures]
+    matches = [PaymentMatch(capture, by_ref[capture.payment_ref]) for capture in captures]
     assert sorted(windows.paid_entries(), key=lambda e: e.entry_id) == sorted(
-        [*map(capture_entry, captures), *map(settlement_entry, matches)], key=lambda e: e.entry_id
+        [*map(build_capture_entry, captures), *map(build_settlement_entry, matches)],
+        key=lambda e: e.entry_id,
     )
     assert sorted(windows.unpaid_entries(), key=lambda e: e.entry_id) == sorted(
-        map(capture_entry, unpaid), key=lambda e: e.entry_id
+        map(build_capture_entry, unpaid), key=lambda e: e.entry_id
     )
     assert refs == {make_ref(number) for number in range(100, 140)}
     assert {c.payment_ref for c in unpaid} == {make_ref(number) for number in range(140, 180)}
@@ -242,7 +253,7 @@ def test_late_windows_pay_the_first_sales_and_never_the_last() -> None:
     assert {e.window_id for w in windows.each() for e in w.facts} == {
         w.close.window_id for w in windows.each()
     }
-    assert windows.flagged == frozenset(map(missing_in_settlement, unpaid))
+    assert windows.flagged == frozenset(map(build_missing_in_settlement_exception, unpaid))
     # The day on which the payments that are never paid have waited for the 7 days they may.
     assert windows.day.day == windows.unpaid.close.window_date + timedelta(days=7)
     assert windows == late_windows(seed=1, payments=40, first_ref=100)

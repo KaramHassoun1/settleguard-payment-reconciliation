@@ -8,35 +8,39 @@ from functools import partial
 from typing import NamedTuple
 from uuid import uuid4
 
-from external.dynamodb.adapters.calendar import DynamoCalendar
-from external.dynamodb.adapters.facts import DynamoFactStore
-from external.dynamodb.adapters.ledger import DynamoLedger
+from external.dynamodb.adapters.calendar_dynamodb_adapter import CalendarDynamoDbAdapter
+from external.dynamodb.adapters.fact_dynamodb_adapter import FactDynamoDbAdapter
+from external.dynamodb.adapters.ledger_dynamodb_adapter import LedgerDynamoDbAdapter
 from external.dynamodb.adapters.table import create_table
-from external.dynamodb.client.local import make_client
+from external.dynamodb.client.local import build_local_dynamodb_client
 
 
-class Stores(NamedTuple):
-    facts: DynamoFactStore
-    ledger: DynamoLedger
-    calendar: DynamoCalendar
+class BenchStores(NamedTuple):
+    facts: FactDynamoDbAdapter
+    ledger: LedgerDynamoDbAdapter
+    calendar: CalendarDynamoDbAdapter
 
 
 @contextmanager
 def temporary_stores(
     on_new_entry: Callable[[], None], on_change: Callable[[], None] = lambda: None
-) -> Iterator[Stores]:
+) -> Iterator[BenchStores]:
     """The stores on a new table, which is deleted however the run ends.
 
     `on_new_entry` is called once for each entry that is newly written, and `on_change` once for
     each change of a card that posts no entry.
     """
-    client = make_client()
+    client = build_local_dynamodb_client()
     table = f"bench-{uuid4().hex}"
     create_table(client, table)
     try:
         hook = partial(_report_new, {"after_post": on_new_entry, "after_change": on_change})
-        ledger = DynamoLedger(client, table, hook)
-        yield Stores(DynamoFactStore(client, table), ledger, DynamoCalendar(client, table))
+        ledger_dynamodb_adapter = LedgerDynamoDbAdapter(client, table, hook)
+        yield BenchStores(
+            FactDynamoDbAdapter(client, table),
+            ledger_dynamodb_adapter,
+            CalendarDynamoDbAdapter(client, table),
+        )
     finally:
         client.delete_table(TableName=table)
 

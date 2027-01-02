@@ -6,9 +6,9 @@ from functools import partial
 from itertools import count, product
 
 from domain.models.events import SettlementRow
-from domain.models.matching import ReconException
-from domain.models.payments import Card, Change, Closing
-from tests.fakes import InMemoryCalendar, InMemoryLedger
+from domain.models.payment_card import ExceptionClosing, PaymentCard, PaymentChange
+from domain.models.payment_match import ReconciliationException
+from tests.fakes import CalendarInMemoryAdapter, LedgerInMemoryAdapter
 
 
 class Turns:
@@ -31,58 +31,58 @@ class Turns:
             self._overtake()
 
 
-class OvertakenLedger(InMemoryLedger):
+class OvertakenLedger(LedgerInMemoryAdapter):
     def __init__(self, turns: Turns) -> None:
         super().__init__()
         self._turns = turns
 
-    def card(self, payment_ref: str) -> Card:
+    def get_payment_card(self, payment_ref: str) -> PaymentCard:
         self._turns.count()
-        return super().card(payment_ref)
+        return super().get_payment_card(payment_ref)
 
-    def apply(self, change: Change) -> bool:
+    def apply_payment_change(self, change: PaymentChange) -> bool:
         self._turns.count()
-        return super().apply(change)
+        return super().apply_payment_change(change)
 
-    def keep_rows(self, rows: Sequence[SettlementRow]) -> None:
+    def add_early_rows(self, rows: Sequence[SettlementRow]) -> None:
         self._turns.count()
-        super().keep_rows(rows)
+        super().add_early_rows(rows)
 
-    def kept_rows(self, payment_ref: str, window_id: str) -> list[SettlementRow]:
+    def list_early_rows(self, payment_ref: str, window_id: str) -> list[SettlementRow]:
         self._turns.count()
-        return super().kept_rows(payment_ref, window_id)
+        return super().list_early_rows(payment_ref, window_id)
 
-    def waiting_since(self, section: int, until: date) -> Iterator[str]:
+    def list_waiting_payment_refs(self, section: int, until: date) -> Iterator[str]:
         self._turns.count()
-        return super().waiting_since(section, until)
+        return super().list_waiting_payment_refs(section, until)
 
-    def open(self, e: ReconException) -> None:
+    def open_exception(self, e: ReconciliationException) -> None:
         self._turns.count()
-        super().open(e)
+        super().open_exception(e)
 
-    def close(self, closing: Closing) -> None:
+    def close_exception(self, closing: ExceptionClosing) -> None:
         self._turns.count()
-        super().close(closing)
+        super().close_exception(closing)
 
 
-class OvertakenCalendar(InMemoryCalendar):
+class OvertakenCalendar(CalendarInMemoryAdapter):
     def __init__(self, turns: Turns) -> None:
         super().__init__()
         self._turns = turns
 
-    def advance(self, day: date) -> None:
+    def advance_to_day(self, day: date) -> None:
         self._turns.count()
-        super().advance(day)
+        super().advance_to_day(day)
 
-    def latest(self) -> date | None:
+    def find_latest_day(self) -> date | None:
         self._turns.count()
-        return super().latest()
+        return super().find_latest_day()
 
 
-type Action = Callable[[InMemoryLedger, InMemoryCalendar], None]
+type Action = Callable[[LedgerInMemoryAdapter, CalendarInMemoryAdapter], None]
 
 
-def overtaken_runs(actions: Sequence[Action]) -> Iterator[InMemoryLedger]:
+def overtaken_runs(actions: Sequence[Action]) -> Iterator[LedgerInMemoryAdapter]:
     """The ledger of every run in which one action is overtaken at one of its calls.
 
     It can be overtaken by itself too, as a queue may deliver a message to two workers at once.
@@ -100,7 +100,7 @@ def overtaken_runs(actions: Sequence[Action]) -> Iterator[InMemoryLedger]:
 
 def runs_overtaken(
     earlier: Sequence[Action], overtaken: Action, overtaking: Action, later: Sequence[Action]
-) -> Iterator[InMemoryLedger]:
+) -> Iterator[LedgerInMemoryAdapter]:
     """The ledger of one run for each call at which the action can be overtaken."""
     for at in count(1):
         turns = Turns()

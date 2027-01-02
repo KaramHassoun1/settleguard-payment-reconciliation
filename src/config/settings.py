@@ -3,7 +3,7 @@
 import os
 import re
 
-from domain.models.waiting import require_waiting_days
+from domain.models.waiting_section import require_waiting_days
 
 INBOX_BUCKET = "INBOX_BUCKET"
 TABLE_NAME = "TABLE_NAME"
@@ -14,7 +14,7 @@ PARTS_DEAD_LETTERS_URL = "PARTS_DEAD_LETTERS_URL"
 WAITING_DAYS = "WAITING_DAYS"
 
 
-def read(name: str) -> str:
+def read_setting(name: str) -> str:
     value = os.environ.get(name)
     if not value:
         raise RuntimeError(f"the environment variable {name} is not set")
@@ -23,7 +23,7 @@ def read(name: str) -> str:
 
 def read_waiting_days() -> int:
     """How many days a payment waits for its payout before it is flagged."""
-    value = read(WAITING_DAYS)
+    value = read_setting(WAITING_DAYS)
     try:
         return parse_waiting_days(value)
     except ValueError as error:
