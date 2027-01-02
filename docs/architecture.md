@@ -22,7 +22,7 @@ flowchart TD
     WIRING -->|"builds"| ADAPTERS
     WIRING -->|"builds"| SERVICES
     subgraph EXTERNAL["src/external: DynamoDB, SQS, S3, SQLite"]
-        ADAPTERS["Adapters"] -->|"call the service through"| CLIENTS["Clients"]
+        ADAPTERS["Adapters"] -->|"send their calls through"| CLIENTS["Clients"]
     end
     subgraph DOMAIN["src/domain"]
         SERVICES["Services: one for each use case, and shared steps"] --> PORTS["Ports"]

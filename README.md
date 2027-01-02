@@ -207,7 +207,7 @@ The reasons behind these choices are in the
 | `src/domain/models` | Events, matcher, payment cards, journal rules, errors, event encoding | Standard library |
 | `src/domain/ports` | The interfaces that the services need | `domain/models` |
 | `src/domain/services` | One class for each use case, and the steps they share | `domain/ports`, `domain/models` |
-| `src/external` | DynamoDB, SQS, S3 and SQLite, a package for each: `client` calls the service, `adapters` implement the ports | `domain/ports`, `domain/models` |
+| `src/external` | DynamoDB, SQS, S3 and SQLite, a package for each: `client` calls the external system, `adapters` implement the ports | `domain/ports`, `domain/models` |
 | `src/config` | The settings, read from environment variables | `domain/models` |
 | `src/synthetic` | Seeded data generator with an answer key | `domain/models` |
 | `src/handlers` | The Lambda handlers, the benchmark, the check of a deployed stack, and the wiring that connects them to the adapters | All of the above |

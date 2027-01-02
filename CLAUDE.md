@@ -21,7 +21,7 @@ ignores.
 | `src/domain/models` | Events, matcher, payment cards, journal rules, errors, event encoding | Standard library |
 | `src/domain/ports` | The interfaces that the services need | `domain/models` |
 | `src/domain/services` | One class for each use case, and the steps they share | `domain/ports`, `domain/models` |
-| `src/external` | DynamoDB, SQS, S3 and SQLite, a package for each: `client` calls the service, `adapters` implement the ports | `domain/ports`, `domain/models` |
+| `src/external` | DynamoDB, SQS, S3 and SQLite, a package for each: `client` calls the external system, `adapters` implement the ports | `domain/ports`, `domain/models` |
 | `src/config` | The settings, read from environment variables | `domain/models` |
 | `src/synthetic` | Data generator | `domain/models` |
 | `src/handlers` | Commands, Lambda handlers and wiring | All of the above |
