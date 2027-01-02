@@ -18,54 +18,72 @@ ignores.
 
 | Path | Holds | May depend on |
 |---|---|---|
-| `src/domain` | Events, matcher, journal rules, errors | Standard library |
-| `src/application` | Use cases in `use_cases/`, ports, shared steps, event codec | `domain` |
-| `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
-| `src/synthetic` | Data generator | `domain` |
-| `src/entrypoints` | Commands, Lambda handlers and wiring | all of the above |
-| `infra/cdk` | The AWS stacks. Deployment only | `entrypoints.lambdas`: each `handler`, `settings` for the names of the environment variables, and `batch` for types |
+| `src/domain/models` | Events, matcher, payment cards, journal rules, errors, event encoding | Standard library |
+| `src/domain/ports` | The interfaces that the services need | `domain/models` |
+| `src/domain/services` | One class for each use case, and the steps they share | `domain/ports`, `domain/models` |
+| `src/external` | DynamoDB, SQS, S3 and SQLite, a package for each: `client` calls the service, `adapters` implement the ports | `domain/ports`, `domain/models` |
+| `src/config` | The settings, read from environment variables | `domain/models` |
+| `src/synthetic` | Data generator | `domain/models` |
+| `src/handlers` | Commands, Lambda handlers and wiring | All of the above |
+| `infra/cdk` | The AWS stacks. Deployment only | `handlers/lambdas`: each `handler`, and `batch` for types. `config`, for the names of the environment variables |
 | `infra/local` | DynamoDB Local | |
 
-Dependencies point inwards only. `adapters` and `synthetic` do not import each other. `domain` and
-`application` never import `boto3`, `botocore` or `sqlite3`, and do no I/O.
+Dependencies point inwards only. `external`, `synthetic` and `config` do not import each other.
+`domain` never imports `boto3`, `botocore` or `sqlite3`, and does no I/O. Within it, services may
+import ports and models, and ports only models. An adapter imports ports and models, never a
+service.
 
-Only tests and the wiring modules build the adapters of `src/adapters`. The wiring modules are
-`entrypoints/lambdas/*/wiring.py`, `entrypoints/bench/wiring.py` and
-`entrypoints/aws_check/stack.py`. One in any other place needs an entry in `ignored_imports` in
-`pyproject.toml`. The only other entry there is for the handler of `split_files`, which imports
-`created_names`.
+Only tests and the wiring modules build the adapters of `src/external`. The wiring modules are
+`handlers/lambdas/*/wiring.py`, `handlers/bench/wiring.py` and `handlers/aws_check/stack.py`. One in
+any other place needs an entry in `ignored_imports` in `pyproject.toml`. The only other entry there
+is for the handler of `split_files`, which imports `created_names`.
 
-The packages in `entrypoints/lambdas`, one per function, do not import each other. What they share
-is in `batch.py` and `settings.py` there. A contract in `pyproject.toml` lists them and fails for a
-new one until it is added.
+The packages in `handlers/lambdas`, one per function, do not import each other. What they share is
+in `batch.py` there. A contract in `pyproject.toml` lists them and fails for a new one until it is
+added.
 
-`lint-imports` enforces the import rules in `src` (not the I/O rule). A new package directly in
-`src` must be added to `pyproject.toml` in four places: the build, the coverage source, the root
-packages and the layers contract. `tests/unit/test_packages.py` fails until it is.
+`lint-imports` enforces the import rules in `src`. It does not check yet that an adapter imports no
+service, nor the I/O rule.
+
+A new package directly in `src` must be added to `pyproject.toml` in four places: the build, the
+coverage source, the root packages and the layers contract. `tests/unit/test_packages.py` fails
+until it is.
 
 ## New features
 
 These rules apply SOLID to this code. `docs/architecture.md` gives the reasons, and lists what else
-a new use case, adapter, command or function on AWS needs. A feature that changes the structure
+a new service, adapter, command or function on AWS needs. A feature that changes the structure
 updates that page.
 
-- Write one class per use case, in a file of its own in `application/use_cases/`. The constructor
-  takes its ports and other use cases, and calling the object runs it.
-- Keep ports small, one per role, in `application/ports.py`. A use case takes only the roles it
-  calls.
+- Write one service per use case, a class in a file of its own in `domain/services/`. The
+  constructor takes its ports and other services, and calling the object runs it.
+- Keep ports small, one per role, in `domain/ports/`. A service takes only the roles it calls. The
+  types that a port takes and returns are models.
 - Every adapter inherits each port it implements.
-- Put a limit of a service in its adapter. A new limit in `application` is one of our own, and
+- Put a limit of an external system in its adapter. A new limit in `domain` is one of our own, and
   states its reason.
-- Build the adapters of `src/adapters` only in a wiring module, never in a handler or a command.
-- Give a new function on AWS a package in `entrypoints/lambdas` and a stack in `infra/cdk`. What it
+- Give a new technology a package in `external`, with its `adapters`. Add a `client` if several
+  adapters share calls.
+- Read an environment variable only in `config`.
+- Build the adapters of `src/external` only in a wiring module, never in a handler or a command.
+- Give a new function on AWS a package in `handlers/lambdas` and a stack in `infra/cdk`. What it
   stores goes into the stack `storage`.
 - Name everything on AWS `settleguard-<environment>-<purpose>`, in lower case with hyphens, through
   `PartStack.name`.
 - Keep measuring, checking and reporting apart in a command, in a module each. Progress lines may
   stay with the measuring.
-- Keep a step without ports of its own a function, like `match()`.
+- Keep a step without ports of its own a function. A rule that needs no port, like `match()`,
+  belongs in `domain/models`. A step that services share is in `domain/services/shared`.
+- Keep handlers thin: read the input, call a service, return the result.
+- Never catch an error, log it and report success. A message that failed is tried again and then goes
+  to a dead-letter queue, and only the failed messages of a batch come back.
+- There are no HTTP endpoints. The first one brings a wrapper that all of them share, for sign-in,
+  permissions, logging and status codes. An endpoint that declares no permission is refused.
 - Give every pattern and interface a purpose you can name. No microservices, no dependency injection
   framework, no interface or factory for everything.
+
+Build a feature from the inside out, each step with its tests: model, port, service with unit tests
+on the fakes, adapter with contract tests, handler and wiring, stack, integration test.
 
 ## Checks
 

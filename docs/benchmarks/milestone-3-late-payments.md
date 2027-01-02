@@ -46,7 +46,7 @@ else heavy beside them.
 ## Normal payments: the run of milestone 2 again
 
 ```sh
-uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000
+uv run python -m handlers.bench --post-rows 200000 --facts-per-part 10000
 ```
 
 | | Milestone 2, 2026-12-28 | Now | Difference in time |
@@ -71,7 +71,7 @@ a function of its own, which may explain the difference. That was not measured.
 ## Late and overdue payments
 
 ```sh
-uv run python -m entrypoints.bench --post-rows 20 --facts-per-part 10000 --late-payments 200000
+uv run python -m handlers.bench --post-rows 20 --facts-per-part 10000 --late-payments 200000
 ```
 
 | Stage | Payments | Handled | Seconds | Rate |

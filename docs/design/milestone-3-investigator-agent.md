@@ -191,7 +191,7 @@ Before each call, its highest possible price is reserved in the table, for the c
 ### Approving
 
 ```
-$ uv run python -m entrypoints.cases --env dev show 7
+$ uv run python -m handlers.cases --env dev show 7
 
 Case 7  proposed  fee_mismatch  window w5, 5 January 2027  EUR
 400 payments   sales 40,000.00   fees charged 1,360.00   expected 1,280.00   difference 80.00
@@ -241,13 +241,14 @@ An approval stores who approved and when: the identity that AWS reports for the 
 
 | Path | Adds |
 |---|---|
-| `domain` | The notice, cases and their states, grouping, the fee formula, references that a garbled one can stand for, causes, the check of a proposal, the steps of a card that an approval takes |
-| `application` | Ports for the model, the clock, notices, cases, spending, open exceptions and for looking up facts by their evidence. Use cases to record a notice, start a run, investigate a case, and to approve, reject and retry one. The tools |
-| `adapters/bedrock` | The model, with its prices and limits |
-| `adapters/clock.py` | The clock of the system |
-| `adapters/dynamodb`, `adapters/sqs` | Notices, cases, spending, the index. Sending to a FIFO queue |
+| `domain/models` | The notice, cases and their states, grouping, the fee formula, references that a garbled one can stand for, causes, the check of a proposal, the steps of a card that an approval takes |
+| `domain/ports` | The model, the clock, notices, cases, spending, open exceptions, and looking up facts by their evidence |
+| `domain/services` | Use cases to record a notice, start a run, investigate a case, and to approve, reject and retry one. The tools |
+| `external/bedrock` | The model, with its prices and limits |
+| `external/clock` | The clock of the system |
+| `external/dynamodb`, `external/sqs` | Notices, cases, spending, the index. Sending to a FIFO queue |
 | `synthetic` | Cases with a real cause, notices and an answer key |
-| `entrypoints` | The function, the command `cases`, and the command `agent_check` for the runs with a real model |
+| `handlers` | The function, the command `cases`, and the command `agent_check` for the runs with a real model |
 | `infra/cdk` | The stack, the index on the table, the settings |
 
 `Change` can close more than one exception, a closed exception can name a case instead of an event, and a card can name the case that settled it. Entries stay as they are. Nothing is stored anywhere, so no data has to be converted.

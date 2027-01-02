@@ -47,7 +47,7 @@ tests of the AWS stack use the CDK, which runs on Node. Run from the repository 
 uv sync
 docker compose -f infra/local/compose.yaml up -d   # DynamoDB Local on 127.0.0.1:18000
 uv run pytest -n 4
-uv run python -m entrypoints.bench                 # about 80 seconds on an M3 Max
+uv run python -m handlers.bench                 # about 80 seconds on an M3 Max
 ```
 
 The credentials in these commands are dummies and the endpoint is local. Without Docker,
@@ -66,11 +66,11 @@ To deploy the stack on AWS, follow [docs/aws.md](docs/aws.md). It costs money.
 | So does a Lambda handler that is killed and gets its message again | `uv run pytest tests/proofs/test_crash_in_parts.py` |
 | Many writers that get in each other's way give the same ledger | `uv run pytest tests/proofs/test_contention.py` |
 | The templates of the AWS stacks keep the rules on cost, safety and teardown | `uv run pytest tests/infra` |
-| 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m entrypoints.bench --post-rows 200000 --facts-per-part 10000` |
-| 200,000 rows go through the stacks on AWS, reordered and with repeats, and give the expected ledger | `uv run python -m entrypoints.aws_check run --rows 200000`, after [deploying](docs/aws.md). It costs about $2.60 |
+| 200,000 rows are matched, recorded and posted in parts, and agree with an answer key | `uv run python -m handlers.bench --post-rows 200000 --facts-per-part 10000` |
+| 200,000 rows go through the stacks on AWS, reordered and with repeats, and give the expected ledger | `uv run python -m handlers.aws_check run --rows 200000`, after [deploying](docs/aws.md). It costs about $2.60 |
 | Windows and days in any order, repeated, give one result, also for late payments | `uv run pytest tests/proofs/test_replay_history.py` |
 | A Lambda handler killed in the middle of a late payment leaves nothing undone | `uv run pytest tests/proofs/test_crash_late_payments.py` |
-| 200,000 late payments are settled, and 200,000 overdue ones are flagged | `uv run python -m entrypoints.bench --post-rows 20 --facts-per-part 10000 --late-payments 200000` |
+| 200,000 late payments are settled, and 200,000 overdue ones are flagged | `uv run python -m handlers.bench --post-rows 20 --facts-per-part 10000 --late-payments 200000` |
 
 "Same ledger" means an equal hash over every journal entry, payment status and open exception. The
 tests of late payments also compare which payments wait. They name [two
@@ -204,21 +204,24 @@ The reasons behind these choices are in the
 
 | Path | Holds | May depend on |
 |---|---|---|
-| `src/domain` | Events, matcher, payment cards, journal rules, errors | Standard library |
-| `src/application` | Use cases, ports, shared steps, event encoding | `domain` |
-| `src/adapters` | DynamoDB, SQS, S3 and SQLite implementations of the ports | `application`, `domain` |
-| `src/synthetic` | Seeded data generator with an answer key | `domain` |
-| `src/entrypoints` | The Lambda handlers, the benchmark, the check of a deployed stack, and the wiring that connects them to the adapters | All of the above |
-| `infra/cdk` | The AWS stacks, written in Python with the CDK | `entrypoints.lambdas`, for the handlers, the names of their environment variables, and types |
+| `src/domain/models` | Events, matcher, payment cards, journal rules, errors, event encoding | Standard library |
+| `src/domain/ports` | The interfaces that the services need | `domain/models` |
+| `src/domain/services` | One class for each use case, and the steps they share | `domain/ports`, `domain/models` |
+| `src/external` | DynamoDB, SQS, S3 and SQLite, a package for each: `client` calls the service, `adapters` implement the ports | `domain/ports`, `domain/models` |
+| `src/config` | The settings, read from environment variables | `domain/models` |
+| `src/synthetic` | Seeded data generator with an answer key | `domain/models` |
+| `src/handlers` | The Lambda handlers, the benchmark, the check of a deployed stack, and the wiring that connects them to the adapters | All of the above |
+| `infra/cdk` | The AWS stacks, written in Python with the CDK | `handlers/lambdas`, for the handlers and types, and `config`, for the names of their environment variables |
 | `infra/local` | Docker Compose file for DynamoDB Local | |
 
-`uv run lint-imports` fails if an import in `src` points outwards, if `domain` or `application`
-imports `boto3`, `botocore` or `sqlite3`, if a module of `entrypoints` imports an adapter without
-being listed for it in `pyproject.toml`, or if one Lambda function imports the code of another.
+`uv run lint-imports` fails if an import in `src` points outwards, if a model imports a port or a
+service, if `domain` imports `boto3`, `botocore` or `sqlite3`, if a module of `handlers` imports an
+adapter without being listed for it in `pyproject.toml`, or if one Lambda function imports the code
+of another.
 
-Each use case is a class that is given the interfaces it needs and no others. They are defined in
-`application/ports.py`, one for each role, such as `PaymentCards` or `FactReader`. Rules such as "a
-late fact is rejected" live in the use cases, not in the database code. The tests in
+Each service is a class that is given the interfaces it needs and no others. They are defined in
+`domain/ports`, one for each role, such as `PaymentCards` or `FactReader`. Rules such as "a late
+fact is rejected" live in the services, not in the database code. The tests in
 `tests/contract` run against each implementation of the fact store, the ledger with its cards, the
 exceptions, the calendar, the notices and the queue, including the in-memory ones used by fast
 tests. A replacement adapter has to pass the same tests. The SQS and S3 adapters are tested against
@@ -227,7 +230,7 @@ tests. A replacement adapter has to pass the same tests. The SQS and S3 adapters
 The local worker and `RecordEvents` share the rules for a single event, in `HandleEvent`. The loops
 around them differ, because the local queue is first in, first out, and SQS is not.
 
-[docs/architecture.md](docs/architecture.md) lists the ports, the use cases and the stacks on
+[docs/architecture.md](docs/architecture.md) lists the ports, the services and the stacks on
 AWS, and gives the reasons for this structure.
 
 ## Automated checks
@@ -302,7 +305,7 @@ Late payments are measured in [their own benchmark](docs/benchmarks/milestone-3-
   delete, which takes a payment off the waiting list.
 - **The daily schedule.** No test runs it.
 
-`python -m entrypoints.aws_check run` sends a window through a deployed stack, then a second small
+`python -m handlers.aws_check run` sends a window through a deployed stack, then a second small
 one with late payouts. It compares the ledger with the expected one, and reports the time,
 conflicts, throttling and write units. The results [above](#on-aws) are from its first version,
 without late payouts. It is run by hand, because it needs deployed stacks and costs money.

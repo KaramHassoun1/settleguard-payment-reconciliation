@@ -4,64 +4,67 @@ How the code is divided, and why. What the system does is in the [README](../REA
 behind the matching, the posting and the limits on AWS are in the designs of
 [milestone 1](design/milestone-1-local-core.md),
 [milestone 2](design/milestone-2-aws-ingestion.md) and, for late payments,
-[milestone 3](design/milestone-3-late-payments.md). The first two keep the names and the structure
-of their time.
+[milestone 3](design/milestone-3-late-payments.md). All three keep the names and the structure of
+their time.
 
 ## Layers
 
 ```mermaid
 flowchart TD
     CDK["infra/cdk"] -->|"handlers"| EDGE
-    CDK -->|"names of environment variables"| SETTINGS
-    subgraph ENTRY["src/entrypoints"]
+    CDK -->|"names of environment variables"| CONFIG
+    subgraph HANDLERS["src/handlers"]
         EDGE["Lambda handlers and commands"] -->|"get what they work on from"| WIRING["Wiring"]
-        WIRING -->|"of the functions"| SETTINGS["lambdas/settings.py"]
     end
+    WIRING -->|"of the functions"| CONFIG["src/config: settings"]
     EDGE --> SYNTHETIC["src/synthetic: data generator"]
-    EDGE -->|"call"| USECASES
-    WIRING -->|"builds"| ADAPTERS["src/adapters: DynamoDB, SQS, S3, SQLite"]
-    WIRING -->|"builds"| USECASES
-    subgraph APP["src/application"]
-        USECASES["Use cases and shared steps"] --> PORTS["Ports"]
+    EDGE -->|"call"| SERVICES
+    WIRING -->|"builds"| ADAPTERS
+    WIRING -->|"builds"| SERVICES
+    subgraph EXTERNAL["src/external: DynamoDB, SQS, S3, SQLite"]
+        ADAPTERS["Adapters"] -->|"call the service through"| CLIENTS["Clients"]
+    end
+    subgraph DOMAIN["src/domain"]
+        SERVICES["Services: one for each use case, and shared steps"] --> PORTS["Ports"]
+        PORTS --> MODELS["Models: events, matcher, payment cards, journal rules, errors"]
     end
     ADAPTERS -->|"inherit"| PORTS
-    APP --> DOMAIN["src/domain: events, matcher, payment cards, journal rules, errors"]
-    ADAPTERS --> DOMAIN
-    SYNTHETIC --> DOMAIN
+    SYNTHETIC --> MODELS
+    CONFIG --> MODELS
 ```
 
 An arrow means that one side imports the other. Only the main imports are shown. No arrow leads from
-the application to an adapter: a use case knows its ports, and whoever builds it decides what is
-behind them. Outside wiring, one module in `src` imports from `src/adapters`: the handler of
-`split_files` uses `created_names` of `adapters/s3/files.py`, which reads the message format of S3.
+the domain to an adapter: a service knows its ports, and whoever builds it decides what is behind
+them. Outside wiring, one module in `src` imports from `src/external`: the handler of `split_files`
+uses `created_names` of `external/s3/adapters/files.py`, which reads the message format of S3.
 
 The table of what each layer may import is in [CLAUDE.md](../CLAUDE.md#layers). `lint-imports`
-checks it for the packages in `src`.
+checks it for the packages in `src`, except that an adapter imports no service.
 
 ## Ports
 
-A port is an interface to the outside world that stands for one role. All are in
-`application/ports.py`.
+A port is an interface to the outside world that stands for one role. They are
+in `domain/ports`, in a module for each subject. The types that they take and return are models.
 
 | Port | For | Used by | Implemented by |
 |---|---|---|---|
 | `FactRecorder` | Adding a fact to an open window | `RecordFact` | `DynamoFactStore` |
 | `WindowState` | Counting the facts of a window, closing it, and whether it is closed | `CloseWindow`, `CloseInParts`, `PostPart` | `DynamoFactStore` |
 | `FactReader` | Reading the facts of a window or a part | `CloseWindow`, `PostPart` | `DynamoFactStore` |
-| `FactFinder` | Looking up facts of any window by their evidence | Tests. No use case yet | `DynamoFactStore` |
+| `FactFinder` | Looking up facts of any window by their evidence | Tests. No service yet | `DynamoFactStore` |
 | `PartProgress` | Which parts are posted | `CloseWindow`, `CloseInParts`, `PostPart`, the AWS check | `DynamoFactStore` |
 | `PaymentCards` | Reading the card of a payment and writing a change of it | `ReconcilePayment`, `FlagPayment` | `DynamoLedger` |
-| `CardFinder` | Reading the cards of many payments at once | Tests. No use case yet | `DynamoLedger` |
+| `CardFinder` | Reading the cards of many payments at once | Tests. No service yet | `DynamoLedger` |
 | `RowKeeper` | Keeping rows that came before their capture | `ReconcilePayment` | `DynamoLedger` |
 | `ExceptionWriter` | Opening and closing an exception | `ReconcilePayment` | `DynamoLedger` |
-| `OpenExceptions` | Which exceptions are open and in no case | Tests. No use case yet | `DynamoExceptions` |
-| `ExceptionFinder` | Reading many exceptions at once by their IDs | Tests. No use case yet | `DynamoExceptions` |
-| `CaseMarks` | Putting an open exception into one case at most, and taking it out | Tests. No use case yet | `DynamoExceptions` |
+| `OpenExceptions` | Which exceptions are open and in no case | Tests. No service yet | `DynamoExceptions` |
+| `ExceptionFinder` | Reading many exceptions at once by their IDs | Tests. No service yet | `DynamoExceptions` |
+| `CaseMarks` | Putting an open exception into one case at most, and taking it out | Tests. No service yet | `DynamoExceptions` |
 | `WaitingList` | Which payments of a section have waited since a date | `FlagSection` | `DynamoLedger` |
 | `Calendar` | The latest day that a day message has brought | `PostFacts`, `StartDay`, `StartDayInSections` | `DynamoCalendar` |
 | `NoticeRecorder` | Adding a notice of the provider | `RecordNotice` | `DynamoNotices` |
-| `NoticeReader` | Reading a notice by its ID, or the newest ones of some days | Tests. No use case yet | `DynamoNotices` |
-| `LedgerReader` | Reading everything back | The benchmark, the AWS check and tests. No use case | `DynamoLedger` |
+| `NoticeReader` | Reading a notice by its ID, or the newest ones of some days | Tests. No service yet | `DynamoNotices` |
+| `LedgerReader` | Reading everything back | The benchmark, the AWS check and tests. No service | `DynamoLedger` |
 | `MessageSender` | Sending messages to one queue | `SplitFile`, `CloseInParts`, `StartDayInSections`, `DeliverEvent`, `DeliverPart` | `SqsSender`, and a list in memory in the benchmark |
 | `FileStore` | Reading a file line by line | `SplitFile` | `S3Files` |
 | `MessageQueue` | Receiving messages and releasing them | `DrainQueue` | `SqliteQueue` |
@@ -70,11 +73,11 @@ A port is an interface to the outside world that stands for one role. All are in
 against each implementation of the fact store, the ledger with its cards, the exceptions, the
 calendar, the notices and the queue.
 
-## Use cases
+## Services
 
-Each is a class in a file of its own in `application/use_cases`.
+Each is one use case: a class in a file of its own in `domain/services`.
 
-| Use case | What it does | Calls |
+| Service | What it does | Calls |
 |---|---|---|
 | `RecordFact` | Stores a fact, and rejects a late one | |
 | `RecordNotice` | Stores a notice, which belongs to no window | |
@@ -102,13 +105,30 @@ Each is a class in a file of its own in `application/use_cases`.
 | Benchmark | `RecordFact`, `PostPart`, `FlagSection` and both ways to close and to start a day, without a queue | Either | Either |
 
 No command starts the local worker. The tests build it, in `tests/assembly.py` and
-`tests/proofs/crash_worker.py`. The AWS check runs no use case. It uploads files to a deployed stack
+`tests/proofs/crash_worker.py`. The AWS check runs no service. It uploads files to a deployed stack
 and reads what the stack stored.
 
 ## Decisions
 
-**Ports by role.** The constructor of a use case shows what it may touch. Rejected: one port per
-store. There was a `Ledger` with 5 methods and a `FactStore` with 8, and no use case called more
+**Folders by role.** `domain` holds the models, the ports and the services, and `external` a package
+for each technology. So the business logic is in one place, and the name of a folder says what it
+holds. Until 2027-01-02 the ports and the use cases were a layer of their own, `application`, and
+`domain` was what `domain/models` is now.
+
+**Rules are models, as far as they need no port.** Matching, the journal and the steps of a card are
+next to the types that they work on. An import contract keeps `domain/models` from using a port or a
+service, so the code that decides what is posted cannot reach a database. Rejected: these rules
+among the services, where nothing would keep a port away from them.
+
+**A client only where several adapters share calls.** `external/dynamodb/client` holds the
+transactions that are tried again and the reading of many items, and knows nothing of our items.
+S3 and SQS have one adapter each, which uses the boto3 client of `external/aws/client.py` as it is.
+So does `sqlite`, with the driver of the standard library. Rejected: a general client for DynamoDB,
+with methods such as `get_by_id`. It would hide the conditions of a write, and they are what
+prevents posting twice.
+
+**Ports by role.** The constructor of a service shows what it may touch. Rejected: one port per
+store. There was a `Ledger` with 5 methods and a `FactStore` with 8, and no service called more
 than 2 of the first or 4 of the second.
 
 **One adapter, several roles.** `DynamoFactStore` and `DynamoLedger` are one class each, and wiring
@@ -152,8 +172,9 @@ longer held. Rejected: a method of the port for each step, which would put the r
 into every adapter. Also rejected: a second step for leftovers, where two places would decide about
 one payment. The design compares [more ways](design/milestone-3-late-payments.md#approaches).
 
-**Changes are made in `domain` and written by the adapter.** The functions in `domain/payments.py`
-take a card and an event, and for an approval its case and exception too, and return the `Change`.
+**Changes are made in `domain` and written by the adapter.** The functions in
+`domain/models/payments.py` take a card and an event, and for an approval its case and exception
+too, and return the `Change`.
 They refuse a step that the card does not allow, and an approval whose row does not add up to the
 sale. The adapter turns the change into writes with their conditions, and decides nothing. So the
 rules are tested without a database, and the adapter in memory does not repeat them. Rejected:
@@ -166,14 +187,14 @@ run time. Rejected: matching by structure only, where the class does not name it
 mistake shows only where it is passed on. Also rejected: `abc`, which needs a mark on every method
 and repeats at run time what mypy has checked.
 
-**A use case is an object that is called.** The constructor takes what stays the same, and the call
+**A service is an object that is called.** The constructor takes what stays the same, and the call
 takes what changes, such as an event, a part or the body of a message. Rejected: functions that take
 every port on each call, so that `HandleEvent` would have to pass on ports that only closing needs.
 
 **Shared steps stay functions.** `freeze` serves `CloseWindow` and `CloseInParts`, and
 `change_card` serves `ReconcilePayment` and `FlagPayment`, which pass them their ports. A class
-would have nothing to keep between two calls. Posting the facts of a window needs other use cases
-and a setting, so it is a use case itself, `PostFacts`, which `CloseWindow` and `PostPart` are
+would have nothing to keep between two calls. Posting the facts of a window needs other services
+and a setting, so it is a service itself, `PostFacts`, which `CloseWindow` and `PostPart` are
 given. `decide`, which judges the rows of one window for one payment, is a pure function, because
 its result must depend on those rows and the capture and nothing else. `match` is built on it and
 decides one window by itself. The AWS check and the benchmark use it to work out what to expect.
@@ -181,7 +202,7 @@ decides one window by itself. The AWS check and the benchmark use it to work out
 **Two ways to close a window, and two to start a day.** `CloseWindow` and `StartDay` do everything
 in one go, for a worker without a time limit. `CloseInParts` and `StartDayInSections` send messages
 for a function, which has one. `HandleEvent` calls whichever it was given and does not know which,
-so it needs the ports of neither. These are the two places where one use case can stand in for
+so it needs the ports of neither. These are the two places where one service can stand in for
 another, and the reason is that time limit. Either way the posted parts of a window are recorded:
 `PostPart` records its own, and `CloseWindow` the whole window as a single one. So `all_posted` can
 tell from them whether a window is posted whole. Rejected: only the way with messages, which would
@@ -198,12 +219,12 @@ method on `MessageSender` that tells whether a queue takes a text. Every sender 
 implement that method, and only `SplitFile` needs the answer to choose between sending a line and
 setting it aside.
 
-**Wiring in modules of its own.** The `wiring.py` of each function, `entrypoints/bench/wiring.py`
-and `entrypoints/aws_check/stack.py` are the only modules in `src` that build the adapters of
-`src/adapters`. A function on AWS builds its use case at the first call and keeps it for the life of
-the process. The benchmark builds its use cases itself, in `stages.py` and `late.py`,
-on the stores that its wiring gives it. It also keeps a sender of its own in `stages.py`, which holds
-the messages in memory in place of a queue. `stack.py` also reads the outputs, the metrics and the
+**Wiring in modules of its own.** The `wiring.py` of each function, `handlers/bench/wiring.py` and
+`handlers/aws_check/stack.py` are the only modules in `src` that build the adapters of
+`src/external`. A function on AWS builds its service at the first call and keeps it for the life of
+the process. The benchmark builds its services itself, in `stages.py` and `late.py`, on the stores
+that its wiring gives it. It also keeps a sender of its own in `stages.py`, which holds the messages
+in memory in place of a queue. `stack.py` also reads the outputs, the metrics and the
 leftovers of a stack, because that takes AWS clients too. Rejected: a framework for dependency
 injection. The wiring is a few dozen lines of constructor calls, and mypy checks them.
 
@@ -212,10 +233,10 @@ ledger and what is expected of it, so they can be called without a run. The repo
 run is over. Lines about its progress come from the measuring. Rejected: all three in one module,
 which is what they were.
 
-**One package per function.** Each function has a package in `entrypoints/lambdas`, with a
-`handler.py` and a `wiring.py`. Two modules next to them serve all functions: `batch.py` handles the
-messages of a call one by one, and `settings.py` names the environment variables. So a function
-loads only its own use cases and adapters, and a new one does not change the others. The import
+**One package per function.** Each function has a package in `handlers/lambdas`, with a
+`handler.py` and a `wiring.py`. `batch.py` next to them serves all functions and handles the
+messages of a call one by one. `config/settings.py` names the environment variables. So a function
+loads only its own services and adapters, and a new one does not change the others. The import
 contract "Functions do not depend on each other" keeps them apart, and fails for a package that it
 does not list. Rejected: one module with all handlers and one with their wiring, which is what they
 were. Each function then loaded the code of all three.
@@ -320,21 +341,21 @@ function, 10 in total, and by the number of parts that a window is split into.
 
 The rules are in [CLAUDE.md](../CLAUDE.md#new-features). These places are easy to miss:
 
-- **A use case** that takes a store in several roles gets a builder in `tests/assembly.py`.
+- **A service** that takes a store in several roles gets a builder in `tests/assembly.py`.
 - **An adapter** for a store or a local queue gets an in-memory version in `tests/fakes.py`, and
   tests in `tests/contract` that run against both. The adapters for SQS and S3 are tested against
   `moto` instead, in `tests/integration`.
-- **A command** is a package in `entrypoints` with a `__main__.py`. Add it to
+- **A command** is a package in `handlers` with a `__main__.py`. Add it to
   `tests/integration/test_commands.py`, and to the import of the built wheel in
   `.github/workflows/ci.yml`.
 - **A function on AWS** needs an entry in several places:
-  - in `src/entrypoints/lambdas`, a package with `handler.py` and `wiring.py`, and the names of new
-    environment variables in `settings.py`
+  - in `src/handlers/lambdas`, a package with `handler.py` and `wiring.py`
+  - in `src/config/settings.py`, the names of new environment variables
   - in `pyproject.toml`, a place in the contract "Functions do not depend on each other"
   - in `infra/cdk/settleguard_infra`, a module with its stack, built with `worker.py`. What it
     stores goes into `storage.py`.
   - in `system.py`, the stack
-  - in `entrypoints/aws_check/stack.py`, its stack in `OUTPUTS`, and the output with the URL of its
+  - in `handlers/aws_check/stack.py`, its stack in `OUTPUTS`, and the output with the URL of its
     dead-letter queue in `DEAD_LETTER_OUTPUTS` too, or the AWS check does not look at that queue
   - a `max_concurrency` within the 10 for all functions. The present three use all of them, so one
     has to give some up.

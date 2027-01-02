@@ -397,7 +397,7 @@ uploads a second small window that pays 10 of the payments that wait, and waits 
 it. Last it compares the ledger with the expected one. In the repository root:
 
 ```sh
-uv run python -m entrypoints.aws_check run --rows 1000 --json ~/settleguard-1000.json
+uv run python -m handlers.aws_check run --rows 1000 --json ~/settleguard-1000.json
 ```
 
 Expect a few minutes, of which 3 are a fixed wait for the metrics. Progress is printed on the way.
@@ -477,7 +477,7 @@ echo $AWS_REGION $AWS_DEFAULT_REGION
 Then, in the repository root:
 
 ```sh
-uv run python -m entrypoints.aws_check leftovers
+uv run python -m handlers.aws_check leftovers
 ```
 
 It should say `Nothing is left of the environment dev in` and your Region. Otherwise it lists what
@@ -498,7 +498,7 @@ a tenth.
 Do step 3 again, including the confirmation of the alerts. Then, in the repository root:
 
 ```sh
-uv run python -m entrypoints.aws_check run --rows 200000 --json ~/settleguard-200000.json
+uv run python -m handlers.aws_check run --rows 200000 --json ~/settleguard-200000.json
 ```
 
 On 2026-12-31, before late payments, the window was posted after 36 minutes, and the whole check
